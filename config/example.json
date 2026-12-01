@@ -1,0 +1,10 @@
+{
+  "profile": "UNCONFIGURED",
+  "hardware_enabled": false,
+  "vehicle": {"wheelbase_m": null, "width_m": null, "length_m": null, "max_steering_rad": null, "brake_deceleration_mps2": null},
+  "camera": {"height_m": null, "pitch_rad": null, "calibration_path": null},
+  "ultrasonic": {"left_yaw_deg": 90, "front_yaw_deg": 0, "right_yaw_deg": -90, "max_age_s": null},
+  "steering": {"kp": null, "kd": null, "lookahead_m": null},
+  "speed": {"straight_pwm": null, "corner_pwm": null, "stop_margin_m": null},
+  "track_memory_enabled": false
+}

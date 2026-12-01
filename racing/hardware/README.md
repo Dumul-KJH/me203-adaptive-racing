@@ -1,0 +1,1 @@
+B: import/adapt verified existing camera, ultrasonic and actuator drivers. No GPIO pins or drive API assumed. Single actuator owner, explicit dry-run by default, tested stop/brake, safe initialization/cleanup. Record actual dependencies and Pi OS before changes.

@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.DS_Store
+.env
+.env.*
+!.env.example
+logs/
+data/raw/
+*.mp4
+*.avi
+*.mov
+*.log
+config/local.json
+*.pem
+*.key

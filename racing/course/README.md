@@ -1,0 +1,1 @@
+B: import existing line-tracing and traffic-light code without overwriting originals; add central/heading alignment prior to stop and fully autonomous FSM. See docs/INTERFACE.md. No fabricated implementation or real motor control in bootstrap.
