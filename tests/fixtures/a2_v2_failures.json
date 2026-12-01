@@ -1,0 +1,189 @@
+{
+  "provenance": "synthetic",
+  "description": "All dimensions and dynamics are fictional, not A1 measurements.",
+  "environment": {
+    "dt_s": 0.05,
+    "duration_s": 40.0,
+    "finish_margin_m": 1.0,
+    "stopped_speed_mps": 0.01,
+    "start_s_m": 0.8,
+    "initial_lateral_m": 0.0,
+    "initial_yaw_rad": 0.0,
+    "sensors": {
+      "left": {
+        "period_s": 0.05,
+        "delay_s": 0.0,
+        "noise_std_m": 0.0,
+        "drop_probability": 0.0,
+        "drop_windows": [],
+        "timeout_probability": 0.0,
+        "missing_probability": 0.0,
+        "timeout_windows": [],
+        "missing_windows": [],
+        "min_incidence_cos": 0.0,
+        "max_range_m": 12.0,
+        "x_m": 0.15,
+        "y_m": 0.08,
+        "yaw_rad": 1.5707963267948966
+      },
+      "front": {
+        "period_s": 0.05,
+        "delay_s": 0.0,
+        "noise_std_m": 0.0,
+        "drop_probability": 0.0,
+        "drop_windows": [],
+        "timeout_probability": 0.0,
+        "missing_probability": 0.0,
+        "timeout_windows": [],
+        "missing_windows": [],
+        "min_incidence_cos": 0.0,
+        "max_range_m": 12.0,
+        "x_m": 0.25,
+        "y_m": 0.0,
+        "yaw_rad": 0.0
+      },
+      "right": {
+        "period_s": 0.05,
+        "delay_s": 0.0,
+        "noise_std_m": 0.0,
+        "drop_probability": 0.0,
+        "drop_windows": [],
+        "timeout_probability": 0.0,
+        "missing_probability": 0.0,
+        "timeout_windows": [],
+        "missing_windows": [],
+        "min_incidence_cos": 0.0,
+        "max_range_m": 12.0,
+        "x_m": 0.15,
+        "y_m": -0.08,
+        "yaw_rad": -1.5707963267948966
+      },
+      "camera": {
+        "period_s": 0.1,
+        "delay_s": 0.0,
+        "noise_std_m": 0.0,
+        "drop_probability": 0.0,
+        "drop_windows": [],
+        "invalid_probability": 0.0,
+        "invalid_windows": [],
+        "range_m": 1.5,
+        "sample_spacing_m": 0.08,
+        "fov_rad": 2.6179938779914944
+      }
+    },
+    "vehicle": {
+      "wheelbase_m": 0.2,
+      "width_m": 0.2,
+      "length_m": 0.35,
+      "front_extent_m": 0.28,
+      "max_steering_rad": 0.45,
+      "speed_per_pwm_mps": 3.0,
+      "pwm_deadzone": 0.0,
+      "max_speed_mps": 1.2,
+      "acceleration_mps2": 1.0,
+      "deceleration_mps2": 0.8,
+      "max_substep_m": 0.03,
+      "max_substep_yaw_rad": 0.03
+    }
+  },
+  "scenarios": [
+    {
+      "name": "corner_camera_loss",
+      "track": {
+        "points": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            2.0,
+            0.0
+          ],
+          [
+            2.0,
+            2.0
+          ],
+          [
+            4.0,
+            2.0
+          ]
+        ],
+        "width_m": 0.8,
+        "closed": false
+      },
+      "overrides": {
+        "start_s_m": 1.5,
+        "sensors": {
+          "camera": {
+            "invalid_windows": [
+              [
+                0.1,
+                2.0
+              ]
+            ]
+          }
+        },
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "intermittent_front_fault",
+      "track": {
+        "width_m": 0.8,
+        "closed": false,
+        "arc_step_deg": 12.0,
+        "segments": [
+          {
+            "straight_m": 8.0
+          }
+        ]
+      },
+      "overrides": {
+        "sensors": {
+          "front": {
+            "timeout_windows": [
+              [
+                1.0,
+                1.05
+              ],
+              [
+                1.1,
+                1.15
+              ],
+              [
+                1.2,
+                1.25
+              ],
+              [
+                1.3,
+                1.35
+              ]
+            ]
+          }
+        },
+        "duration_s": 8.0
+      }
+    },
+    {
+      "name": "insufficient_camera_path",
+      "track": {
+        "width_m": 0.8,
+        "closed": false,
+        "arc_step_deg": 12.0,
+        "segments": [
+          {
+            "straight_m": 8.0
+          }
+        ]
+      },
+      "overrides": {
+        "sensors": {
+          "camera": {
+            "range_m": 0.3
+          }
+        },
+        "duration_s": 8.0
+      }
+    }
+  ]
+}

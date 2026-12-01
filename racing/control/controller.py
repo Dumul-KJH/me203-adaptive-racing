@@ -24,9 +24,32 @@ class RacingController:
         self._last_time = None
         self._sample_times = None
         self._active = None
+        self._latched = False
+        self._corner_mode = False
+        self._recovery_since = None
+        self._recovery_times = None
+        self._recovery_count = 0
+        self._fault_times = None
+        self._step_times = None
+        self._last_restart_s = None
+        self._escalated = False
         self.last_reason = 'reset'
 
     def _stop(self, reason):
+        if not self._latched:
+            # Moving -> stopped. Chatter (a fault soon after the last restart)
+            # escalates the restart requirement; an isolated fault does not.
+            self._escalated = (self._last_restart_s is not None and self._last_time is not None
+                               and self._last_time - self._last_restart_s
+                               <= self.config.restart_escalation_window_s)
+        # Restart evidence must be newer than the samples present at the latest fault.
+        self._fault_times = self._step_times
+        if self._fault_times is None:
+            self._escalated = True  # Unknown fault evidence: always use the full hold.
+        self._latched = True
+        self._recovery_since = None
+        self._recovery_times = None
+        self._recovery_count = 0
         if self.wall:
             self.wall.reset()
         self._active = None
@@ -43,6 +66,9 @@ class RacingController:
 
     def _step(self, sensors, track, now_s):
         c = self.config
+        self._step_times = None
+        self._step_times = tuple(getattr(sensors, n).captured_at_s for n in ('left', 'front', 'right')) + (
+            track.captured_at_s,)
         if not isfinite(now_s):
             return self._stop('invalid_clock')
         if self._last_time is not None:
@@ -60,9 +86,15 @@ class RacingController:
             return self._stop('sensor_time_regression')
         self._sample_times = times
         camera_fresh = track.fresh(now_s, c.camera_max_age_s)
+        if camera_fresh:
+            self._corner_mode = not self.safety.parallel_model_applicable(track)
+        elif self._corner_mode:
+            return self._stop('corner_camera_unavailable')
         if camera_fresh and not self.safety.camera_agrees(sensors, track):
             return self._stop('camera_ultrasonic_disagreement')
         active = c.mode
+        if camera_fresh and not self.safety.parallel_model_applicable(track):
+            active = 'pure_pursuit'  # Corner geometry: camera tracking, shared range safety.
         if active == 'pure_pursuit':
             try:
                 if not camera_fresh:
@@ -91,5 +123,29 @@ class RacingController:
         command = self.safety.apply(ControlCommand(pwm, angle), sensors, now_s)
         if command == STOP_REQUEST:
             return self._stop('safety_output_stop')
+        if self._latched:
+            # Sensors this mode relies on: ultrasonics always, camera when it steers.
+            used = 4 if active == 'pure_pursuit' else 3
+            observations = self._step_times[:used]
+            if self._recovery_times is not None and len(observations) != len(self._recovery_times):
+                self._recovery_since = None
+                self._recovery_times = None
+                self._recovery_count = 0
+            if self._recovery_since is None:
+                self._recovery_since = now_s
+            reference = self._recovery_times
+            if reference is None and self._fault_times is not None:
+                reference = self._fault_times[:used]
+            if reference is None or all(a > b for a, b in zip(observations, reference)):
+                self._recovery_count += 1
+                self._recovery_times = observations
+            hold, samples = (c.restart_hold_s, c.restart_samples) if self._escalated else (0., 1)
+            if now_s - self._recovery_since + 1e-9 < hold or self._recovery_count < samples:
+                self.last_reason = 'restart_wait'
+                self.wall.reset()
+                return STOP_REQUEST
+            self._latched = False
+            self._last_restart_s = now_s
+            self.wall.reset()
         self.last_reason = active
         return command

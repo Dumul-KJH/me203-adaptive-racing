@@ -5,15 +5,17 @@ from math import atan2, hypot, sqrt
 def lookahead_point(centerline, distance):
     if len(centerline) < 2:
         raise ValueError('at least two observed points required')
-    if any(x <= 0 for x, _ in centerline):
-        raise ValueError('path must be in front of rear axle')
-    if any(b[0] <= a[0] for a, b in zip(centerline, centerline[1:])):
-        raise ValueError('non-forward path: unsupported sharp turn')
+    if centerline[0][0] <= 0:
+        raise ValueError('near path must be in front of rear axle')
     if hypot(*centerline[0]) > distance:
         raise ValueError('near path not observed')
     if hypot(*centerline[0]) == distance:
         return centerline[0]
     for (x, y), (nx, ny) in zip(centerline, centerline[1:]):
+        if nx <= 0:
+            raise ValueError('near path returns behind rear axle')
+        if nx == x and ny == y:
+            raise ValueError('duplicate near path point')
         if hypot(nx, ny) < distance:
             continue
         dx, dy = nx - x, ny - y
