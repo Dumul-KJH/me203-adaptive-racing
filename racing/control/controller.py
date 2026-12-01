@@ -1,11 +1,95 @@
-"""A owns this stub. No actual hardware access. Deliberately non-driving."""
+"""A2 hardware-free orchestration. All moving outputs are offline proposals only."""
+from math import isfinite
 from racing.interfaces import ControlCommand, SensorData, STOP_REQUEST, TrackState
+from racing.control.config import ControllerConfig
+from racing.control.wall_following import WallFollower
+from racing.control.pure_pursuit import steering
+from racing.control.safety import SafetyController
 
 
 class RacingController:
+    def __init__(self, config=None, *, execution='offline'):
+        if execution != 'offline':
+            raise ValueError('hardware execution disabled: A1/actuator validation pending')
+        if config is not None and not isinstance(config, ControllerConfig):
+            raise ValueError('expected validated ControllerConfig')
+        self.config = config
+        self.wall = WallFollower(config) if config else None
+        self.safety = SafetyController(config) if config else None
+        self.reset()
+
     def reset(self) -> None:
-        pass
+        if self.wall:
+            self.wall.reset()
+        self._last_time = None
+        self._sample_times = None
+        self._active = None
+        self.last_reason = 'reset'
+
+    def _stop(self, reason):
+        if self.wall:
+            self.wall.reset()
+        self._active = None
+        self.last_reason = reason
+        return STOP_REQUEST
 
     def step(self, sensors: SensorData, track: TrackState, now_s: float) -> ControlCommand:
-        # TODO(A): calibrated baseline, perception-assisted steering, safety and speed.
-        return STOP_REQUEST
+        if self.config is None:
+            return self._stop('unconfigured')
+        try:
+            return self._step(sensors, track, now_s)
+        except (ValueError, TypeError, AttributeError, ArithmeticError):
+            return self._stop('invalid_input_or_computation')
+
+    def _step(self, sensors, track, now_s):
+        c = self.config
+        if not isfinite(now_s):
+            return self._stop('invalid_clock')
+        if self._last_time is not None:
+            if now_s <= self._last_time:
+                return self._stop('non_increasing_clock')
+            if now_s - self._last_time > c.max_step_s:
+                self._last_time = now_s
+                return self._stop('control_gap')
+        self._last_time = now_s
+        reason = self.safety.check(sensors, now_s)
+        if reason:
+            return self._stop(reason)
+        times = tuple(getattr(sensors, n).captured_at_s for n in ('left', 'front', 'right'))
+        if self._sample_times and any(a < b for a, b in zip(times, self._sample_times)):
+            return self._stop('sensor_time_regression')
+        self._sample_times = times
+        camera_fresh = track.fresh(now_s, c.camera_max_age_s)
+        if camera_fresh and not self.safety.camera_agrees(sensors, track):
+            return self._stop('camera_ultrasonic_disagreement')
+        active = c.mode
+        if active == 'pure_pursuit':
+            try:
+                if not camera_fresh:
+                    raise ValueError('camera unavailable')
+                angle = steering(track, c)
+            except ValueError:
+                if not c.allow_wall_fallback:
+                    return self._stop('camera_path_unavailable')
+                active = 'wall'
+        if active == 'wall':
+            if not self.safety.wall_available(sensors):
+                return self._stop('ambiguous_wall_geometry')
+            # Fresh camera evidence of a turn cannot be ignored by wall fallback.
+            if camera_fresh:
+                try:
+                    camera_angle = steering(track, c)
+                except ValueError:
+                    return self._stop('ambiguous_camera_path')
+                if abs(camera_angle) > c.max_steering_rad / 2:
+                    return self._stop('corner_requires_camera_control')
+            if self._active != 'wall':
+                self.wall.reset()
+            angle = self.wall.step(sensors)
+        self._active = active
+        pwm = c.cautious_pwm if active == 'wall' or abs(angle) > c.max_steering_rad / 2 else c.cruise_pwm
+        command = self.safety.apply(ControlCommand(pwm, angle), sensors, now_s)
+        if command == STOP_REQUEST:
+            return self._stop('safety_output_stop')
+        self.last_reason = active
+        return command
