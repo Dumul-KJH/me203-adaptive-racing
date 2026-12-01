@@ -1,5 +1,40 @@
 # A2-V1 / V2 동일 조건 비교
 
+## 최종 V2 (`6001013`, escalation hysteresis)
+
+동일 suite/controller JSON hash, seed 7·19·41, 13 scenario × 3 mode = 117회. V1은 simulator 기준 `e103eae`에서 재실행했다. 기존 기록과 수치가 같은 것도 확인했다. V2 초안은 `b697f82`다.
+
+| 방식 | 완주 V1 / 초안 / 최종 | 충돌 | 정지 V1 / 초안 / 최종 | 재출발 V1 / 초안 / 최종 | 공통 성공 평균시간(s) V1 / 초안 / 최종 |
+|---|---:|---:|---:|---:|---:|
+| wall | 6 / 20 / 20 | 3 / 3 / 3 | 73 / 96 / 84 | 37 / 73 / 62 | 20.850 / 20.850 / 20.850 (6 run) |
+| pure_pursuit | 27 / 27 / 27 | 3 / 3 / 3 | 79 / 87 / 81 | 63 / 72 / 64 | 9.702 / 10.187 / 9.980 (27 run) |
+| pure_pursuit_fallback | 27 / 27 / 27 | 3 / 3 / 3 | 55 / 76 / 67 | 40 / 60 / 50 | 9.600 / 10.061 / 9.900 (27 run) |
+
+- 완주 상실과 충돌 증가는 V1 대비 0건, 초안 대비 0건이다.
+- PP 정지 진입 원인(V1 / 초안 / 최종):
+  - side_timestamp_skew 28 / 33 / 28
+  - 카메라 상실 33 / 38 / 38. 직선 `camera_path_unavailable`과 코너 `corner_camera_unavailable`을 합한 값이다.
+- delay_noise_drop의 PP 정지 합계는 49 / 54 / 48로 V1 이하가 됐다.
+- fallback의 증가분은 `corner_camera_unavailable` 19회(초안 23회)다. V1은 코너에서 카메라를 잃으면 평행벽 가정이 깨진 wall PD로 계속 주행했다. V2는 이 경우 의도적으로 정지한다. 이 정지를 제외하면 fallback 정지는 55 → 48이다. 정지 조건을 완화해 줄이지 않았다.
+- 초안에서 생긴 side_failures(+0.4s)·camera_restarts(+0.5s) 주행시간 증가와 side_failures의 최소 벽거리 악화(0.168→0.162m)는 최종에서 V1과 같아졌다.
+- **남은 악화:** delay_noise_drop의 PP/fallback 6개 run은 V1보다 느리고 최소 벽거리도 작다.
+  - PP seed7: 7.40 / 12.10 / 9.70s, 0.236 / 0.214 / 0.198m
+  - PP seed19: 9.50 / 13.55 / 13.05s, 0.212 / 0.159 / 0.188m
+  - PP seed41: 7.45 / 9.10 / 9.10s, 0.247 / 0.201 / 0.204m
+  - fallback도 같은 경향이다.
+  - seed7은 초안보다 2.4s 빠르지만 최소 벽거리는 0.016m 작다. 정지/재출발 동안의 속도 변화로 경로가 달라진 결과다.
+- 이 수치는 가상 fault 모델 결과다. 실제 fault 분포에서 같은 효과가 난다는 주장이 아니다.
+
+추가 9회 실패 스트레스 시험(seed 7, 정지/재출발, V1 / 초안 / 최종):
+- corner_camera_loss: 1/0 / 2/1 / 2/1
+- intermittent_front_fault wall: 4/4 / 1/1 / 2/2
+- intermittent_front_fault PP·fallback: 4/4 / 1/1 / 1/1
+- insufficient_camera_path: 1/0 / 1/0 / 1/0
+
+모든 run은 8s 제한 안에 미완주다.
+
+## V2 초안 (`b697f82`, 모든 fault에 0.1s/2샘플) — 기록 보존
+
 | 방식 | 완주 V1→V2 | 충돌 V1→V2 | 정지 V1→V2 | 재출발 V1→V2 |
 |---|---:|---:|---:|---:|
 | wall | 6 → 20 | 3 → 3 | 73 → 96 | 37 → 73 |
@@ -30,8 +65,8 @@ wall은 V2에서 코너 카메라 보조를 사용하는 hybrid 정책이다. �
 
 ## 검증과 근거
 
-69개 unit test 통과. 기존 기대값 변경은 전체 경로 단조성/코너 camera assist/정상 코너 불일치의 계약 변화에 한정한다. simulator engine, 기존 suite 및 controller fixture, interfaces, B 담당 파일은 e103eae와 동일하다.
+초안 시점 69개, 최종 72개 unit test 통과. 최종에서 바뀐 기존 기대값은 hysteresis 테스트 3개다. 직전 재출발을 만든 뒤 escalated 경로를 검사하도록 바꿨다. 반복 샘플 거부, 짧은 정상 구간 무재출발, hold+샘플 동시 요구라는 원래 의도는 유지했다. 기존 기대값 변경은 전체 경로 단조성/코너 camera assist/정상 코너 불일치의 계약 변화에 한정한다. simulator engine, 기존 suite 및 controller fixture, interfaces, B 담당 파일은 e103eae와 동일하다.
 
-실험 소스 커밋은 b697f82이며 summary.json에 전체 SHA 및 clean 상태, A2 소스 hash를 기록했다. 결과 문서 추가 커밋은 알고리즘을 바꾸지 않는다. 원본 117회는 기존 출력 폴더에 보존한다. 비교 도구는 동일 input hash/seed/environment/track/초기 pose를 확인한 뒤 실행한다.
+초안 실험 소스 커밋은 b697f82, 최종 실험 소스 커밋은 6001013(clean)이며 summary.json에 전체 SHA 및 clean 상태, A2 소스 hash를 기록했다. 결과 문서 추가 커밋은 알고리즘을 바꾸지 않는다. 원본 117회는 기존 출력 폴더에 보존한다. 비교 도구는 동일 input hash/seed/environment/track/초기 pose를 확인한 뒤 실행한다.
 
 내일 필요한 실측과 모델 한계는 A2_V2.md를 따른다. A2-V2는 전체 성능 개선 완료가 아닌 실차 미검증 Draft이다. Issue #2 종료/main 병합/하드웨어 구동 없음.
