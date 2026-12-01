@@ -46,6 +46,9 @@ class ControllerConfig:
     restart_hold_s: float = 0.1
     restart_samples: int = 2
     straight_heading_tolerance_rad: float = 0.2
+    # A fault within this time after the previous restart is treated as chatter:
+    # the next restart then needs restart_hold_s and restart_samples.
+    restart_escalation_window_s: float = 0.5
 
     def __post_init__(self):
         if self.provenance not in ('simulation', 'measured'):
