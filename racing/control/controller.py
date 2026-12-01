@@ -24,9 +24,18 @@ class RacingController:
         self._last_time = None
         self._sample_times = None
         self._active = None
+        self._latched = False
+        self._corner_mode = False
+        self._recovery_since = None
+        self._recovery_times = None
+        self._recovery_count = 0
         self.last_reason = 'reset'
 
     def _stop(self, reason):
+        self._latched = True
+        self._recovery_since = None
+        self._recovery_times = None
+        self._recovery_count = 0
         if self.wall:
             self.wall.reset()
         self._active = None
@@ -60,9 +69,15 @@ class RacingController:
             return self._stop('sensor_time_regression')
         self._sample_times = times
         camera_fresh = track.fresh(now_s, c.camera_max_age_s)
+        if camera_fresh:
+            self._corner_mode = not self.safety.parallel_model_applicable(track)
+        elif self._corner_mode:
+            return self._stop('corner_camera_unavailable')
         if camera_fresh and not self.safety.camera_agrees(sensors, track):
             return self._stop('camera_ultrasonic_disagreement')
         active = c.mode
+        if camera_fresh and not self.safety.parallel_model_applicable(track):
+            active = 'pure_pursuit'  # Corner geometry: camera tracking, shared range safety.
         if active == 'pure_pursuit':
             try:
                 if not camera_fresh:
@@ -91,5 +106,24 @@ class RacingController:
         command = self.safety.apply(ControlCommand(pwm, angle), sensors, now_s)
         if command == STOP_REQUEST:
             return self._stop('safety_output_stop')
+        if self._latched:
+            observations = times + ((track.captured_at_s,) if active == 'pure_pursuit' else ())
+            if self._recovery_times is not None and len(observations) != len(self._recovery_times):
+                self._recovery_since = None
+                self._recovery_times = None
+                self._recovery_count = 0
+            if self._recovery_since is None:
+                self._recovery_since = now_s
+            if self._recovery_times is None or (len(observations) == len(self._recovery_times)
+                    and all(a > b for a, b in zip(observations, self._recovery_times))):
+                self._recovery_count += 1
+                self._recovery_times = observations
+            if (now_s - self._recovery_since + 1e-9 < c.restart_hold_s
+                    or self._recovery_count < c.restart_samples):
+                self.last_reason = 'restart_wait'
+                self.wall.reset()
+                return STOP_REQUEST
+            self._latched = False
+            self.wall.reset()
         self.last_reason = active
         return command

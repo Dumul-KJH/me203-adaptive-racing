@@ -42,6 +42,11 @@ class ControllerConfig:
     cautious_pwm: float
     max_pwm: float
 
+    # Synthetic policy defaults, not measured vehicle properties.
+    restart_hold_s: float = 0.1
+    restart_samples: int = 2
+    straight_heading_tolerance_rad: float = 0.2
+
     def __post_init__(self):
         if self.provenance not in ('simulation', 'measured'):
             raise ValueError('configuration must explicitly identify its provenance')
@@ -76,6 +81,10 @@ class ControllerConfig:
             raise ValueError('corridor must fit vehicle and margins')
         if abs(self.target_lateral_m) > self.wall_max_error_m:
             raise ValueError('target outside permitted wall-following error')
+        if type(self.restart_samples) is not int or self.restart_samples < 2:
+            raise ValueError('restart_samples must be an integer >= 2')
+        if self.straight_heading_tolerance_rad >= pi / 2:
+            raise ValueError('invalid straight model tolerance')
         if self.comparison_max_x_m > self.lookahead_m:
             raise ValueError('comparison must use a near-field point')
 

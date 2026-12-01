@@ -193,7 +193,8 @@ class ClosedLoopTests(unittest.TestCase):
         s=suite(); scenario=deepcopy(next(x for x in s['scenarios'] if x['name']=='normal_corner_observation'))
         scenario['overrides']['duration_s']=.2
         r=simulate(s,scenario,controller(),'pure_pursuit',7)
-        self.assertIn('camera_ultrasonic_disagreement',r['summary']['stop_reason_ticks'])
+        self.assertNotIn('camera_ultrasonic_disagreement',r['summary']['stop_reason_ticks'])
+        self.assertGreater(r['summary']['progress_m'], 0)
         self.assertAlmostEqual(r['rows'][0]['wall_error_m'],1.)
         self.assertAlmostEqual(r['rows'][0]['camera_first_y_m'],0.)
 

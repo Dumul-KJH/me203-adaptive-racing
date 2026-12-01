@@ -1,5 +1,5 @@
 """Conservative offline safety gate; zero PWM is NOT a verified physical brake."""
-from math import isfinite
+from math import isfinite, atan2
 from racing.interfaces import ControlCommand, STOP_REQUEST
 from racing.control.wall_following import wall_geometry
 
@@ -37,8 +37,22 @@ class SafetyController:
         return (front >= c.wall_front_clear_m and width <= c.wall_max_width_m
                 and abs(error) <= c.wall_max_error_m)
 
+    def parallel_model_applicable(self, track):
+        # Without evidence of a straight, forward corridor, side ranges are
+        # collision observations only, not measurements of a shared cross-section.
+        points = track.centerline
+        if len(points) < 2:
+            return False
+        for a, b in zip(points, points[1:]):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            if dx <= 0 or abs(atan2(dy, dx)) > self.config.straight_heading_tolerance_rad:
+                return False
+        return True
+
     def camera_agrees(self, sensors, track):
         c = self.config
+        if not self.parallel_model_applicable(track):
+            return True  # No lateral fusion; check/apply still enforce every range guard.
         # Centerline near the vehicle should agree with the requested corridor offset.
         # A distant corner point is not a lateral-error measurement.
         error, _ = wall_geometry(sensors, c)

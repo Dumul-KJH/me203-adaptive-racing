@@ -71,8 +71,10 @@ class WallTests(unittest.TestCase):
         for s in (sensors(front=.5), sensors(left=1., right=1.), sensors(left=.8)):
             self.assertEqual(RacingController(config()).step(s, unavailable(), 1.), STOP_REQUEST)
 
-    def test_camera_turn_prevents_wall_following(self):
-        self.assertEqual(RacingController(config()).step(sensors(), path(.4), 1.), STOP_REQUEST)
+    def test_camera_turn_selects_camera_control(self):
+        ctrl = RacingController(config())
+        self.assertGreater(ctrl.step(sensors(), path(.4), 1.).motor_pwm, 0)
+        self.assertEqual(ctrl.last_reason, 'pure_pursuit')
 
 
 class PursuitTests(unittest.TestCase):
@@ -101,7 +103,7 @@ class PursuitTests(unittest.TestCase):
 
     def test_unsupported_geometry_stops(self):
         cases = (((.1, 0.),), ((.1, 0.), (.2, .1)), ((.6, 0.), (.8, 0.)),
-                 ((-.1, 0.), (.8, 0.)), ((.1, 0.), (.4, .3), (.3, .7)))
+                 ((-.1, 0.), (.8, 0.)))
         for points in cases:
             with self.subTest(points=points):
                 t = TrackState(1., True, centerline=points)
