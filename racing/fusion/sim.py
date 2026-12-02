@@ -8,13 +8,19 @@ What is simulated:
     * Ultrasonic sensors fired one after another, modelled as a few rays in a
       cone. A ray hitting a wall at a grazing angle returns no echo, and no
       echo within range gives a TIMEOUT sample.
-    * A camera that reports the track centreline ahead (inside a field of view
-      and distance window) with noise, latency and optional dropouts.
+    * Camera, two modes:
+      - "ideal": the track centreline ahead (inside a field of view and
+        distance window) with noise, latency and optional dropouts.
+      - "perception" (--perception): the wall-floor boundary a pinhole camera
+        would see from the bouncing car (pitch / roll / height oscillation and
+        mounting error) is rendered per image column with pixel noise, and
+        racing/fusion/perception.py turns it into the TrackState.
 
 What is NOT simulated:
-    * Real image processing. The camera model hands the controller an ideal
-      centreline plus noise, so it says nothing about whether the real low
-      camera can detect the walls.
+    * Real images. Perception mode starts from an exact boundary plus noise;
+      whether boundary.py can find that boundary in real track images (floor
+      and wall colours, lighting, tape lines) is not tested here.
+    * Bounce that depends on speed or the track surface (it is a fixed sinusoid).
     * Wheel slip, battery sag, sensor cross-talk and the real track layout.
 
 Results from this file are simulation results only. They are not evidence
@@ -29,8 +35,9 @@ import random
 from typing import List, Optional, Sequence, Tuple
 
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
+from racing.fusion.camera_model import CameraPose, PinholeCamera
 from racing.fusion.controller import FusionController
-from racing.fusion.params import FusionParams
+from racing.fusion.params import FusionParams, PerceptionParams
 
 
 # =====================================================================
@@ -79,6 +86,22 @@ class SimParams:
     camera_dropout: float = 0.0            # probability that a frame is invalid
     camera_confidence: float = 0.8
     camera_corner_curvature: float = 1.0   # 1/m, used for the reported corner distance
+    # "ideal": hand the controller the true centreline plus noise.
+    # "perception": render the wall-floor boundary seen by a pinhole camera on
+    # a bouncing car and run racing/fusion/perception.py on it.
+    camera_mode: str = "ideal"
+    camera_columns_step_px: int = 6        # one boundary sample every N image columns
+    camera_pixel_noise: float = 0.5        # boundary noise in pixels
+    camera_render_range_m: float = 2.0     # walls farther than this are not seen (open floor)
+    # Mounting error of the camera at rest (true value minus PerceptionParams value).
+    camera_pitch_error_rad: float = 0.0
+    camera_roll_error_rad: float = 0.0
+    camera_height_error_m: float = 0.0
+    # Suspension bounce (sinusoids; assumed, not measured).
+    bounce_pitch_rad: float = 0.0
+    bounce_roll_rad: float = 0.0
+    bounce_height_m: float = 0.0
+    bounce_freq_hz: float = 3.0
 
     # ---- Loop timing ----
     control_period_s: float = 1 / 30
@@ -217,6 +240,44 @@ class Track:
 
 
 # =====================================================================
+# Synthetic camera image (wall-floor boundary only)
+# =====================================================================
+
+def render_boundary(track: "Track", cam: PinholeCamera, pose: CameraPose, lens_x: float, lens_y: float,
+                    yaw: float, idx: int, step_px: int, noise_px: float, max_range_m: float,
+                    rng: random.Random) -> List[Tuple[float, Optional[float]]]:
+    """Wall-floor boundary per image column, as the image part (boundary.py) would report it.
+
+    Each image column is the image of a straight line on the floor. That floor
+    line is ray cast against the walls; the first hit is projected back with
+    the true (bounced) camera pose. No hit within range gives (u, None).
+    (lens_x, lens_y) is the lens position in the world frame.
+    """
+    c, s = math.cos(yaw), math.sin(yaw)
+    columns: List[Tuple[float, Optional[float]]] = []
+    for u in range(step_px // 2, cam.width, step_px):
+        near = cam.ground_from_pixel(u, cam.height - 1, pose)
+        far = cam.ground_from_pixel(u, cam.height - 40, pose)
+        if near is None or far is None:
+            columns.append((u, None))
+            continue
+        bearing = math.atan2(far[1] - near[1], far[0] - near[0])
+        ox, oy = lens_x + near[0] * c - near[1] * s, lens_y + near[0] * s + near[1] * c
+        hit = track.raycast(ox, oy, yaw + bearing, idx, max_range_m)
+        if hit is None:
+            columns.append((u, None))
+            continue
+        gx, gy = near[0] + hit[0] * math.cos(bearing), near[1] + hit[0] * math.sin(bearing)
+        image = cam.project_ground(gx, gy, pose)
+        if image is None:
+            columns.append((u, None))
+            continue
+        v = image[1] + rng.gauss(0.0, noise_px)
+        columns.append((u, max(0.0, min(cam.height - 1.0, v))))
+    return columns
+
+
+# =====================================================================
 # Simulation
 # =====================================================================
 
@@ -230,18 +291,36 @@ class SimResult:
     min_clearance_m: float
     stop_reason: str
     mode_counts: dict = field(default_factory=dict)
+    camera_stats: dict = field(default_factory=dict)
 
 
 class Simulator:
     def __init__(self, sim: SimParams = None, params: FusionParams = None,
                  segments: Sequence[object] = None, track_width_m: Optional[float] = None,
-                 track_width_max_m: Optional[float] = None):
+                 track_width_max_m: Optional[float] = None, perception: Optional[PerceptionParams] = None):
         self.sim = sim or SimParams()
         self.params = params_for_sim(self.sim, params)
         width = track_width_m if track_width_m is not None else self.params.track.width_m
         self.track = Track(segments or example_segments(), width, width_max_m=track_width_max_m)
         self.rng = random.Random(self.sim.seed)
         self.controller = FusionController(self.params)
+        self.perception = None
+        if self.sim.camera_mode == "perception":
+            from racing.fusion.perception import WallPerception
+            pp = perception or PerceptionParams()
+            if pp.lens_x_m is None:
+                pp = replace(pp, lens_x_m=self.sim.camera_x_m)
+            if pp.front_sensor_ahead_of_lens_m is None:
+                pp = replace(pp, front_sensor_ahead_of_lens_m=self.sim.front_sensor_x_m - self.sim.camera_x_m)
+            self.perception_params = pp
+            self.cam = PinholeCamera(pp.image_width_px, pp.image_height_px, pp.vfov_rad)
+            self.perception = WallPerception(pp, self.params, seed=self.sim.seed)
+        elif self.sim.camera_mode != "ideal":
+            raise ValueError(f"unknown camera mode {self.sim.camera_mode!r}")
+        self.camera_stats = {"frames": 0, "valid": 0, "straight": 0, "bend": 0, "opening": 0,
+                             "pitch_err_sum": 0.0, "pitch_err_max": 0.0, "pitch_n": 0,
+                             "lateral_err_sum": 0.0, "lateral_err_max": 0.0, "lateral_n": 0,
+                             "heading_err_sum": 0.0}
 
     # ---- Sensors -------------------------------------------------------
     def _ultrasonic(self, x, y, yaw, idx, which: int, now: float) -> RangeSample:
@@ -267,10 +346,50 @@ class Simulator:
             return RangeSample(now, RangeStatus.INVALID)
         return RangeSample(now, RangeStatus.OK, best)
 
-    def _camera(self, x, y, yaw, idx, now: float) -> TrackState:
+    def true_pose(self, t: float) -> CameraPose:
+        """Camera pose of the simulated car at time t (mounting error + bounce)."""
+        s, pp = self.sim, self.perception_params
+        w = 2 * math.pi * s.bounce_freq_hz * t
+        return CameraPose(pp.tilt_rad + s.camera_pitch_error_rad + s.bounce_pitch_rad * math.sin(w),
+                          s.camera_roll_error_rad + s.bounce_roll_rad * math.sin(0.77 * w + 1.0),
+                          pp.height_m + s.camera_height_error_m + s.bounce_height_m * math.sin(1.13 * w + 2.0))
+
+    def _perceived_camera(self, x, y, yaw, idx, now: float, sensors: SensorData) -> TrackState:
+        s, tr, st = self.sim, self.track, self.camera_stats
+        pose = self.true_pose(now)
+        c, si = math.cos(yaw), math.sin(yaw)
+        lx, ly = self.perception_params.lens_x_m, self.perception_params.lens_y_m
+        columns = render_boundary(tr, self.cam, pose, x + lx * c - ly * si, y + lx * si + ly * c, yaw, idx,
+                                  s.camera_columns_step_px, s.camera_pixel_noise, s.camera_render_range_m,
+                                  self.rng)
+        state = self.perception.update(columns, now, sensors)
+        dbg = self.perception.debug
+        st["frames"] += 1
+        st["valid"] += state.valid
+        st["straight"] += dbg.mode == "STRAIGHT"
+        st["bend"] += dbg.mode == "BEND"
+        st["opening"] += dbg.mode == "OPENING"
+        if dbg.pitch_measured:
+            err = abs(dbg.pitch_rad - pose.pitch_rad)
+            st["pitch_err_sum"] += err
+            st["pitch_err_max"] = max(st["pitch_err_max"], err)
+            st["pitch_n"] += 1
+        if dbg.mode == "STRAIGHT":
+            err = abs(state.lateral_error_m + tr.lateral(x, y, idx))
+            st["lateral_err_sum"] += err
+            st["lateral_err_max"] = max(st["lateral_err_max"], err)
+            st["lateral_n"] += 1
+            true_heading = tr.hs[idx] - yaw
+            st["heading_err_sum"] += abs(math.atan2(math.sin(state.heading_error_rad - true_heading),
+                                                    math.cos(state.heading_error_rad - true_heading)))
+        return state
+
+    def _camera(self, x, y, yaw, idx, now: float, sensors: Optional[SensorData] = None) -> TrackState:
         s, tr = self.sim, self.track
         if not s.camera_enabled or self.rng.random() < s.camera_dropout:
             return TrackState(now)
+        if self.perception is not None:
+            return self._perceived_camera(x, y, yaw, idx, now, sensors)
         c, si = math.cos(yaw), math.sin(yaw)
         span = int((s.camera_x_m + s.camera_far_m + 0.3) / tr.step_m)
         stride = 3
@@ -343,7 +462,7 @@ class Simulator:
                     samples[k] = self._ultrasonic(x, y, yaw, idx, k, t)
                     next_us[k] += s.us_cycle_s
             if t >= next_camera:
-                pending.append((t + s.camera_latency_s, self._camera(x, y, yaw, idx, t)))
+                pending.append((t + s.camera_latency_s, self._camera(x, y, yaw, idx, t, SensorData(*samples))))
                 next_camera += s.camera_period_s
             while pending and pending[0][0] <= t:
                 track_state = pending.pop(0)[1]
@@ -398,7 +517,19 @@ class Simulator:
                 still_since = None
 
         return SimResult(reason == "finished", len(lap_times), lap_times, t,
-                         collisions, min_clear, reason, modes)
+                         collisions, min_clear, reason, modes, self._camera_summary())
+
+    def _camera_summary(self) -> dict:
+        st = self.camera_stats
+        if not st["frames"]:
+            return {}
+        return {"frames": st["frames"], "valid": st["valid"], "straight": st["straight"],
+                "bend": st["bend"], "opening": st["opening"],
+                "pitch_err_mean_deg": math.degrees(st["pitch_err_sum"] / st["pitch_n"]) if st["pitch_n"] else None,
+                "pitch_err_max_deg": math.degrees(st["pitch_err_max"]) if st["pitch_n"] else None,
+                "lateral_err_mean_m": st["lateral_err_sum"] / st["lateral_n"] if st["lateral_n"] else None,
+                "lateral_err_max_m": st["lateral_err_max"] if st["lateral_n"] else None,
+                "heading_err_mean_deg": math.degrees(st["heading_err_sum"] / st["lateral_n"]) if st["lateral_n"] else None}
 
 
 def main(argv=None) -> None:
@@ -411,10 +542,32 @@ def main(argv=None) -> None:
     ap.add_argument("--camera-dropout", type=float, default=0.0, help="probability of an invalid camera frame")
     ap.add_argument("--no-camera", action="store_true", help="ultrasonic-only run")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--perception", action="store_true",
+                    help="render the wall-floor boundary and run perception.py instead of the ideal camera")
+    ap.add_argument("--no-shake-compensation", action="store_true",
+                    help="perception without pitch / roll / height estimation (for comparison)")
+    ap.add_argument("--bounce-pitch-deg", type=float, default=0.0, help="pitch bounce amplitude")
+    ap.add_argument("--bounce-roll-deg", type=float, default=0.0, help="roll bounce amplitude")
+    ap.add_argument("--bounce-height-mm", type=float, default=0.0, help="lens height bounce amplitude")
+    ap.add_argument("--bounce-freq", type=float, default=3.0, help="bounce frequency in Hz")
+    ap.add_argument("--pitch-error-deg", type=float, default=0.0, help="camera pitch mounting error")
+    ap.add_argument("--roll-error-deg", type=float, default=0.0, help="camera roll mounting error")
+    ap.add_argument("--height-error-mm", type=float, default=0.0, help="lens height mounting error")
+    ap.add_argument("--pixel-noise", type=float, default=0.5, help="boundary noise in pixels")
     args = ap.parse_args(argv)
-    sim = SimParams(camera_enabled=not args.no_camera, camera_dropout=args.camera_dropout, seed=args.seed)
-    result = Simulator(sim, track_width_m=args.track_width, track_width_max_m=args.track_width_max).run(
-        laps=args.laps, max_time_s=args.max_time)
+    sim = SimParams(camera_enabled=not args.no_camera, camera_dropout=args.camera_dropout, seed=args.seed,
+                    camera_mode="perception" if args.perception else "ideal",
+                    camera_pixel_noise=args.pixel_noise,
+                    camera_pitch_error_rad=math.radians(args.pitch_error_deg),
+                    camera_roll_error_rad=math.radians(args.roll_error_deg),
+                    camera_height_error_m=args.height_error_mm / 1000,
+                    bounce_pitch_rad=math.radians(args.bounce_pitch_deg),
+                    bounce_roll_rad=math.radians(args.bounce_roll_deg),
+                    bounce_height_m=args.bounce_height_mm / 1000, bounce_freq_hz=args.bounce_freq)
+    compensate = not args.no_shake_compensation
+    perception = PerceptionParams(estimate_pitch=compensate, estimate_roll_height=compensate)
+    result = Simulator(sim, track_width_m=args.track_width, track_width_max_m=args.track_width_max,
+                       perception=perception).run(laps=args.laps, max_time_s=args.max_time)
     print("SIMULATION ONLY - not a real vehicle result")
     print(f"result:      {result.stop_reason}")
     print(f"laps:        {result.laps_completed}/{args.laps}")
@@ -425,6 +578,12 @@ def main(argv=None) -> None:
     print("controller modes (control steps):")
     for mode, count in sorted(result.mode_counts.items(), key=lambda item: -item[1]):
         print(f"  {mode:20s} {count}")
+    if result.camera_stats:
+        print("camera perception:")
+        for key, value in result.camera_stats.items():
+            if isinstance(value, float):
+                value = f"{value:.4f}"
+            print(f"  {key:20s} {value}")
 
 
 if __name__ == "__main__":

@@ -297,3 +297,170 @@ class HardwareParams:
         if not 0 < self.steer_at_max <= 1:
             issues.append("steer_at_max must be in (0, 1]")
         return issues
+
+
+# =====================================================================
+# Racing camera perception (used only when the camera is enabled)
+# =====================================================================
+
+@dataclass
+class PerceptionParams:
+    # ---- Camera geometry ----
+    # [MEASURE] Lens height above the floor at rest. About 24 mm.
+    height_m: float = 0.024
+    # [MEASURE] Downward tilt of the camera at rest. About 8 deg.
+    tilt_rad: float = math.radians(8.0)
+    # [MEASURE] Vertical field of view of the processed 4:3 image (estimate).
+    vfov_rad: float = math.radians(48.0)
+    # Processed image size (frames are resized to this and rotated by 180 deg).
+    image_width_px: int = 320
+    image_height_px: int = 240
+    # [MEASURE] Lens position forward of the rear axle centre. Unknown until
+    # the axle positions are measured (the lens is near the body front).
+    lens_x_m: Optional[float] = None
+    # [MEASURE] Lens position left of the vehicle centreline (0 = centred).
+    lens_y_m: float = 0.0
+    # [MEASURE] How far the front ultrasonic sensor face is ahead of the lens.
+    # Needed only for the front-wall pitch estimate below (off while None).
+    front_sensor_ahead_of_lens_m: Optional[float] = None
+
+    # ---- Shake (suspension) compensation ----
+    # Estimate the pitch every frame from the vanishing point of the two wall lines.
+    estimate_pitch: bool = True
+    # Estimate camera roll and height from the side ultrasonic wall distances.
+    estimate_roll_height: bool = True
+    # Where no vanishing point is visible (bends, corners), estimate the pitch
+    # from a wall straight ahead whose distance the front ultrasonic measures.
+    # Needs front_sensor_ahead_of_lens_m.
+    estimate_pitch_from_front: bool = True
+    # [TUNE] Front ultrasonic samples older than this, or farther than the
+    # range below, are not used for the pitch.
+    front_pitch_max_age_s: float = 0.1
+    front_pitch_max_range_m: float = 0.8
+    # [TUNE] Largest pitch / roll change from rest that is accepted.
+    max_pitch_change_rad: float = math.radians(6.0)
+    max_roll_rad: float = math.radians(5.0)
+    # [TUNE] Allowed height range as a fraction of height_m.
+    height_frac_range: Tuple[float, float] = (0.6, 1.5)
+    # [TUNE] Smoothing of the per-frame pitch estimate (1 = no smoothing).
+    pitch_alpha: float = 0.7
+    # [TUNE] Smoothing of the roll / height calibration (small = slow).
+    calib_alpha: float = 0.05
+    # [TUNE] How fast pitch, roll and height return to rest when they cannot be measured.
+    hold_decay: float = 0.1
+    # [TUNE] Roll / height are only calibrated while the car is nearly parallel
+    # to the walls (the side ultrasonics then measure the wall offsets).
+    calib_max_heading_rad: float = math.radians(4.0)
+    calib_grid: int = 9                    # roll values scanned before bisection
+    calib_iterations: int = 12
+
+    # ---- Wall line fitting (image space) ----
+    # [TUNE] RANSAC inlier distance in pixels and minimum inliers per wall line.
+    line_tolerance_px: float = 1.5
+    min_line_points: int = 8
+    ransac_iterations: int = 40
+    # [TUNE] Smallest |dv/du| for a side wall line (rejects the front wall).
+    min_side_slope: float = 0.02
+    # [TUNE] Wall lines (and so the pitch) use only points nearer than this.
+    line_fit_range_m: float = 1.0
+    # [TUNE] Straight only when at least this fraction of each side's near points
+    # lie on its line (curved walls in bends fail this).
+    straight_inlier_frac: float = 0.8
+    # [TUNE] Wall lines are not evaluated closer to the horizon than this
+    # (normalised image units, about 5 px), where the floor distance blows up.
+    horizon_margin: float = 0.02
+
+    # ---- Track estimate ----
+    # [TUNE] Boundary points farther than this from the lens are ignored.
+    max_range_m: float = 0.9
+    # [TUNE] A column with free floor beyond this counts as open.
+    open_range_m: float = 0.8
+    # [TUNE] A wall straight ahead closer than this means a corner.
+    corner_detect_m: float = 0.6
+    # [TUNE] Half angle of the "straight ahead" cone used for the front wall.
+    front_cone_rad: float = math.radians(10.0)
+    # [TUNE] Distance to the target point in corner mode.
+    corner_target_m: float = 0.45
+    # [TUNE] Centreline points are reported from this distance ahead of the
+    # rear axle up to the target distance, every step.
+    path_start_m: float = 0.1
+    path_end_m: float = 0.7
+    path_step_m: float = 0.05
+    # [TUNE] A straight whose camera width is outside the track width range by
+    # more than this is rejected (bad fit or bad pose).
+    width_tolerance_m: float = 0.08
+    # [TUNE] Smoothing of the track width measured by the camera on straights.
+    width_alpha: float = 0.1
+    # [TUNE] Bend / corner centreline from the walls (see perception._offset_centreline).
+    chunk_gap_m: float = 0.15              # wall points farther apart start a new wall piece
+    normal_window: int = 2                 # neighbours used for the wall direction
+    offset_clearance_tol_m: float = 0.05   # allowed shortfall from half a width to other walls
+    min_path_points: int = 2               # fewer centreline bins -> fall back to the opening
+    # [TUNE] Confidence reported in straight, bend and opening mode.
+    straight_confidence: float = 0.8
+    corner_confidence: float = 0.6
+    opening_confidence: float = 0.4
+
+    def problems(self) -> List[str]:
+        issues = []
+        if self.lens_x_m is None:
+            issues.append("perception.lens_x_m is not measured yet (lens forward of the rear axle)")
+        numbers = [self.height_m, self.tilt_rad, self.vfov_rad, self.lens_y_m, self.max_range_m,
+                   self.open_range_m, self.corner_detect_m, self.corner_target_m]
+        if not all(math.isfinite(x) for x in numbers):
+            issues.append("perception values must be finite")
+        elif not (self.height_m > 0 and 0 < self.vfov_rad < math.pi and -0.5 < self.tilt_rad < 1.2
+                  and self.image_width_px > 0 and self.image_height_px > 0):
+            issues.append("camera geometry is invalid")
+        if not (0 < self.open_range_m <= self.max_range_m and 0 < self.corner_detect_m
+                and 0 < self.corner_target_m and 0 < self.path_start_m < self.path_end_m
+                and self.path_step_m > 0):
+            issues.append("perception ranges are invalid")
+        if not (0 < self.pitch_alpha <= 1 and 0 < self.calib_alpha <= 1 and 0 <= self.hold_decay <= 1):
+            issues.append("perception smoothing factors must be in (0, 1]")
+        low, high = self.height_frac_range
+        if not 0 < low <= 1 <= high:
+            issues.append("height_frac_range must contain 1")
+        if self.front_sensor_ahead_of_lens_m is not None and not math.isfinite(self.front_sensor_ahead_of_lens_m):
+            issues.append("front_sensor_ahead_of_lens_m must be finite")
+        if not (0 < self.line_fit_range_m and 0 < self.straight_inlier_frac <= 1 and 0 < self.width_alpha <= 1
+                and self.calib_grid >= 3 and self.max_roll_rad > 0 and self.max_pitch_change_rad > 0):
+            issues.append("perception fitting values are invalid")
+        return issues
+
+
+@dataclass
+class BoundaryParams:
+    """Image part of the racing camera: where the floor ends in each column.
+
+    The floor and wall colours of the real track are not known yet. By
+    default the floor colour is learned every frame from a patch at the bottom
+    of the image (always floor a few centimetres ahead of the low camera).
+    """
+    # One boundary sample every N image columns.
+    column_step_px: int = 6
+    # [TUNE] Bottom patch used as the floor colour sample: rows from the
+    # bottom, and the middle fraction of the image width.
+    floor_patch_rows: int = 12
+    floor_patch_width_frac: float = 0.5
+    # [TUNE] A pixel is floor when every BGR channel is within
+    # clip(floor_sigma * patch std, min_tolerance, max_tolerance) of the patch mean.
+    floor_sigma: float = 3.0
+    min_tolerance: float = 18.0
+    max_tolerance: float = 60.0
+    # [MEASURE] Fixed floor colour (B, G, R) and tolerance, used instead of the
+    # bottom patch when set (for example if the patch is often not floor).
+    floor_color_bgr: Optional[Tuple[float, float, float]] = None
+    floor_tolerance: float = 30.0
+    # [TUNE] Consecutive non-floor rows needed for a wall (rejects specks).
+    min_wall_run_px: int = 3
+
+    def problems(self) -> List[str]:
+        issues = []
+        if self.column_step_px < 1 or self.floor_patch_rows < 1 or self.min_wall_run_px < 1:
+            issues.append("boundary: column step, patch rows and wall run must be at least 1")
+        if not 0 < self.floor_patch_width_frac <= 1:
+            issues.append("boundary: floor_patch_width_frac must be in (0, 1]")
+        if not 0 <= self.min_tolerance <= self.max_tolerance:
+            issues.append("boundary: need 0 <= min_tolerance <= max_tolerance")
+        return issues
