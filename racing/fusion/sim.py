@@ -39,21 +39,26 @@ from racing.fusion.params import FusionParams
 
 @dataclass
 class SimParams:
-    # ---- Vehicle (assumed values for simulation only) ----
-    wheelbase_m: float = 0.17
-    length_m: float = 0.26
+    # ---- Vehicle ----
+    # Measured: wheelbase 180 mm, body 250 x 150 mm.
+    wheelbase_m: float = 0.18
+    length_m: float = 0.25
     width_m: float = 0.15
-    rear_overhang_m: float = 0.05          # rear axle to rear bumper
+    # Assumed: the 70 mm of overhang split evenly front and rear (not measured).
+    rear_overhang_m: float = 0.035         # rear axle to rear of the body
+    # Assumed wheel angle at the largest steering command (not measured).
     max_steering_rad: float = 0.45
     steering_rate_rad_s: float = 6.0       # physical servo speed
     max_speed_mps: float = 2.0             # speed at motor command 1.0
     speed_tau_s: float = 0.25              # first-order speed response
     motor_deadband: float = 0.12           # commands below this do not move the car
 
-    # ---- Ultrasonic sensors ----
-    side_sensor_x_m: float = 0.12          # forward of the rear axle
-    side_sensor_offset_m: float = 0.07     # lateral, from the centreline
-    front_sensor_x_m: float = 0.22
+    # ---- Ultrasonic sensors (x is forward of the rear axle) ----
+    # Measured: side sensors 30 mm behind the body front, front sensor 51 mm in
+    # front of it. With the assumed overhang the body front is at x = 0.215 m.
+    side_sensor_x_m: float = 0.185
+    side_sensor_offset_m: float = 0.075    # assumed flush with the 150 mm body sides
+    front_sensor_x_m: float = 0.266
     us_cycle_s: float = 0.06               # time to fire all three sensors once
     us_beam_half_rad: float = math.radians(15)
     us_rays: int = 3
@@ -66,7 +71,7 @@ class SimParams:
     camera_enabled: bool = True
     camera_period_s: float = 1 / 30
     camera_latency_s: float = 0.05
-    camera_x_m: float = 0.22               # lens forward of the rear axle
+    camera_x_m: float = 0.215              # lens forward of the rear axle (assumed at the body front)
     camera_near_m: float = 0.06            # visible window measured from the lens
     camera_far_m: float = 0.60
     camera_hfov_rad: float = math.radians(62)

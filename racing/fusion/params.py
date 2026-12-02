@@ -36,10 +36,18 @@ class TrackParams:
 
 @dataclass
 class VehicleParams:
-    # [MEASURE] Distance between the front and rear axle centres.
-    wheelbase_m: Optional[float] = None
-    # [MEASURE] Largest front wheel angle actually reached at full steering.
+    # Distance between the front and rear axle centres. Measured: 180 mm.
+    wheelbase_m: Optional[float] = 0.18
+    # [MEASURE] Front WHEEL angle at the largest steering command the racing
+    # code uses: servo 90 +/- 36 deg (54-126 deg), i.e. Car.steer = +/-0.8, see
+    # HardwareParams.steer_at_max. This is not the servo angle; the steering
+    # linkage changes it. One way to measure it: drive a slow full-lock circle,
+    # measure the radius R of the rear axle centre path, then
+    # max_steering_rad = atan(wheelbase_m / R).
     max_steering_rad: Optional[float] = None
+    # Body size. Measured: 250 mm long, 150 mm wide.
+    length_m: float = 0.25
+    width_m: float = 0.15
 
 
 @dataclass
@@ -47,6 +55,11 @@ class UltrasonicParams:
     # [MEASURE] Lateral distance from the vehicle centreline to the face of
     # each side sensor (assumes the left and right sensors are symmetric).
     side_sensor_offset_m: Optional[float] = None
+    # Measured: the side sensors sit 30 mm behind the front of the body and the
+    # front sensor sticks out 51 mm in front of the body, so the front sensor is
+    # the foremost point of the car and front distances are measured from it.
+    side_sensor_behind_front_m: float = 0.030
+    front_sensor_ahead_of_front_m: float = 0.051
     # [MEASURE] Longest distance that still returns a reliable echo.
     max_range_m: float = 1.5
     # [TUNE] Readings older than this are ignored.
@@ -175,6 +188,9 @@ class FusionParams:
             (0 < t.width_min_m <= t.width_m <= t.width_max_m,
              "track widths must satisfy 0 < width_min_m <= width_m <= width_max_m"),
             (v.wheelbase_m > 0, "vehicle.wheelbase_m must be positive"),
+            (v.length_m > 0 and v.width_m > 0, "vehicle size must be positive"),
+            (u.side_sensor_behind_front_m >= 0 and u.front_sensor_ahead_of_front_m >= 0,
+             "sensor positions must not be negative"),
             (0 < v.max_steering_rad < math.pi / 2, "vehicle.max_steering_rad must be in (0, pi/2)"),
             (0 <= u.side_sensor_offset_m < t.width_min_m / 2,
              "ultrasonic.side_sensor_offset_m must be smaller than half the narrowest track width"),
@@ -246,6 +262,12 @@ class HardwareParams:
     min_moving_duty: float = 30.0
     # [TUNE] Safety cap on motor duty (%).
     max_duty: float = 40.0
+    # Car.steer value that corresponds to vehicle.max_steering_rad. The earlier
+    # racing code limited steering to 80 % of the servo range: servo
+    # 90 +/- 36 deg (54-126 deg), while Car.steer = +/-1 is the servo limit
+    # 90 +/- 45 deg (45-135 deg). Assumes the wheel angle is roughly
+    # proportional to the servo angle.
+    steer_at_max: float = 0.8
 
     def ultrasonic_pins(self, require_front: bool) -> dict:
         pins = {"left": self.left_pins, "right": self.right_pins}
@@ -272,4 +294,6 @@ class HardwareParams:
             issues.append("ultrasonic timing values must be positive")
         if not (0 < self.min_moving_duty <= self.max_duty <= 100 and self.duty_per_command > 0):
             issues.append("motor duty values must satisfy 0 < min_moving_duty <= max_duty <= 100")
+        if not 0 < self.steer_at_max <= 1:
+            issues.append("steer_at_max must be in (0, 1]")
         return issues

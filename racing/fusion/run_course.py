@@ -42,9 +42,11 @@ def to_car_command(cmd: ControlCommand, max_steering_rad: float, hw: HardwarePar
     ControlCommand steering is left positive (racing/interfaces.py), while
     Car.steer(+1) turns right (positive line error steers right in the line
     tracing code). The sign is therefore flipped here, once.
-    Returns (car_steer in -1..1, motor duty in %).
+    max_steering_rad maps to Car.steer = +/-hw.steer_at_max (servo 90 +/- 36 deg).
+    Returns (car_steer, motor duty in %).
     """
-    steer = max(-1.0, min(1.0, -cmd.steering_rad / max_steering_rad))
+    limit = hw.steer_at_max
+    steer = max(-limit, min(limit, -cmd.steering_rad / max_steering_rad * limit))
     if cmd.motor_pwm <= 0:
         return steer, 0.0
     duty = max(cmd.motor_pwm * hw.duty_per_command, hw.min_moving_duty)

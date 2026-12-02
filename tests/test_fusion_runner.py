@@ -17,7 +17,7 @@ from racing.fusion.sonar import UltrasonicReader
 
 def measured_params() -> FusionParams:
     p = FusionParams()
-    p.vehicle = replace(p.vehicle, wheelbase_m=0.17, max_steering_rad=0.45)
+    p.vehicle = replace(p.vehicle, max_steering_rad=0.45)   # test value, not measured
     p.ultrasonic = replace(p.ultrasonic, side_sensor_offset_m=0.07)
     return p
 
@@ -115,13 +115,19 @@ class CommandMappingTest(unittest.TestCase):
     def test_left_command_turns_car_left(self):
         # ControlCommand: left positive. Car.steer: right positive.
         steer, _ = to_car_command(ControlCommand(0.3, 0.2), 0.4, HardwareParams())
-        self.assertAlmostEqual(steer, -0.5)
+        self.assertAlmostEqual(steer, -0.4)   # half of max steering -> half of 0.8
         steer, _ = to_car_command(ControlCommand(0.3, -0.2), 0.4, HardwareParams())
-        self.assertAlmostEqual(steer, 0.5)
+        self.assertAlmostEqual(steer, 0.4)
+
+    def test_max_steering_maps_to_servo_80_percent(self):
+        # max_steering_rad -> Car.steer 0.8 -> servo 90 + 0.8 * 45 = 126 deg.
+        steer, _ = to_car_command(ControlCommand(0.3, -0.4), 0.4, HardwareParams())
+        self.assertAlmostEqual(steer, 0.8)
+        self.assertAlmostEqual(90 + 45 * steer, 126.0)
 
     def test_steer_is_clipped(self):
         steer, _ = to_car_command(ControlCommand(0.3, 1.0), 0.4, HardwareParams())
-        self.assertEqual(steer, -1.0)
+        self.assertEqual(steer, -0.8)
 
     def test_duty_mapping(self):
         hw = HardwareParams()

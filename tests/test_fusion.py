@@ -16,7 +16,7 @@ from racing.fusion.sim import SimParams, Simulator, Track, example_segments
 def measured_params() -> FusionParams:
     """Parameters with test values filled in for the [MEASURE] fields."""
     p = FusionParams()
-    p.vehicle = replace(p.vehicle, wheelbase_m=0.17, max_steering_rad=0.45)
+    p.vehicle = replace(p.vehicle, max_steering_rad=0.45)   # test value, not measured
     p.ultrasonic = replace(p.ultrasonic, side_sensor_offset_m=0.07)
     return p
 
@@ -57,8 +57,8 @@ class ParamsTest(unittest.TestCase):
     def test_defaults_need_measurements(self):
         p = FusionParams()
         self.assertEqual(p.track.width_m, 0.45)
-        self.assertEqual(set(p.missing()), {"vehicle.wheelbase_m", "vehicle.max_steering_rad",
-                                            "ultrasonic.side_sensor_offset_m"})
+        self.assertEqual(p.vehicle.wheelbase_m, 0.18)
+        self.assertEqual(set(p.missing()), {"vehicle.max_steering_rad", "ultrasonic.side_sensor_offset_m"})
         with self.assertRaises(ValueError):
             FusionController(p)
 
@@ -183,7 +183,7 @@ class SimulatorTest(unittest.TestCase):
         sim = Simulator(SimParams(us_noise_m=0.0))
         reading = sim._ultrasonic(0.3, 0.0, 0.0, 30, 0, 0.0)
         self.assertEqual(reading.status, RangeStatus.OK)
-        self.assertAlmostEqual(reading.distance_m, 0.45 / 2 - 0.07, places=3)
+        self.assertAlmostEqual(reading.distance_m, 0.45 / 2 - SimParams().side_sensor_offset_m, places=3)
 
     def test_simulated_three_laps_without_collision(self):
         result = Simulator(SimParams()).run(laps=3)
