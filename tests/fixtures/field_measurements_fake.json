@@ -1,0 +1,146 @@
+{
+  "schema": "me203-field-measurements/1",
+  "measured_on": null,
+  "measured_by": "FAKE (unit tests)",
+  "track_id": null,
+  "battery_v_start": null,
+  "notes": "FAKE values for PC tests and rehearsal only. NOT vehicle data. Safety checks stay false so driving runs are always blocked.",
+  "checks": {
+    "steering_direction_verified": false,
+    "motor_direction_verified": false,
+    "min_moving_duty_measured": false,
+    "stop_distance_measured": false,
+    "sensor_wiring_verified": false,
+    "safety_stop_verified": false
+  },
+  "vehicle": {
+    "wheelbase_m": 0.18,
+    "body_length_m": 0.25,
+    "body_width_m": 0.15,
+    "bumper_length_m": 0.31,
+    "front_protrusion_width_m": 0.05,
+    "max_width_m": 0.15,
+    "rear_axle_to_front_bumper_m": 0.27,
+    "rear_axle_to_rear_bumper_m": 0.04,
+    "rear_axle_to_body_front_m": 0.21
+  },
+  "steering": {
+    "servo_center_deg": 90,
+    "steer_dir": 1,
+    "steer_range_deg": 45,
+    "circle_tests": [
+      {
+        "servo_deg": 54,
+        "observed_turn": "left",
+        "rear_axle_radius_m": 0.4
+      },
+      {
+        "servo_deg": 126,
+        "observed_turn": "right",
+        "rear_axle_radius_m": 0.42
+      },
+      {
+        "servo_deg": 72,
+        "observed_turn": "left",
+        "rear_axle_radius_m": 0.85
+      },
+      {
+        "servo_deg": 108,
+        "observed_turn": "right",
+        "rear_axle_radius_m": 0.88
+      }
+    ]
+  },
+  "motor": {
+    "min_moving_duty_pct": 26,
+    "keep_moving_duty_pct": 24,
+    "max_duty_pct": 40,
+    "speed_table": [
+      {
+        "duty_pct": 30,
+        "speed_mps": 0.45,
+        "accel_mps2": 1.2,
+        "coast_stop_m": 0.12,
+        "runs": 3
+      },
+      {
+        "duty_pct": 34,
+        "speed_mps": 0.62,
+        "accel_mps2": 1.4,
+        "coast_stop_m": 0.2,
+        "runs": 3
+      },
+      {
+        "duty_pct": 40,
+        "speed_mps": 0.85,
+        "accel_mps2": 1.5,
+        "coast_stop_m": 0.31,
+        "runs": 3
+      }
+    ]
+  },
+  "ultrasonic": {
+    "left": {
+      "x_m": 0.18,
+      "y_m": 0.075,
+      "yaw_deg": 90
+    },
+    "front": {
+      "x_m": 0.261,
+      "y_m": 0.0,
+      "yaw_deg": 0
+    },
+    "right": {
+      "x_m": 0.18,
+      "y_m": -0.075,
+      "yaw_deg": -90
+    },
+    "max_range_m": 2.0,
+    "min_range_m": 0.02,
+    "cycle_period_s": 0.096,
+    "read_ms_p95": 31.0,
+    "timeout_rate": 0.01,
+    "invalid_rate": 0.0
+  },
+  "camera": {
+    "lens_x_m": 0.24,
+    "lens_y_m": 0.0,
+    "height_m": 0.024,
+    "tilt_deg": 8.0,
+    "vfov_deg": 48.0,
+    "fps": null,
+    "capture_ms_p95": null
+  },
+  "track": {
+    "width_m": 0.45,
+    "width_min_m": 0.4,
+    "width_max_m": 0.5
+  },
+  "sources": {
+    "vehicle.wheelbase_m": "FAKE test value",
+    "vehicle.body_length_m": "FAKE test value",
+    "vehicle.body_width_m": "FAKE test value",
+    "vehicle.bumper_length_m": "FAKE test value",
+    "vehicle.front_protrusion_width_m": "FAKE test value",
+    "vehicle.max_width_m": "FAKE test value",
+    "vehicle.rear_axle_to_front_bumper_m": "FAKE test value",
+    "vehicle.rear_axle_to_rear_bumper_m": "FAKE test value",
+    "vehicle.rear_axle_to_body_front_m": "FAKE test value",
+    "steering.servo_center_deg": "FAKE test value",
+    "steering.steer_dir": "FAKE test value",
+    "steering.steer_range_deg": "FAKE test value",
+    "motor.max_duty_pct": "FAKE test value",
+    "ultrasonic.left": "FAKE test value",
+    "ultrasonic.right": "FAKE test value",
+    "ultrasonic.front": "FAKE test value",
+    "ultrasonic.min_range_m": "FAKE test value",
+    "camera.lens_x_m": "FAKE test value",
+    "camera.lens_y_m": "FAKE test value",
+    "camera.height_m": "FAKE test value",
+    "camera.tilt_deg": "FAKE test value",
+    "camera.vfov_deg": "FAKE test value",
+    "track.width_m": "FAKE test value",
+    "track.width_min_m": "FAKE test value",
+    "track.width_max_m": "FAKE test value"
+  }
+}
