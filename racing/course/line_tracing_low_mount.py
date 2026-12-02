@@ -34,8 +34,14 @@ SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo j
 
 # ---- Control gains ----
 K_Y = 0.8                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24)
-K_PSI = 2.5                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered)
+K_PSI = 2.0                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered; -> 2.0, 12/02: turned too early in corners)
 K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation remains
+# [CALIB] The camera sees the line ahead of the car body, so a corner seen now
+# reaches the front wheels a little later. The heading term uses the heading
+# measured this many seconds ago (the lateral term is not delayed).
+# Roughly: (distance from the look-ahead window to the front axle) / speed.
+# 0 = no delay. Too large: turns too late or weaves on straights.
+HEADING_DELAY_S = 0.10
 
 # ---- Speed (motor PWM duty %) ----
 SPEED_STRAIGHT = 34              # [CALIB] at zero steering
@@ -191,16 +197,29 @@ def detect_line(small, view, color_mask=None):
 # =====================================================================
 
 class LineController:
-    def __init__(self):
-        self.prev_e_y = None
+    def __init__(self, k_y=K_Y, k_psi=K_PSI, k_d=K_D, heading_delay_s=HEADING_DELAY_S):
+        self.k_y, self.k_psi, self.k_d = k_y, k_psi, k_d
+        self.heading_delay_s = heading_delay_s
+        self.reset()
 
     def reset(self):
         self.prev_e_y = None
+        self.t = 0.0
+        self.headings = []               # (time, e_psi), oldest first
+
+    def delayed_heading(self, e_psi, dt):
+        """Heading measured heading_delay_s ago (the oldest one until enough history)."""
+        self.t += max(dt, 0.0)
+        self.headings.append((self.t, e_psi))
+        cutoff = self.t - self.heading_delay_s
+        while len(self.headings) > 1 and self.headings[1][0] <= cutoff:
+            self.headings.pop(0)
+        return self.headings[0][1]
 
     def update(self, e_y, e_psi, dt):
         d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
         self.prev_e_y = e_y
-        steer = K_Y * e_y + K_PSI * e_psi + K_D * d
+        steer = self.k_y * e_y + self.k_psi * self.delayed_heading(e_psi, dt) + self.k_d * d
         return float(np.clip(steer, -1.0, 1.0))
 
 
@@ -434,7 +453,14 @@ def main(argv=None, on_green=None):
     ap.add_argument("--lens-to-front-bumper-cm", type=float, default=LENS_TO_FRONT_BUMPER_CM)
     ap.add_argument("--reverse-pwm", type=float, default=REVERSE_PWM)
     ap.add_argument("--reverse-max-s", type=float, default=REVERSE_LIMIT_S)
+    ap.add_argument("--k-y", type=float, default=K_Y, help="lateral error gain")
+    ap.add_argument("--k-psi", type=float, default=K_PSI, help="heading error gain")
+    ap.add_argument("--heading-delay-s", type=float, default=HEADING_DELAY_S,
+                    help="delay of the heading term in seconds (0 = off)")
     args = ap.parse_args(argv)
+    if not (math.isfinite(args.k_y) and math.isfinite(args.k_psi) and args.k_y >= 0 and args.k_psi >= 0
+            and math.isfinite(args.heading_delay_s) and 0 <= args.heading_delay_s <= 0.5):
+        ap.error("--k-y and --k-psi must be >= 0 and --heading-delay-s between 0 and 0.5")
     if args.drive and (args.dry or args.images):
         ap.error("--drive cannot be combined with --dry or --images")
     offline = args.images is not None
@@ -478,7 +504,7 @@ def main(argv=None, on_green=None):
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm"])
 
     src = car = None
-    ctrl = LineController()
+    ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s)
 
     state = "FOLLOW"
     finish = FinishAlignment(args, view) if use_light else None
