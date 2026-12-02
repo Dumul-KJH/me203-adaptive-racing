@@ -13,6 +13,8 @@ over from the line-tracing stage on the green light.
 - `sonar.py`: trigger/echo ultrasonic reader for Raspberry Pi GPIO.
 - `run_course.py`: line tracing -> green light -> fusion racing on the Pi.
 - `sim.py`: 2D PC simulator with an example track (not the real track).
+- `steering_circle.py`: drive a slow circle at a fixed servo angle to measure
+  `vehicle.max_steering_rad`.
 
 ## Before driving the real car
 Fill in the `[MEASURE]` values in `params.py`. The runner refuses to start
