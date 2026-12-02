@@ -1,6 +1,9 @@
 # 검증 및 데이터
 
-## 오늘 확보 우선순위
+## 다음 현장 세션 (5시간) 확보 우선순위
+
+기본 기하/형상은 [PROJECT.md](PROJECT.md)에 갱신했다. 남은 핵심은 중립/좌우 회전반경, 최소 구동 duty, PWM-속도, PWM 0 정지거리/시간, 초음파 갱신/오류 및 실제 영상이다. 상세 시간표는 [PLAN.md](PLAN.md). B의 steering_circle.py는 기존 측정 프로그램으로 활용하되 dry-run, 배선, 출력 방향/정지 검증 후 사용. 명령 PWM과 실제 adapter duty를 구분한다. 기존 30%는 최소 구동 duty로 확정하지 않는다.
+
 - TA racing 코드 및 팀원 기존 코드, Pi OS/Python/카메라 API/핀·배선. 기존 실행법 먼저 확인.
 - 차량 폭·길이·wheelbase·전체 footprint·좌우 센서 좌표/각도, 카메라 높이/pitch/FOV; 피니언 고정, 중립/최대 steering 확인.
 - 저속 직선 PWM별 거리/시간, 가속·coast/brake 거리(스마트폰 외부 영상), 좌우 원회전 반경. 무리한 최고속 시험 금지. 개발 단계 외부 계측만.
@@ -8,6 +11,7 @@
 - 초음파 센서 모델 확인, 단독/순차 측정, 5–50cm 및 yaw 변화, 벽/코너, 모터 on/off, timeout/age/간섭 실측. HC-SR04라면 60ms 권장 주기 자료를 모델별 확인, 고정 180ms 전체 주기를 무조건 적용하지 않음.
 
 ## 로그 계약
+현재 B runner의 race.csv는 기본 거리/status·명령·카메라 pose 등을 기록하지만 센서별 capture/delivery timestamp, 원본 영상/프레임 동기화, full TrackState와 replay 증거는 아직 확인되지 않았다. 기록 기능 보완을 #7에서 추적한다. 아래는 목표 계약이다.
 logs/run_ID/{video.mp4, frames.csv, ultrasonic.csv, control.csv, events.csv, config.json, summary.json}. 공통 monotonic time, frame ID, capture time, 거리별 timestamp/status, steering/motor 명령 및 실제 adapter 출력, 추정 속도/heading/curvature(없으면 null), control latency, run mode, lap/collision/finish event, git SHA, 배터리 상태 및 트랙 조립 ID. 로깅은 비동기/유한 큐; drop 수 기록, 제어 지연 금지. 영상/로그 raw는 git 제외, 팀 내부 공유 경로 사용. 출처/권한 제한 자료 공개 금지.
 
 ## 비교 기준
