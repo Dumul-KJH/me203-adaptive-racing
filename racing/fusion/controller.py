@@ -105,13 +105,16 @@ class FusionController:
         Returns (offset or None, opening_side) where opening_side is +1 when
         the left side opened (corner or gap), -1 for the right, 0 for neither.
         """
-        half = self.p.track.width_m / 2
-        expected = half - self.p.ultrasonic.side_sensor_offset_m  # sensor to wall when centred
-        margin = self.p.corner.opening_margin_m
-        left_open = left is None or left > 2 * expected + margin
-        right_open = right is None or right > 2 * expected + margin
+        track, sensor = self.p.track, self.p.ultrasonic.side_sensor_offset_m
+        half = track.width_m / 2
+        expected = half - sensor                      # sensor to wall when centred (nominal width)
+        # Largest left + right sum that is still a normal corridor. Uses the
+        # widest expected width so a wide but normal section is not taken for a corner.
+        widest = track.width_max_m - 2 * sensor + self.p.corner.opening_margin_m
+        left_open = left is None or left > widest
+        right_open = right is None or right > widest
 
-        if left is not None and right is not None and left + right <= 2 * expected + margin:
+        if left is not None and right is not None and left + right <= widest:
             offset = (left - right) / 2
             opening = 0
         elif not left_open and (right_open or left < right):

@@ -65,6 +65,15 @@ class ParamsTest(unittest.TestCase):
     def test_measured_params_are_accepted(self):
         self.assertEqual(measured_params().problems(), [])
 
+    def test_track_width_range(self):
+        p = FusionParams()
+        self.assertEqual((p.track.width_min_m, p.track.width_max_m), (0.40, 0.50))
+        self.assertTrue(p.track.plausible(0.43))
+        self.assertFalse(p.track.plausible(0.70))
+        p = measured_params()
+        p.track = replace(p.track, width_min_m=0.48)
+        self.assertTrue(p.problems())
+
     def test_inconsistent_values_are_rejected(self):
         p = measured_params()
         p.ultrasonic = replace(p.ultrasonic, side_sensor_offset_m=0.3)
@@ -88,6 +97,16 @@ class ControllerTest(unittest.TestCase):
         self.assertGreater(self.step(ok(0.20), ok(1.0), ok(0.11)).steering_rad, 0)
         self.c.reset()
         self.assertLess(self.step(ok(0.11), ok(1.0), ok(0.20)).steering_rad, 0)
+
+    def test_wide_but_normal_corridor_is_not_a_corner(self):
+        # 0.48 m wide section (inside the 0.40-0.50 range), car centred.
+        self.step(ok(0.17), ok(1.0), ok(0.17))
+        self.assertEqual(self.c.debug.opening_side, 0)
+        self.assertAlmostEqual(self.c.debug.offset_m, 0.0)
+        # A side reading far beyond the widest corridor is an opening.
+        self.c.reset()
+        self.step(ok(0.60), ok(1.0), ok(0.17))
+        self.assertEqual(self.c.debug.opening_side, 1)
 
     def test_camera_pure_pursuit_sign(self):
         self.assertGreater(self.step(missing(), ok(1.0), missing(), straight_camera(y=0.05)).steering_rad, 0)
@@ -169,6 +188,16 @@ class SimulatorTest(unittest.TestCase):
     def test_simulated_three_laps_without_collision(self):
         result = Simulator(SimParams()).run(laps=3)
         self.assertTrue(result.finished, result.stop_reason)
+        self.assertEqual(result.collisions, 0)
+
+    def test_simulated_varying_width_without_collision(self):
+        result = Simulator(SimParams(), track_width_m=0.40, track_width_max_m=0.50).run(laps=3)
+        self.assertTrue(result.finished, result.stop_reason)
+        self.assertEqual(result.collisions, 0)
+
+    def test_ultrasonic_only_varying_width_does_not_collide(self):
+        result = Simulator(SimParams(camera_enabled=False), track_width_m=0.40,
+                           track_width_max_m=0.50).run(laps=1, max_time_s=40)
         self.assertEqual(result.collisions, 0)
 
     def test_ultrasonic_only_narrow_track_does_not_collide(self):

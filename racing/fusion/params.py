@@ -20,9 +20,18 @@ from typing import List, Optional, Tuple
 
 @dataclass
 class TrackParams:
-    # [MEASURE] Distance between the two walls of the driving corridor.
+    # [MEASURE] Nominal distance between the two walls of the driving corridor.
     # 0.45 m is a preliminary measurement; re-measure on the real track.
     width_m: float = 0.45
+    # [MEASURE] Narrowest and widest corridor width expected anywhere on the
+    # track (the width may change in corners). The controller only relies on
+    # this range, not on the exact nominal width.
+    width_min_m: float = 0.40
+    width_max_m: float = 0.50
+
+    def plausible(self, measured_width_m: float, tolerance_m: float = 0.05) -> bool:
+        """True when a measured width fits the expected range (for sensor checks)."""
+        return self.width_min_m - tolerance_m <= measured_width_m <= self.width_max_m + tolerance_m
 
 
 @dataclass
@@ -78,8 +87,8 @@ class CornerParams:
     front_turn_m: float = 0.45
     # [TUNE] Ultrasonic-only mode: release the turn when the front opens beyond this.
     front_release_m: float = 0.8
-    # [TUNE] A side reading this much larger than the corridor means that side opened.
-    opening_margin_m: float = 0.15
+    # [TUNE] A side reading this much larger than the widest corridor means that side opened.
+    opening_margin_m: float = 0.10
     # [TUNE] Ultrasonic-only turn steering as a fraction of max steering.
     turn_steer_frac: float = 0.85
     # [TUNE] Ultrasonic-only mode: smallest left/right difference that picks a turn side.
@@ -111,7 +120,11 @@ class SpeedParams:
     creep_pwm: float = 0.30
     # [MEASURE] Front distance at which the car must stop. Include the
     # measured braking distance from the fastest command plus a margin.
-    front_stop_m: float = 0.12
+    # Because duty below about 30 % may not move the car, the car can hardly
+    # slow down before stopping, so this must cover the full stop from
+    # cruising speed. In simulation (coasting, assumed speeds) 0.16 m was the
+    # minimum without collisions; 0.20 m adds a margin until it is measured.
+    front_stop_m: float = 0.20
     # [TUNE] Start slowing down when the front wall is closer than this.
     front_slow_m: float = 0.6
     # [TUNE] Camera corner distance at which braking for the corner starts.
@@ -159,11 +172,12 @@ class FusionParams:
         t, v, u, s, c, p = (self.track, self.vehicle, self.ultrasonic,
                             self.steering, self.corner, self.speed)
         checks = [
-            (t.width_m > 0, "track.width_m must be positive"),
+            (0 < t.width_min_m <= t.width_m <= t.width_max_m,
+             "track widths must satisfy 0 < width_min_m <= width_m <= width_max_m"),
             (v.wheelbase_m > 0, "vehicle.wheelbase_m must be positive"),
             (0 < v.max_steering_rad < math.pi / 2, "vehicle.max_steering_rad must be in (0, pi/2)"),
-            (0 <= u.side_sensor_offset_m < t.width_m / 2,
-             "ultrasonic.side_sensor_offset_m must be smaller than half the track width"),
+            (0 <= u.side_sensor_offset_m < t.width_min_m / 2,
+             "ultrasonic.side_sensor_offset_m must be smaller than half the narrowest track width"),
             (u.max_range_m > 0 and u.max_age_s > 0, "ultrasonic range and age must be positive"),
             (self.camera.max_age_s > 0, "camera.max_age_s must be positive"),
             (0 <= self.camera.min_confidence <= 1, "camera.min_confidence must be in [0, 1]"),

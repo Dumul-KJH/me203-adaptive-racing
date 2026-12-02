@@ -17,7 +17,8 @@ over from the line-tracing stage on the green light.
 ## Before driving the real car
 Fill in the `[MEASURE]` values in `params.py`. The runner refuses to start
 while any of them is missing:
-- `track.width_m` (0.45 m is preliminary, re-measure)
+- `track.width_m` (0.45 m is preliminary, re-measure) and the expected range
+  `track.width_min_m` / `track.width_max_m` (0.40-0.50 m for now)
 - `vehicle.wheelbase_m`, `vehicle.max_steering_rad`
 - `ultrasonic.side_sensor_offset_m`, `ultrasonic.max_range_m`
 - `speed.front_stop_m` (include the measured braking distance)
@@ -49,6 +50,7 @@ Current limits:
 python3 -m racing.fusion.sim
 python3 -m racing.fusion.sim --no-camera
 python3 -m racing.fusion.sim --camera-dropout 0.3 --track-width 0.40
+python3 -m racing.fusion.sim --track-width 0.40 --track-width-max 0.50   # width varies along the track
 ```
 Simulation results are not real vehicle results. The simulated camera hands
 the controller an ideal centreline plus noise; it does not show whether the

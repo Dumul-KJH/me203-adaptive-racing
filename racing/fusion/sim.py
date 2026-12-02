@@ -1,7 +1,8 @@
 """Lightweight 2D simulator for the fusion controller (PC only, no hardware).
 
 What is simulated:
-    * A closed corridor track built from straights and arcs, walls at +/- width/2.
+    * A closed corridor track built from straights and arcs. The width can be
+      constant or vary smoothly between two values along the track.
     * Kinematic bicycle model (rear axle reference) with a first-order speed
       lag, a motor dead band and a steering rate limit.
     * Ultrasonic sensors fired one after another, modelled as a few rays in a
@@ -118,9 +119,12 @@ def example_segments() -> List[object]:
 
 
 class Track:
-    def __init__(self, segments: Sequence[object], width_m: float, step_m: float = 0.01):
+    def __init__(self, segments: Sequence[object], width_m: float, step_m: float = 0.01,
+                 width_max_m: Optional[float] = None, width_cycles: int = 3):
+        """Constant width, or a smooth variation between width_m and width_max_m."""
         self.width_m = width_m
-        self.half = width_m / 2
+        widest = width_max_m if width_max_m is not None else width_m
+        self.half = widest / 2
         xs, ys, hs, ks = [], [], [], []
         x = y = h = 0.0
         for seg in segments:
@@ -151,6 +155,8 @@ class Track:
         self.length_m = sum(
             math.hypot(xs[(i + 1) % self.n] - xs[i], ys[(i + 1) % self.n] - ys[i]) for i in range(self.n))
         self.step_m = self.length_m / self.n
+        mid, amp = (width_m + widest) / 4, (widest - width_m) / 4
+        self.halves = [mid - amp * math.cos(2 * math.pi * width_cycles * i / self.n) for i in range(self.n)]
 
         # Coarse wall polylines for ray casting.
         self.wall_stride = 3
@@ -159,7 +165,7 @@ class Track:
             pts = []
             for i in range(0, self.n, self.wall_stride):
                 nx, ny = -math.sin(hs[i]), math.cos(hs[i])
-                pts.append((xs[i] + side * self.half * nx, ys[i] + side * self.half * ny))
+                pts.append((xs[i] + side * self.halves[i] * nx, ys[i] + side * self.halves[i] * ny))
             self.walls.append(tuple(pts))
 
     def nearest(self, x: float, y: float, hint: int, window: int) -> int:
@@ -223,11 +229,12 @@ class SimResult:
 
 class Simulator:
     def __init__(self, sim: SimParams = None, params: FusionParams = None,
-                 segments: Sequence[object] = None, track_width_m: Optional[float] = None):
+                 segments: Sequence[object] = None, track_width_m: Optional[float] = None,
+                 track_width_max_m: Optional[float] = None):
         self.sim = sim or SimParams()
         self.params = params_for_sim(self.sim, params)
         width = track_width_m if track_width_m is not None else self.params.track.width_m
-        self.track = Track(segments or example_segments(), width)
+        self.track = Track(segments or example_segments(), width, width_max_m=track_width_max_m)
         self.rng = random.Random(self.sim.seed)
         self.controller = FusionController(self.params)
 
@@ -298,7 +305,7 @@ class Simulator:
                        (front / 2, half_w), (front / 2, -half_w)):
             wx, wy = x + px * c - py * si, y + px * si + py * c
             j = tr.nearest(wx, wy, idx, int(0.4 / tr.step_m))
-            worst = min(worst, tr.half - abs(tr.lateral(wx, wy, j)))
+            worst = min(worst, tr.halves[j] - abs(tr.lateral(wx, wy, j)))
         return worst
 
     # ---- Main loop -----------------------------------------------------
@@ -394,12 +401,15 @@ def main(argv=None) -> None:
     ap.add_argument("--laps", type=int, default=3)
     ap.add_argument("--max-time", type=float, default=120.0, help="simulation time limit in seconds")
     ap.add_argument("--track-width", type=float, default=None, help="corridor width in metres")
+    ap.add_argument("--track-width-max", type=float, default=None,
+                    help="if set, the width varies smoothly between --track-width and this value")
     ap.add_argument("--camera-dropout", type=float, default=0.0, help="probability of an invalid camera frame")
     ap.add_argument("--no-camera", action="store_true", help="ultrasonic-only run")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
     sim = SimParams(camera_enabled=not args.no_camera, camera_dropout=args.camera_dropout, seed=args.seed)
-    result = Simulator(sim, track_width_m=args.track_width).run(laps=args.laps, max_time_s=args.max_time)
+    result = Simulator(sim, track_width_m=args.track_width, track_width_max_m=args.track_width_max).run(
+        laps=args.laps, max_time_s=args.max_time)
     print("SIMULATION ONLY - not a real vehicle result")
     print(f"result:      {result.stop_reason}")
     print(f"laps:        {result.laps_completed}/{args.laps}")
