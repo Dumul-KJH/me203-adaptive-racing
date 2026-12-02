@@ -6,11 +6,11 @@ KAIST ME203 Mechatronics System Design, Fall 2026. 팀 내부용 비공개 프�
 
 | 작업 | 브랜치 / 근거 | 상태 |
 |---|---|---|
-| A2-V1 | [PR #11](../../pull/11) | 오프라인 35 tests 보고, 실차 미검증 |
-| 2D simulator | [PR #12](../../pull/12) | 60 tests 및 117회 가상 비교 보고 |
-| A2-V2 | [PR #13](../../pull/13) | 72 tests 보고, PP 완주 27/39 유지, hybrid wall 6→20/39, 실차 미검증 |
-| B Fusion | [feat/b-fusion-racing](../../tree/feat/b-fusion-racing) | line/traffic, perception, fusion controller, runner, sim 구현; 실제 이미지/전체 실차 검증 필요 |
-| A1 | [#1](../../issues/1) | 기본 기하 확보, 조향/속도/제동/센서 타이밍 미측정 |
+| A2-V1 | [PR #11](https://github.com/Dumul-KJH/me203-adaptive-racing/pull/11) | 오프라인 35 tests 보고, 실차 미검증 |
+| 2D simulator | [PR #12](https://github.com/Dumul-KJH/me203-adaptive-racing/pull/12) | 60 tests 및 117회 가상 비교 보고 |
+| A2-V2 | [PR #13](https://github.com/Dumul-KJH/me203-adaptive-racing/pull/13) | 72 tests 보고, PP 완주 27/39 유지, hybrid wall 6→20/39, 실차 미검증 |
+| B Fusion | [feat/b-fusion-racing](https://github.com/Dumul-KJH/me203-adaptive-racing/tree/feat/b-fusion-racing) | line/traffic, perception, fusion controller, runner, sim 구현; 실제 이미지/전체 실차 검증 필요 |
+| A1 | [#1](https://github.com/Dumul-KJH/me203-adaptive-racing/issues/1) | 기본 기하 확보, 조향/속도/제동/센서 타이밍 미측정 |
 
 PR #11→#12→#13은 의존하는 Draft PR이므로 비교 근거를 보존한다. B Fusion과 A2는 경쟁 후보이며 실측 조건을 통일해 검증한 뒤 통합한다. GPIO와 actuator 매핑은 B 코드에 설정되어 있으나 실제 배선/정지 확인 필요. [최신 5시간 현장 계획](docs/PLAN.md)과 [차량 형상/측정 상태](docs/PROJECT.md)를 우선 참고한다.
 
