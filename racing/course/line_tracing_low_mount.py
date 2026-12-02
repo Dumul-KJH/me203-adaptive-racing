@@ -44,9 +44,19 @@ K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation rem
 HEADING_DELAY_S = 0.05
 # [CALIB] Largest change of the steering command per second while following
 # the line (steer is -1..1). Makes the car turn in gradually instead of in
-# one jump. 3.0 = from straight to steer 0.5 in about 0.17 s. 0 = no limit.
+# one jump. 4.5 = from straight to steer 0.5 in about 0.11 s. 0 = no limit.
 # Too small: turns too late in tight corners.
-MAX_STEER_RATE = 3.0
+# 3.0 -> 4.5, 12/02: the 12/02 log shows the limit active for the whole
+# 0.3 s turn-in; the error built up meanwhile and the car then went to full lock.
+MAX_STEER_RATE = 4.5
+# [CALIB] Corner cutting. The camera is about 24 cm ahead of the rear axle, so
+# when the camera stays on the line in a corner the rear of the car cuts inside.
+# While steering, the controller aims to keep the camera this many cm OUTSIDE
+# the line (scaled by the current steering, so 0 on straights and the full
+# value at full lock). This makes the car turn in a little later and run a
+# wider arc, closer to the line. The near look-ahead row only sees about
+# +/-3.5 cm, so keep this below about 3. 0 = off (old behaviour).
+CURVE_OUTSIDE_CM = 2.0
 
 # ---- Speed (motor PWM duty %) ----
 SPEED_STRAIGHT = 34              # [CALIB] at zero steering
@@ -59,6 +69,13 @@ CAMERA_HEIGHT_CM = 2.4           # floor to centre of lens
 CAMERA_TILT_DEG = 8.0             # down from horizontal
 CAMERA_VFOV_DEG = 48.0            # starting estimate for the processed 4:3 stream
 CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to the right
+# [CALIB] Camera yaw: how many degrees the camera points to the RIGHT of the
+# car's straight-ahead direction (negative = to the left). Measure with the car
+# placed straight on a straight line and --dry --show: if "heading" is not 0
+# there, set this so that it becomes 0. (12/02 log: on the straight before the
+# bend the car drifted left while the heading read -1 to -2 deg, so check this
+# and SERVO_CENTER.)
+CAMERA_YAW_DEG = 0.0
 NEAR_CM, FAR_CM = 6.0, 15.0      # look-ahead distances from the lens
 ERROR_SCALE_CM = 5.0             # controller's lateral error unit
 SAT_MAX = 90
@@ -128,6 +145,7 @@ class GroundView:
     def __init__(self, args):
         self.height = args.height_cm
         self.offset = args.camera_x_cm
+        self.yaw_tan = math.tan(math.radians(getattr(args, "camera_yaw_deg", 0.0)))
         self.near = args.near_cm
         self.far = args.far_cm
         pitch = math.radians(args.tilt_deg)
@@ -155,7 +173,9 @@ class GroundView:
             self.sin_pitch + down_per_depth * self.cos_pitch)
 
     def lateral_at(self, column, distance):
-        return self.offset + (column - self.cx) * self.depth_at(distance) / self.focal
+        # Small-angle yaw correction: a camera turned right sees the line further left.
+        return (self.offset + (column - self.cx) * self.depth_at(distance) / self.focal
+                + distance * self.yaw_tan)
 
 
 def detect_line(small, view, color_mask=None):
@@ -203,10 +223,11 @@ def detect_line(small, view, color_mask=None):
 
 class LineController:
     def __init__(self, k_y=K_Y, k_psi=K_PSI, k_d=K_D, heading_delay_s=HEADING_DELAY_S,
-                 max_steer_rate=MAX_STEER_RATE):
+                 max_steer_rate=MAX_STEER_RATE, curve_outside_cm=CURVE_OUTSIDE_CM):
         self.k_y, self.k_psi, self.k_d = k_y, k_psi, k_d
         self.heading_delay_s = heading_delay_s
         self.max_steer_rate = max_steer_rate
+        self.curve_outside_cm = curve_outside_cm
         self.reset()
 
     def reset(self):
@@ -214,6 +235,8 @@ class LineController:
         self.t = 0.0
         self.headings = []               # (time, e_psi), oldest first
         self.prev_steer = 0.0            # the main loop steers straight while the line is lost
+        self.target_cm = 0.0             # last wanted line position (for the log)
+        self.raw_steer = 0.0             # last command before the rate limit (for the log)
 
     def delayed_heading(self, e_psi, dt):
         """Heading measured heading_delay_s ago (the oldest one until enough history)."""
@@ -225,10 +248,16 @@ class LineController:
         return self.headings[0][1]
 
     def update(self, e_y, e_psi, dt):
+        # While turning right (steer > 0) the outside of the corner is on the left,
+        # so the camera should be left of the line: the line appears to the RIGHT
+        # (positive lateral). Same the other way round.
+        self.target_cm = self.curve_outside_cm * self.prev_steer
+        e_y = float(np.clip(e_y - self.target_cm / ERROR_SCALE_CM, -1.5, 1.5))
         d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
         self.prev_e_y = e_y
         steer = self.k_y * e_y + self.k_psi * self.delayed_heading(e_psi, dt) + self.k_d * d
         steer = float(np.clip(steer, -1.0, 1.0))
+        self.raw_steer = steer
         if self.max_steer_rate > 0:
             step = self.max_steer_rate * max(dt, 0.0)
             steer = float(np.clip(steer, self.prev_steer - step, self.prev_steer + step))
@@ -453,6 +482,8 @@ def main(argv=None, on_green=None):
     ap.add_argument("--tilt-deg", type=float, default=CAMERA_TILT_DEG)
     ap.add_argument("--vfov-deg", type=float, default=CAMERA_VFOV_DEG)
     ap.add_argument("--camera-x-cm", type=float, default=CAMERA_X_CM)
+    ap.add_argument("--camera-yaw-deg", type=float, default=CAMERA_YAW_DEG,
+                    help="camera yaw to the right of straight ahead in degrees (alignment correction)")
     ap.add_argument("--near-cm", type=float, default=NEAR_CM)
     ap.add_argument("--far-cm", type=float, default=FAR_CM)
     ap.add_argument("--rotation", type=int, choices=[0, 180], default=180)
@@ -472,12 +503,17 @@ def main(argv=None, on_green=None):
                     help="delay of the heading term in seconds (0 = off)")
     ap.add_argument("--max-steer-rate", type=float, default=MAX_STEER_RATE,
                     help="largest steering change per second while following the line (0 = no limit)")
+    ap.add_argument("--curve-outside-cm", type=float, default=CURVE_OUTSIDE_CM,
+                    help="keep the camera this many cm outside the line at full steering (0 = off)")
     args = ap.parse_args(argv)
     if not (math.isfinite(args.k_y) and math.isfinite(args.k_psi) and args.k_y >= 0 and args.k_psi >= 0
             and math.isfinite(args.heading_delay_s) and 0 <= args.heading_delay_s <= 0.5
-            and math.isfinite(args.max_steer_rate) and 0 <= args.max_steer_rate <= 20):
-        ap.error("--k-y and --k-psi must be >= 0, --heading-delay-s between 0 and 0.5 "
-                 "and --max-steer-rate between 0 and 20")
+            and math.isfinite(args.max_steer_rate) and 0 <= args.max_steer_rate <= 20
+            and math.isfinite(args.curve_outside_cm) and 0 <= args.curve_outside_cm <= 4
+            and math.isfinite(args.camera_yaw_deg) and abs(args.camera_yaw_deg) <= 10):
+        ap.error("--k-y and --k-psi must be >= 0, --heading-delay-s between 0 and 0.5, "
+                 "--max-steer-rate between 0 and 20, --curve-outside-cm between 0 and 4 "
+                 "and --camera-yaw-deg between -10 and 10")
     if args.drive and (args.dry or args.images):
         ap.error("--drive cannot be combined with --dry or --images")
     offline = args.images is not None
@@ -518,10 +554,12 @@ def main(argv=None, on_green=None):
     log_f = open(run_dir / "log.csv", "w", newline="")
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
-                  "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm"])
+                  "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm",
+                  "steer_raw", "target_cm"])
 
     src = car = None
-    ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate)
+    ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
+                          args.curve_outside_cm)
 
     state = "FOLLOW"
     finish = FinishAlignment(args, view) if use_light else None
@@ -577,9 +615,10 @@ def main(argv=None, on_green=None):
                 log_f.flush()
                 on_green(car, dry)
                 break
+            following = command is None and line["found"]
             if command is not None:
                 steer, speed = command
-            elif line["found"]:
+            elif following:
                 steer = ctrl.update(line["e_y"], line["e_psi"], dt)
                 speed = speed_for(steer)
             else:
@@ -607,7 +646,9 @@ def main(argv=None, on_green=None):
                           f"{proc_ms:.1f}", f"{loop_ms:.1f}",
                           f"{line['lateral_cm']:.2f}" if line["found"] else "",
                           finish.rear_error if finish is not None else "",
-                          finish.clearance if finish is not None else ""])
+                          finish.clearance if finish is not None else "",
+                          f"{ctrl.raw_steer:.3f}" if following else "",
+                          f"{ctrl.target_cm:.2f}" if following else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
