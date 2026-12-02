@@ -10,12 +10,12 @@ Markers used in the comments:
 
 Units: metres, seconds and radians unless a name says otherwise.
 Motor commands are normalised to 0..1 (forward only), matching
-``racing.interfaces.ControlCommand``. The mapping to real PWM duty is done by
-the hardware adapter, not here.
+``racing.interfaces.ControlCommand``. With the default ``HardwareParams`` a
+command of 0.34 becomes 34 % motor duty.
 """
 from dataclasses import dataclass, field, fields, is_dataclass
 import math
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 @dataclass
@@ -88,20 +88,27 @@ class CornerParams:
     camera_memory_s: float = 0.6
     # [TUNE] Safety limit on how long a remembered camera corner is followed.
     max_memory_turn_s: float = 2.5
+    # [TUNE] A side wall closer than this forces steering away from it.
+    side_near_m: float = 0.08
+    # [TUNE] Minimum steering away from a near wall, as a fraction of max steering.
+    side_near_steer_frac: float = 0.65
 
 
 @dataclass
 class SpeedParams:
+    # Defaults come from the earlier real-car code: 34 % duty on straights and
+    # 30 % in corners ("30 % drove fine in Lab 9"). Lower duty has not been
+    # tested and may not move the car, see HardwareParams.min_moving_duty.
     # [TUNE] Motor command on straights.
-    straight_pwm: float = 0.5
+    straight_pwm: float = 0.34
     # [TUNE] Motor command in corners.
-    corner_pwm: float = 0.35
+    corner_pwm: float = 0.30
     # [TUNE] Motor command when the camera is unavailable or only one sensor group works.
-    fallback_pwm: float = 0.3
+    fallback_pwm: float = 0.30
     # [TUNE] Motor command when the front sensor has no echo but the camera sees open track.
-    blind_front_pwm: float = 0.35
+    blind_front_pwm: float = 0.30
     # [TUNE] Lowest moving command used while approaching the front wall.
-    creep_pwm: float = 0.2
+    creep_pwm: float = 0.30
     # [MEASURE] Front distance at which the car must stop. Include the
     # measured braking distance from the fastest command plus a margin.
     front_stop_m: float = 0.12
@@ -168,6 +175,8 @@ class FusionParams:
             (0 < c.front_turn_m < c.front_release_m, "corner.front_turn_m must be below front_release_m"),
             (c.opening_margin_m > 0, "corner.opening_margin_m must be positive"),
             (0 < c.turn_steer_frac <= 1, "corner.turn_steer_frac must be in (0, 1]"),
+            (c.side_near_m >= 0 and 0 <= c.side_near_steer_frac <= 1,
+             "corner.side_near_m must not be negative and side_near_steer_frac must be in [0, 1]"),
             (c.turn_decision_margin_m >= 0, "corner.turn_decision_margin_m must not be negative"),
             (c.camera_memory_s >= 0 and c.max_memory_turn_s > 0,
              "corner camera memory times must be positive"),
@@ -185,3 +194,68 @@ class FusionParams:
         issues = self.problems()
         if issues:
             raise ValueError("Fusion parameters are not ready:\n  - " + "\n  - ".join(issues))
+
+
+# =====================================================================
+# Raspberry Pi wiring and actuator mapping (used only on the real car)
+# =====================================================================
+
+Pins = Tuple[Optional[int], Optional[int]]
+
+
+@dataclass
+class HardwareParams:
+    # BCM pin numbers as (trigger, echo). Left and right are the existing wiring.
+    left_pins: Pins = (17, 27)
+    right_pins: Pins = (5, 6)
+    # [MEASURE] Front sensor wiring is not decided yet.
+    front_pins: Pins = (None, None)
+    # Motor direction, motor PWM and servo pins. Must match
+    # DIR_PIN, PWM_PIN and SERVO_PIN in racing/course/line_tracing_low_mount.py.
+    reserved_pins: Tuple[int, ...] = (16, 12, 13)
+
+    # Ultrasonic timing, taken from the earlier real-car code.
+    # [TUNE] Minimum time between two pings of any sensor (limits cross-talk).
+    ping_interval_s: float = 0.032
+    # [TUNE] Longest wait for the echo pin to rise after a trigger pulse.
+    echo_rise_timeout_s: float = 0.023
+    # [MEASURE] Distances below this are reported as invalid.
+    min_range_m: float = 0.02
+    # Speed of sound (m/s) at room temperature.
+    speed_of_sound_mps: float = 343.0
+
+    # Motor and steering mapping for line_tracing_low_mount.Car.
+    # Motor duty (%) = command * duty_per_command.
+    duty_per_command: float = 100.0
+    # [MEASURE] Lowest duty (%) that reliably moves the car. Non-zero commands
+    # below this are raised to it. 30 % worked in Lab 9.
+    min_moving_duty: float = 30.0
+    # [TUNE] Safety cap on motor duty (%).
+    max_duty: float = 40.0
+
+    def ultrasonic_pins(self, require_front: bool) -> dict:
+        pins = {"left": self.left_pins, "right": self.right_pins}
+        if self.front_pins != (None, None) or require_front:
+            pins["front"] = self.front_pins
+        return pins
+
+    def problems(self, require_front: bool = True) -> List[str]:
+        issues = []
+        pins = self.ultrasonic_pins(require_front)
+        if require_front and None in self.front_pins:
+            issues.append("front_pins is not set; measure the front sensor wiring")
+        flat = [pin for pair in pins.values() for pin in pair if pin is not None]
+        if any(type(pin) is not int or not 0 <= pin <= 27 for pin in flat):
+            issues.append("ultrasonic pins must be BCM numbers between 0 and 27")
+        if len(set(flat)) != len(flat):
+            issues.append("ultrasonic pins must all be different")
+        if set(flat) & set(self.reserved_pins):
+            issues.append("ultrasonic pins must not overlap the motor or servo pins")
+        if any(None in pair for name, pair in pins.items() if name != "front"):
+            issues.append("left_pins and right_pins must both be set")
+        if not (self.ping_interval_s > 0 and self.echo_rise_timeout_s > 0
+                and self.min_range_m >= 0 and self.speed_of_sound_mps > 0):
+            issues.append("ultrasonic timing values must be positive")
+        if not (0 < self.min_moving_duty <= self.max_duty <= 100 and self.duty_per_command > 0):
+            issues.append("motor duty values must satisfy 0 < min_moving_duty <= max_duty <= 100")
+        return issues

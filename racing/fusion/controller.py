@@ -20,6 +20,8 @@ How the two sensors are combined:
     * Without any camera information it falls back to an ultrasonic-only turn:
       when the front wall gets close it turns towards the more open side and
       holds that direction until the front opens again.
+    * A side wall closer than ``corner.side_near_m`` forces steering away from
+      it and limits the speed, whatever the other sources say.
     * If no usable guidance is left, or the front wall is too close, it stops.
 
 This module never touches hardware. Stopping here means a zero motor command;
@@ -58,6 +60,7 @@ class StepDebug:
     opening_side: int = 0
     turn_dir: int = 0
     turn_source: str = ""
+    near_wall: int = 0
     camera_weight: float = 0.0
     ultrasonic_steer: Optional[float] = None
     camera_steer: Optional[float] = None
@@ -220,6 +223,19 @@ class FusionController:
         dbg.turn_dir = self._turn_dir
         if self._turn_dir:
             dbg.turn_source = "camera_memory" if self._turn_feedforward is not None else "ultrasonic"
+
+        # ---- Near-wall guard ------------------------------------------
+        near, push = p.corner.side_near_m, p.corner.side_near_steer_frac * max_steer
+        left_near = left is not None and left <= near
+        right_near = right is not None and right <= near
+        if left_near and not right_near:
+            steer = min(steer, -push)
+            dbg.near_wall = +1
+            dbg.mode += "+NEAR_LEFT"
+        elif right_near and not left_near:
+            steer = max(steer, push)
+            dbg.near_wall = -1
+            dbg.mode += "+NEAR_RIGHT"
         steer = _clamp(steer, -max_steer, max_steer)
 
         # ---- Speed ----------------------------------------------------
@@ -295,6 +311,8 @@ class FusionController:
                 target = min(target, s.corner_pwm)
         if not (dbg.left_ok or dbg.right_ok):
             target = min(target, s.fallback_pwm)
+        if dbg.near_wall:
+            target = min(target, s.corner_pwm)
 
         if front is not None:
             if front <= s.front_stop_m:
