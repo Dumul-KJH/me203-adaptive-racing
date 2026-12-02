@@ -34,7 +34,7 @@ SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo j
 
 # ---- Control gains ----
 K_Y = 0.8                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24)
-K_PSI = 2.0                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered; -> 2.0, 12/02: turned too early in corners)
+K_PSI = 1.8                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered; -> 1.8, 12/02: turned too early in corners)
 K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation remains
 # [CALIB] The camera sees the line ahead of the car body, so a corner seen now
 # reaches the front wheels a little later. The heading term uses the heading
@@ -68,10 +68,10 @@ STOP_SETTLE_S = 0.30
 TRACK_WIDTH_CM = 35.0
 
 # Measure horizontally with the car on level ground. Replace None with cm values.
-VEHICLE_WIDTH_CM = None           # widest part of the car, including wheels
-LENS_TO_REAR_AXLE_CM = None        # lens to centre of rear axle
-LENS_TO_REAR_BUMPER_CM = None      # lens to rearmost part of the car
-LENS_TO_FRONT_BUMPER_CM = 0.0      # distance forward of lens, 0 if lens is foremost
+VEHICLE_WIDTH_CM = 15.0           # widest part of the car, including wheels (measured 12/02)
+LENS_TO_REAR_AXLE_CM = 24.0        # lens to centre of rear axle (measured 12/02)
+LENS_TO_REAR_BUMPER_CM = 28.0      # lens to rearmost part of the car (measured 12/02)
+LENS_TO_FRONT_BUMPER_CM = 3.0      # distance forward of lens, 0 if lens is foremost (measured 12/02)
 
 WALL_MARGIN_CM = 2.0
 REAR_ERROR_TOL_CM = 0.5
