@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+"""ME203 white-line tracking for a low, forward-looking Raspberry Pi camera.
+
+Set the measured vehicle dimensions below and run this file without flags.
+Use --dry --show to check the overlay without enabling motor outputs.
+Distances are measured forward from the lens. Positive tilt points down.
+Offline images are upright by default. Use --images-raw for upside-down captures.
+"""
+
+import argparse
+import csv
+import math
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+# =====================================================================
+# 1. Settings  ([CALIB] = tune on the actual track)
+# =====================================================================
+
+# ---- GPIO (BCM, same wiring as Lab 6 / Lab 9) ----
+DIR_PIN, PWM_PIN, SERVO_PIN = 16, 12, 13
+MOTOR_FREQ, SERVO_FREQ = 1000, 50
+SERVO_MIN_DUTY, SERVO_MAX_DUTY = 3, 12
+SERVO_LIMIT = (45, 135)          # same safety range as the Lab 6/9 code
+
+# ---- Steering ----
+SERVO_CENTER = 90                # [CALIB] servo angle at which the wheels are actually straight
+STEER_RANGE = 45                 # servo deflection from centre at steer = +/-1
+STEER_DIR = +1                   # [CALIB] set to -1 if the car steers the wrong way
+SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo jitter)
+
+# ---- Control gains ----
+K_Y = 0.8                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24)
+K_PSI = 2.5                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered)
+K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation remains
+
+# ---- Speed (motor PWM duty %) ----
+SPEED_STRAIGHT = 34              # [CALIB] at zero steering
+SPEED_CURVE = 30                 # [CALIB] at full steering (30% drove fine in Lab 9)
+SPEED_GO = 40                    # speed when leaving on green
+
+# ---- Camera geometry and line detection ----
+PROC_W, PROC_H = 320, 240
+CAMERA_HEIGHT_CM = 2.4           # floor to centre of lens
+CAMERA_TILT_DEG = 8.0             # down from horizontal
+CAMERA_VFOV_DEG = 48.0            # starting estimate for the processed 4:3 stream
+CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to the right
+NEAR_CM, FAR_CM = 6.0, 15.0      # look-ahead distances from the lens
+ERROR_SCALE_CM = 5.0             # controller's lateral error unit
+SAT_MAX = 90
+MIN_CONTRAST = 30
+LINE_WIDTH_CM = 2.0
+
+# ---- Traffic light and reverse alignment ----
+STOP_ROW = 0.95                 # bottom edge of the light in the bottom 5% of the image
+LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
+LIGHT_CONFIRM = 2
+STOP_SETTLE_S = 0.30
+TRACK_WIDTH_CM = 35.0
+
+# Measure horizontally with the car on level ground. Replace None with cm values.
+VEHICLE_WIDTH_CM = None           # widest part of the car, including wheels
+LENS_TO_REAR_AXLE_CM = None        # lens to centre of rear axle
+LENS_TO_REAR_BUMPER_CM = None      # lens to rearmost part of the car
+LENS_TO_FRONT_BUMPER_CM = 0.0      # distance forward of lens, 0 if lens is foremost
+
+WALL_MARGIN_CM = 2.0
+REAR_ERROR_TOL_CM = 0.5
+HEADING_TOL_DEG = 3.0
+ALIGN_CONFIRM = 3
+REVERSE_LIMIT_S = 1.0
+REVERSE_STEER_LIMIT = 0.45
+REVERSE_PWM = 30.0
+GO_DRIVE_S = 1.0
+
+# ---- Camera ----
+FRAME_US = 33333                 # lock frame time (30 fps) so auto exposure cannot slow the loop in dark spots
+
+# ---- Safety ----
+MAX_RUN_S = 60
+
+# =====================================================================
+# 2. Vision: traffic light / line detection
+# =====================================================================
+
+def detect_light(small):
+    """Return red/green pixel fractions and the bottom position (0-1) of each area."""
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    bright = (s >= 100) & (v >= 100)
+    red = ((h <= 10) | (h >= 160)) & bright
+    green = (h >= 40) & (h <= 90) & bright
+
+    def largest_region(mask):
+        count, _, stats, _ = cv2.connectedComponentsWithStats(
+            mask.astype(np.uint8), connectivity=8)
+        if count < 2:
+            return 0.0, -1.0
+        _, y, width, height, area = stats[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])]
+        if width < 3 or height < 2:
+            return 0.0, -1.0
+        return area / mask.size, (y + height - 1) / (mask.shape[0] - 1)
+
+    red_area, red_bottom = largest_region(red)
+    green_area, green_bottom = largest_region(green)
+    return {
+        "red": red_area, "green": green_area,
+        "red_bot": red_bottom, "green_bot": green_bottom,
+        "color_mask": (red | green).astype(np.uint8),
+    }
+
+
+class GroundView:
+    def __init__(self, args):
+        self.height = args.height_cm
+        self.offset = args.camera_x_cm
+        self.near = args.near_cm
+        self.far = args.far_cm
+        pitch = math.radians(args.tilt_deg)
+        self.sin_pitch, self.cos_pitch = math.sin(pitch), math.cos(pitch)
+        self.cx, self.cy = (PROC_W - 1) / 2, (PROC_H - 1) / 2
+        self.focal = (PROC_H / 2) / math.tan(math.radians(args.vfov_deg) / 2)
+        self.near_row = self.row_at(self.near)
+        self.far_row = self.row_at(self.far)
+        if not 2 <= self.far_row < self.near_row - 6 or self.near_row > PROC_H - 3:
+            raise ValueError("Near/far rows are outside the image or too close together. "
+                             "Adjust --near-cm, --far-cm or camera geometry.")
+        self.top = max(0, math.floor(self.far_row) - 3)
+        self.bottom = min(PROC_H - 1, math.ceil(self.near_row) + 3)
+
+    def depth_at(self, distance):
+        return distance * self.cos_pitch + self.height * self.sin_pitch
+
+    def row_at(self, distance):
+        down = self.height * self.cos_pitch - distance * self.sin_pitch
+        return self.cy + self.focal * down / self.depth_at(distance)
+
+    def distance_at(self, rows):
+        down_per_depth = (rows - self.cy) / self.focal
+        return self.height * (self.cos_pitch - down_per_depth * self.sin_pitch) / (
+            self.sin_pitch + down_per_depth * self.cos_pitch)
+
+    def lateral_at(self, column, distance):
+        return self.offset + (column - self.cx) * self.depth_at(distance) / self.focal
+
+
+def detect_line(small, view, color_mask=None):
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    region = gray[view.top:view.bottom + 1]
+    otsu, _ = cv2.threshold(region, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    threshold = max(otsu, float(np.median(region)) + MIN_CONTRAST)
+    mask = ((gray >= threshold) & (hsv[..., 1] <= SAT_MAX)).astype(np.uint8)
+    mask[:view.top] = 0
+    mask[view.bottom + 1:] = 0
+    if color_mask is not None and color_mask.any():
+        mask[cv2.dilate(color_mask, np.ones((5, 5), np.uint8)) > 0] = 0
+
+    out = {"found": False, "mask": mask}
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    for k in np.argsort(stats[1:, cv2.CC_STAT_AREA])[::-1] + 1:
+        if stats[k, cv2.CC_STAT_HEIGHT] < view.near_row - view.far_row - 4:
+            continue
+        component = labels == k
+        widths = component.sum(axis=1)
+        rows = np.flatnonzero(widths >= 2)
+        if len(rows) < 6 or rows[0] > view.far_row + 2 or rows[-1] < view.near_row - 2:
+            continue
+        # Limit the width check to the interval between the two ground targets.
+        check_rows = rows[(rows >= view.far_row) & (rows <= view.near_row)]
+        ground_width = widths[check_rows] * view.depth_at(view.distance_at(check_rows)) / view.focal
+        if not 0.3 * LINE_WIDTH_CM <= np.median(ground_width) <= 2.5 * LINE_WIDTH_CM:
+            continue
+        xs = component[rows] @ np.arange(PROC_W) / widths[rows]
+        near_x, far_x = np.interp([view.near_row, view.far_row], rows, xs)
+        near_lateral = view.lateral_at(near_x, view.near)
+        far_lateral = view.lateral_at(far_x, view.far)
+        out.update(found=True, mask=component.astype(np.uint8), rows=rows, xs=xs,
+                   near_x=near_x, far_x=far_x, lateral_cm=near_lateral,
+                   e_y=float(np.clip(near_lateral / ERROR_SCALE_CM, -1.5, 1.5)),
+                   e_psi=math.atan2(far_lateral - near_lateral, view.far - view.near))
+        break
+    return out
+
+
+# =====================================================================
+# 3. Controller
+# =====================================================================
+
+class LineController:
+    def __init__(self):
+        self.prev_e_y = None
+
+    def reset(self):
+        self.prev_e_y = None
+
+    def update(self, e_y, e_psi, dt):
+        d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
+        self.prev_e_y = e_y
+        steer = K_Y * e_y + K_PSI * e_psi + K_D * d
+        return float(np.clip(steer, -1.0, 1.0))
+
+
+def speed_for(steer):
+    return SPEED_STRAIGHT - (SPEED_STRAIGHT - SPEED_CURVE) * min(abs(steer), 1.0)
+
+# =====================================================================
+# 4. Hardware (GPIO is not imported in dry mode)
+# =====================================================================
+
+class Car:
+    def __init__(self, dry):
+        self.dry = dry
+        self.angle = None
+        self.speed = 0.0
+        if dry:
+            return
+        import RPi.GPIO as GPIO
+        self.GPIO = GPIO
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup([DIR_PIN, PWM_PIN, SERVO_PIN], GPIO.OUT, initial=GPIO.LOW)
+        self.motor = GPIO.PWM(PWM_PIN, MOTOR_FREQ)
+        self.servo = GPIO.PWM(SERVO_PIN, SERVO_FREQ)
+        self.motor.start(0)
+        self.servo.start(0)
+
+    def steer(self, steer):
+        angle = SERVO_CENTER + STEER_DIR * STEER_RANGE * steer
+        angle = max(SERVO_LIMIT[0], min(SERVO_LIMIT[1], angle))
+        if self.angle is not None and abs(angle - self.angle) < SERVO_DEADBAND:
+            return self.angle
+        self.angle = angle
+        if not self.dry:
+            # same conversion as Lab 9 set_servo_angle(), applied immediately without sleep(0.1)
+            duty = SERVO_MIN_DUTY + angle * (SERVO_MAX_DUTY - SERVO_MIN_DUTY) / 180.0
+            self.servo.ChangeDutyCycle(duty)
+        return angle
+
+    def drive(self, speed):
+        self.speed = float(np.clip(speed, -100, 100))
+        if self.dry:
+            return
+        if self.speed:
+            self.GPIO.output(DIR_PIN, self.GPIO.HIGH if self.speed > 0 else self.GPIO.LOW)
+        self.motor.ChangeDutyCycle(abs(self.speed))
+
+    def close(self):
+        if self.dry:
+            return
+        self.motor.ChangeDutyCycle(0)
+        self.motor.stop()
+        self.servo.stop()
+        self.GPIO.cleanup()
+
+# =====================================================================
+# 5. Image input (Pi camera / image folder)
+# =====================================================================
+
+class PiCam:
+    def __init__(self):
+        from picamera2 import Picamera2
+        self.cam = Picamera2()
+        self.cam.configure(self.cam.create_preview_configuration(
+            main={"size": (640, 480), "format": "RGB888"},     # BGR array for OpenCV
+            controls={"FrameDurationLimits": (FRAME_US, FRAME_US)}))
+        self.cam.start()
+        time.sleep(0.5)                                       # let exposure settle
+
+    def read(self):
+        return self.cam.capture_array("main")
+
+    def close(self):
+        self.cam.stop()
+        self.cam.close()
+
+
+class ImageFolder:
+    def __init__(self, folder):
+        exts = {".png", ".jpg", ".jpeg"}
+        self.files = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() in exts)
+        self.i = 0
+        self.name = ""
+
+    def read(self):
+        while self.i < len(self.files):
+            f = self.files[self.i]
+            self.i += 1
+            img = cv2.imdecode(np.fromfile(str(f), np.uint8), cv2.IMREAD_COLOR)  # handles non-ASCII paths
+            if img is not None:
+                self.name = f.name
+                return img
+        return None
+
+    def close(self):
+        pass
+
+# =====================================================================
+# 6. Debug image
+# =====================================================================
+
+def annotate(small, line, light, view, state, steer, angle, speed):
+    vis = small.copy()
+    vis[line["mask"] > 0] = (255, 0, 255)
+    for distance, row in [(view.near, view.near_row), (view.far, view.far_row)]:
+        y = round(row)
+        centre = round(view.cx - view.offset * view.focal / view.depth_at(distance))
+        cv2.line(vis, (0, y), (PROC_W - 1, y), (0, 255, 255), 1)
+        cv2.circle(vis, (centre, y), 4, (0, 255, 255), 1)
+    if line["found"]:
+        for x, y in [(line["near_x"], view.near_row), (line["far_x"], view.far_row)]:
+            cv2.circle(vis, (round(x), round(y)), 4, (0, 255, 0), -1)
+        txt = f"x={line['lateral_cm']:+.1f} cm  heading={math.degrees(line['e_psi']):+.1f} deg"
+    else:
+        txt = "no line - stopped"
+    s = 2
+    vis = cv2.resize(vis, (PROC_W * s, PROC_H * s), interpolation=cv2.INTER_NEAREST)
+    if light["stop_row"] is not None:
+        stop_y = round(light["stop_row"] * (PROC_H - 1)) * s
+        cv2.line(vis, (0, stop_y), (PROC_W * s - 1, stop_y), (0, 165, 255), 2)
+    lines = [f"{state}  steer={steer:+.2f} angle={angle:.0f} speed={speed:.0f}", txt,
+             f"red={light['red']:.3f}({light['red_bot']:.2f}) "
+             f"green={light['green']:.3f}({light['green_bot']:.2f})"]
+    cv2.rectangle(vis, (0, 0), (PROC_W * s, 8 + 24 * len(lines)), (0, 0, 0), -1)
+    for i, t in enumerate(lines):
+        cv2.putText(vis, t, (8, 24 + 24 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+    return vis
+
+# =====================================================================
+# 7. Stop, reverse-align on the straight line, then wait for green
+# =====================================================================
+
+class FinishAlignment:
+    def __init__(self, args, view):
+        self.args = args
+        self.view = view
+        self.state = "FOLLOW"
+        self.since = 0.0
+        self.red_ready = self.green_ready = self.green_seen = self.aligned = 0
+        self.rear_error = self.clearance = None
+
+    def update(self, now, light, line):
+        args = self.args
+        red_seen = light["red"] >= args.light_min_frac
+        green_seen = light["green"] >= args.light_min_frac and not red_seen
+        self.red_ready = self.red_ready + 1 if red_seen and light["red_bot"] >= args.stop_row else 0
+        self.green_ready = self.green_ready + 1 if green_seen and light["green_bot"] >= args.stop_row else 0
+        self.green_seen = self.green_seen + 1 if green_seen else 0
+
+        if self.state == "FOLLOW" and max(self.red_ready, self.green_ready) >= LIGHT_CONFIRM:
+            self.state, self.since = "SETTLE", now
+
+        if self.state == "SETTLE":
+            if now - self.since < STOP_SETTLE_S:
+                return 0.0, 0.0
+            self.state = "REVERSE" if args.vehicle_width_cm is not None else "WAIT_GREEN"
+            self.since = now
+
+        if self.state == "REVERSE":
+            if now - self.since >= args.reverse_max_s or not line["found"]:
+                self.state = "ALIGN_ABORT"
+                return 0.0, 0.0
+
+            heading = line["e_psi"]
+            slope = math.tan(heading)
+            # Extend the straight finish line from the camera to the vehicle centreline.
+            at_lens = line["lateral_cm"] - slope * self.view.near
+            self.rear_error = at_lens - slope * args.lens_to_rear_axle_cm
+            at_rear = at_lens - slope * args.lens_to_rear_bumper_cm
+            at_front = at_lens + slope * args.lens_to_front_bumper_cm
+            envelope = (max(abs(at_rear), abs(at_front)) + args.vehicle_width_cm / 2) * math.cos(heading)
+            self.clearance = args.track_width_cm / 2 - envelope
+            if self.clearance < WALL_MARGIN_CM or abs(heading) > math.radians(20):
+                self.state = "ALIGN_ABORT"
+                return 0.0, 0.0
+
+            if abs(self.rear_error) <= REAR_ERROR_TOL_CM and abs(math.degrees(heading)) <= HEADING_TOL_DEG:
+                self.aligned += 1
+                if self.aligned >= ALIGN_CONFIRM:
+                    self.state, self.since = "WAIT_GREEN", now
+                return 0.0, 0.0
+
+            self.aligned = 0
+            # Reversing changes the sign of the heading correction.
+            steer = 0.13 * self.rear_error - 2.2 * heading
+            return float(np.clip(steer, -REVERSE_STEER_LIMIT, REVERSE_STEER_LIMIT)), -args.reverse_pwm
+
+        if self.state == "WAIT_GREEN":
+            if self.green_seen >= LIGHT_CONFIRM and now - self.since >= STOP_SETTLE_S:
+                self.state, self.since = "GO", now
+            else:
+                return 0.0, 0.0
+
+        if self.state == "GO":
+            if now - self.since >= GO_DRIVE_S:
+                self.state = "DONE"
+                return 0.0, 0.0
+            return 0.0, SPEED_GO
+
+        if self.state == "ALIGN_ABORT":
+            return 0.0, 0.0
+        return None
+
+
+def main(argv=None, on_green=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry", action="store_true", help="do not drive the motors (calibration)")
+    ap.add_argument("--images", help="offline test on an image folder instead of the camera (implies --dry)")
+    ap.add_argument("--show", action="store_true", help="show a debug window (slows the loop)")
+    ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
+    light_mode = ap.add_mutually_exclusive_group()
+    light_mode.add_argument("--light", dest="light", action="store_true",
+                            help="enable the traffic-light stop and finish alignment (default)")
+    light_mode.add_argument("--no-light", dest="light", action="store_false",
+                            help="follow the line only")
+    ap.set_defaults(light=True)
+    ap.add_argument("--drive", action="store_true", help="explicitly request normal driving mode")
+    ap.add_argument("--height-cm", type=float, default=CAMERA_HEIGHT_CM)
+    ap.add_argument("--tilt-deg", type=float, default=CAMERA_TILT_DEG)
+    ap.add_argument("--vfov-deg", type=float, default=CAMERA_VFOV_DEG)
+    ap.add_argument("--camera-x-cm", type=float, default=CAMERA_X_CM)
+    ap.add_argument("--near-cm", type=float, default=NEAR_CM)
+    ap.add_argument("--far-cm", type=float, default=FAR_CM)
+    ap.add_argument("--rotation", type=int, choices=[0, 180], default=180)
+    ap.add_argument("--images-raw", action="store_true", help="apply camera rotation to offline images")
+    ap.add_argument("--stop-row", type=float, default=STOP_ROW)
+    ap.add_argument("--light-min-frac", type=float, default=LIGHT_MIN_FRAC)
+    ap.add_argument("--track-width-cm", type=float, default=TRACK_WIDTH_CM)
+    ap.add_argument("--vehicle-width-cm", type=float, default=VEHICLE_WIDTH_CM)
+    ap.add_argument("--lens-to-rear-axle-cm", type=float, default=LENS_TO_REAR_AXLE_CM)
+    ap.add_argument("--lens-to-rear-bumper-cm", type=float, default=LENS_TO_REAR_BUMPER_CM)
+    ap.add_argument("--lens-to-front-bumper-cm", type=float, default=LENS_TO_FRONT_BUMPER_CM)
+    ap.add_argument("--reverse-pwm", type=float, default=REVERSE_PWM)
+    ap.add_argument("--reverse-max-s", type=float, default=REVERSE_LIMIT_S)
+    args = ap.parse_args(argv)
+    if args.drive and (args.dry or args.images):
+        ap.error("--drive cannot be combined with --dry or --images")
+    offline = args.images is not None
+    dry = args.dry or offline
+    use_light = args.light
+    values = (args.height_cm, args.tilt_deg, args.vfov_deg, args.camera_x_cm,
+              args.near_cm, args.far_cm)
+    if (not all(map(math.isfinite, values)) or args.height_cm <= 0
+            or not -60 < args.tilt_deg < 75 or not 5 < args.vfov_deg < 160
+            or not 0 < args.near_cm < args.far_cm or args.save_every < 0):
+        ap.error("Invalid camera geometry, look-ahead distances or save interval")
+    dimensions = (args.vehicle_width_cm, args.lens_to_rear_axle_cm,
+                  args.lens_to_rear_bumper_cm)
+    settings = (args.stop_row, args.light_min_frac, args.track_width_cm,
+                args.lens_to_front_bumper_cm, args.reverse_pwm, args.reverse_max_s)
+    if (not all(map(math.isfinite, settings)) or not 0 < args.stop_row <= 1
+            or not 0 < args.light_min_frac < 1 or args.track_width_cm <= 0
+            or args.lens_to_front_bumper_cm < 0 or not 0 < args.reverse_pwm <= 35
+            or not 0 < args.reverse_max_s <= 2):
+        ap.error("Invalid traffic-light, track or reverse settings")
+    if any(value is not None for value in dimensions) or (not dry and use_light):
+        if (any(value is None or not math.isfinite(value) or value <= 0 for value in dimensions)
+                or args.lens_to_rear_bumper_cm < args.lens_to_rear_axle_cm
+                or args.vehicle_width_cm + 2 * WALL_MARGIN_CM >= args.track_width_cm):
+            ap.error("Set VEHICLE_WIDTH_CM, LENS_TO_REAR_AXLE_CM and LENS_TO_REAR_BUMPER_CM "
+                     "near the top of the file to valid measured values before driving. "
+                     "Use --dry --show to preview without driving.")
+    try:
+        view = GroundView(args)
+    except ValueError as error:
+        ap.error(str(error))
+    rotate = args.rotation == 180 and (not offline or args.images_raw)
+    print(f"Camera: {view.height:g} cm, {args.tilt_deg:g} deg down, "
+          f"near/far rows {view.near_row:.1f}/{view.far_row:.1f}")
+
+    run_dir = Path(__file__).resolve().parent / "logs" / time.strftime("%Y%m%d_%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_f = open(run_dir / "log.csv", "w", newline="")
+    log = csv.writer(log_f)
+    log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
+                  "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm"])
+
+    src = car = None
+    ctrl = LineController()
+
+    state = "FOLLOW"
+    finish = FinishAlignment(args, view) if use_light else None
+    steer = 0.0
+    t_prev = None
+    sim_t = 0.0
+    frame_i = 0
+
+    try:
+        src = ImageFolder(args.images) if offline else PiCam()
+        car = Car(dry)
+        if not dry:
+            input("Press Enter to start (Ctrl+C to stop) ")
+        t_start = time.monotonic()
+
+        while True:
+            loop_t0 = time.perf_counter()
+            frame = src.read()
+            if frame is None:
+                break
+            if offline:
+                sim_t += 1 / 30
+                now = sim_t
+            else:
+                now = time.monotonic() - t_start
+            dt = 0.0 if t_prev is None else now - t_prev
+            t_prev = now
+            if now > MAX_RUN_S:
+                print("MAX_RUN_S exceeded -> stop")
+                break
+
+            # ---- Perception ----
+            p0 = time.perf_counter()
+            small = cv2.resize(frame, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
+            if rotate:
+                small = cv2.rotate(small, cv2.ROTATE_180)
+            light = detect_light(small) if use_light else {
+                "red": 0.0, "green": 0.0, "red_bot": -1.0, "green_bot": -1.0, "color_mask": None}
+            light["stop_row"] = args.stop_row if use_light else None
+            line = detect_line(small, view, light["color_mask"])
+            proc_ms = (time.perf_counter() - p0) * 1e3
+
+            command = finish.update(now, light, line) if finish is not None else None
+            if finish is not None and finish.state != state:
+                state = finish.state
+                print(f"[{now:5.2f}s] {state}")
+            if state == "GO" and on_green is not None:
+                car.drive(0)
+                src.close()
+                src = None
+                if args.show:
+                    cv2.destroyAllWindows()
+                log_f.flush()
+                on_green(car, dry)
+                break
+            if command is not None:
+                steer, speed = command
+            elif line["found"]:
+                steer = ctrl.update(line["e_y"], line["e_psi"], dt)
+                speed = speed_for(steer)
+            else:
+                ctrl.reset()
+                steer, speed = 0.0, 0.0
+
+            if speed == 0:
+                car.drive(0)
+            angle = car.steer(steer)
+            if speed:
+                car.drive(speed)
+            if state == "DONE":
+                print("GO phase finished (hand-off point to racing code)")
+                break
+
+            # ---- Logging ----
+            loop_ms = (time.perf_counter() - loop_t0) * 1e3
+            log.writerow([f"{now:.3f}", src.name if offline else frame_i, state,
+                          int(line["found"]),
+                          f"{line['e_y']:.3f}" if line["found"] else "",
+                          f"{math.degrees(line['e_psi']):.1f}" if line["found"] else "",
+                          f"{steer:.3f}", f"{angle:.1f}", f"{speed:.1f}",
+                          f"{light['red']:.3f}", f"{light['red_bot']:.2f}",
+                          f"{light['green']:.3f}", f"{light['green_bot']:.2f}",
+                          f"{proc_ms:.1f}", f"{loop_ms:.1f}",
+                          f"{line['lateral_cm']:.2f}" if line["found"] else "",
+                          finish.rear_error if finish is not None else "",
+                          finish.clearance if finish is not None else ""])
+            if dry and frame_i % 5 == 0:
+                ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
+                ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
+                print(f"{state:6s} e_y={ey} e_psi={ep}deg steer={steer:+.2f} "
+                      f"angle={angle:5.1f} red={light['red']:.3f}({light['red_bot']:+.2f}) "
+                      f"green={light['green']:.3f}({light['green_bot']:+.2f}) "
+                      f"proc={proc_ms:4.1f}ms loop={loop_ms:5.1f}ms")
+
+            if args.save_every and frame_i % args.save_every == 0:
+                vis = annotate(small, line, light, view, state, steer, angle, speed)
+                name = Path(src.name).stem if offline else f"{frame_i:05d}"
+                cv2.imwrite(str(run_dir / f"{name}.jpg"), vis)
+            if args.show:
+                cv2.imshow("line_tracing", annotate(small, line, light, view, state, steer, angle, speed))
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+            frame_i += 1
+
+    except KeyboardInterrupt:
+        print("\nCtrl+C -> stop")
+    finally:
+        if car is not None:
+            car.close()
+        if src is not None:
+            src.close()
+        log_f.close()
+        if args.show:
+            cv2.destroyAllWindows()
+        print(f"log: {run_dir}")
+
+
+if __name__ == "__main__":
+    main()
