@@ -57,7 +57,7 @@ class SimParams:
     # Measured: side sensors 30 mm behind the body front, front sensor 51 mm in
     # front of it. With the assumed overhang the body front is at x = 0.215 m.
     side_sensor_x_m: float = 0.185
-    side_sensor_offset_m: float = 0.075    # assumed flush with the 150 mm body sides
+    side_sensor_offset_m: float = 0.075    # measured: flush with the 150 mm body sides
     front_sensor_x_m: float = 0.266
     us_cycle_s: float = 0.06               # time to fire all three sensors once
     us_beam_half_rad: float = math.radians(15)

@@ -52,9 +52,9 @@ class VehicleParams:
 
 @dataclass
 class UltrasonicParams:
-    # [MEASURE] Lateral distance from the vehicle centreline to the face of
-    # each side sensor (assumes the left and right sensors are symmetric).
-    side_sensor_offset_m: Optional[float] = None
+    # Lateral distance from the vehicle centreline to the face of each side
+    # sensor. Measured: the sensors are flush with the 150 mm wide body sides.
+    side_sensor_offset_m: Optional[float] = 0.075
     # Measured: the side sensors sit 30 mm behind the front of the body and the
     # front sensor sticks out 51 mm in front of the body, so the front sensor is
     # the foremost point of the car and front distances are measured from it.

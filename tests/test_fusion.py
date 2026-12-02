@@ -58,7 +58,8 @@ class ParamsTest(unittest.TestCase):
         p = FusionParams()
         self.assertEqual(p.track.width_m, 0.45)
         self.assertEqual(p.vehicle.wheelbase_m, 0.18)
-        self.assertEqual(set(p.missing()), {"vehicle.max_steering_rad", "ultrasonic.side_sensor_offset_m"})
+        self.assertEqual(p.ultrasonic.side_sensor_offset_m, 0.075)
+        self.assertEqual(p.missing(), ["vehicle.max_steering_rad"])
         with self.assertRaises(ValueError):
             FusionController(p)
 
