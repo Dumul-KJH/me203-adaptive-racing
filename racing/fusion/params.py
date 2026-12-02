@@ -238,8 +238,8 @@ class HardwareParams:
     # BCM pin numbers as (trigger, echo). Left and right are the existing wiring.
     left_pins: Pins = (17, 27)
     right_pins: Pins = (5, 6)
-    # [MEASURE] Front sensor wiring is not decided yet.
-    front_pins: Pins = (None, None)
+    # Front sensor: trigger BCM 23 (physical pin 16), echo BCM 24 (physical pin 18).
+    front_pins: Pins = (23, 24)
     # Motor direction, motor PWM and servo pins. Must match
     # DIR_PIN, PWM_PIN and SERVO_PIN in racing/course/line_tracing_low_mount.py.
     reserved_pins: Tuple[int, ...] = (16, 12, 13)

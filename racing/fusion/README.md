@@ -27,7 +27,7 @@ while any of them is missing:
 - `vehicle.wheelbase_m`, `vehicle.max_steering_rad`
 - `ultrasonic.side_sensor_offset_m`, `ultrasonic.max_range_m`
 - `speed.front_stop_m` (include the measured braking distance)
-- `HardwareParams.front_pins` (only required without `--dry`)
+- `HardwareParams.front_pins`: set to BCM (23, 24) = physical pins 16 / 18 (trigger, echo)
 - `HardwareParams.min_moving_duty`
 - Racing camera (`PerceptionParams`, the camera is disabled with a warning
   while these are missing): `lens_x_m` (lens forward of the rear axle),

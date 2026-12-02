@@ -139,10 +139,11 @@ class CommandMappingTest(unittest.TestCase):
 
 class HardwareParamsTest(unittest.TestCase):
     def test_front_pins_required_for_driving(self):
-        hw = HardwareParams()
+        self.assertEqual(HardwareParams().front_pins, (23, 24))     # wired: physical pins 16 / 18
+        self.assertEqual(HardwareParams().problems(require_front=True), [])
+        hw = HardwareParams(front_pins=(None, None))
         self.assertTrue(hw.problems(require_front=True))
         self.assertEqual(hw.problems(require_front=False), [])
-        self.assertEqual(replace(hw, front_pins=(23, 24)).problems(require_front=True), [])
 
     def test_bad_pins_rejected(self):
         hw = HardwareParams(front_pins=(23, 24))
@@ -227,7 +228,8 @@ class HandOffTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 main(["--dry"])   # wheelbase, steering and sensor offset are still None
             with self.assertRaises(SystemExit):
-                main([], fusion=measured_params())   # front pins not set for a real run
+                main([], fusion=measured_params(),   # front pins not set for a real run
+                     hw=HardwareParams(front_pins=(None, None)))
 
 
 if __name__ == "__main__":
