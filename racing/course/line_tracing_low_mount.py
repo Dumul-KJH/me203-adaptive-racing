@@ -41,7 +41,12 @@ K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation rem
 # measured this many seconds ago (the lateral term is not delayed).
 # Roughly: (distance from the look-ahead window to the front axle) / speed.
 # 0 = no delay. Too large: turns too late or weaves on straights.
-HEADING_DELAY_S = 0.10
+HEADING_DELAY_S = 0.05
+# [CALIB] Largest change of the steering command per second while following
+# the line (steer is -1..1). Makes the car turn in gradually instead of in
+# one jump. 3.0 = from straight to steer 0.5 in about 0.17 s. 0 = no limit.
+# Too small: turns too late in tight corners.
+MAX_STEER_RATE = 3.0
 
 # ---- Speed (motor PWM duty %) ----
 SPEED_STRAIGHT = 34              # [CALIB] at zero steering
@@ -197,15 +202,18 @@ def detect_line(small, view, color_mask=None):
 # =====================================================================
 
 class LineController:
-    def __init__(self, k_y=K_Y, k_psi=K_PSI, k_d=K_D, heading_delay_s=HEADING_DELAY_S):
+    def __init__(self, k_y=K_Y, k_psi=K_PSI, k_d=K_D, heading_delay_s=HEADING_DELAY_S,
+                 max_steer_rate=MAX_STEER_RATE):
         self.k_y, self.k_psi, self.k_d = k_y, k_psi, k_d
         self.heading_delay_s = heading_delay_s
+        self.max_steer_rate = max_steer_rate
         self.reset()
 
     def reset(self):
         self.prev_e_y = None
         self.t = 0.0
         self.headings = []               # (time, e_psi), oldest first
+        self.prev_steer = 0.0            # the main loop steers straight while the line is lost
 
     def delayed_heading(self, e_psi, dt):
         """Heading measured heading_delay_s ago (the oldest one until enough history)."""
@@ -220,7 +228,12 @@ class LineController:
         d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
         self.prev_e_y = e_y
         steer = self.k_y * e_y + self.k_psi * self.delayed_heading(e_psi, dt) + self.k_d * d
-        return float(np.clip(steer, -1.0, 1.0))
+        steer = float(np.clip(steer, -1.0, 1.0))
+        if self.max_steer_rate > 0:
+            step = self.max_steer_rate * max(dt, 0.0)
+            steer = float(np.clip(steer, self.prev_steer - step, self.prev_steer + step))
+        self.prev_steer = steer
+        return steer
 
 
 def speed_for(steer):
@@ -457,10 +470,14 @@ def main(argv=None, on_green=None):
     ap.add_argument("--k-psi", type=float, default=K_PSI, help="heading error gain")
     ap.add_argument("--heading-delay-s", type=float, default=HEADING_DELAY_S,
                     help="delay of the heading term in seconds (0 = off)")
+    ap.add_argument("--max-steer-rate", type=float, default=MAX_STEER_RATE,
+                    help="largest steering change per second while following the line (0 = no limit)")
     args = ap.parse_args(argv)
     if not (math.isfinite(args.k_y) and math.isfinite(args.k_psi) and args.k_y >= 0 and args.k_psi >= 0
-            and math.isfinite(args.heading_delay_s) and 0 <= args.heading_delay_s <= 0.5):
-        ap.error("--k-y and --k-psi must be >= 0 and --heading-delay-s between 0 and 0.5")
+            and math.isfinite(args.heading_delay_s) and 0 <= args.heading_delay_s <= 0.5
+            and math.isfinite(args.max_steer_rate) and 0 <= args.max_steer_rate <= 20):
+        ap.error("--k-y and --k-psi must be >= 0, --heading-delay-s between 0 and 0.5 "
+                 "and --max-steer-rate between 0 and 20")
     if args.drive and (args.dry or args.images):
         ap.error("--drive cannot be combined with --dry or --images")
     offline = args.images is not None
@@ -504,7 +521,7 @@ def main(argv=None, on_green=None):
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm"])
 
     src = car = None
-    ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s)
+    ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate)
 
     state = "FOLLOW"
     finish = FinishAlignment(args, view) if use_light else None
