@@ -321,8 +321,9 @@ def speed_for(steer):
 # =====================================================================
 
 class Car:
-    def __init__(self, dry):
+    def __init__(self, dry, center=SERVO_CENTER, steer_range=STEER_RANGE):
         self.dry = dry
+        self.center, self.steer_range = center, steer_range
         self.angle = None
         self.speed = 0.0
         if dry:
@@ -337,7 +338,7 @@ class Car:
         self.servo.start(0)
 
     def steer(self, steer):
-        angle = SERVO_CENTER + STEER_DIR * STEER_RANGE * steer
+        angle = self.center + STEER_DIR * self.steer_range * steer
         angle = max(SERVO_LIMIT[0], min(SERVO_LIMIT[1], angle))
         if self.angle is not None and abs(angle - self.angle) < SERVO_DEADBAND:
             return self.angle
@@ -553,6 +554,10 @@ def main(argv=None, on_green=None):
                     help="largest steering change per second while following the line (0 = no limit)")
     ap.add_argument("--curve-outside-cm", type=float, default=CURVE_OUTSIDE_CM,
                     help="keep the camera this many cm outside the line at full steering (0 = off)")
+    ap.add_argument("--servo-center", type=float, default=SERVO_CENTER,
+                    help="servo angle at which the wheels are straight")
+    ap.add_argument("--steer-range", type=float, default=STEER_RANGE,
+                    help="servo deflection from centre at full steering")
     ap.add_argument("--lost-turn-s", type=float, default=LOST_TURN_S,
                     help="after losing the line in a corner, keep turning for at most this long (0 = stop at once)")
     args = ap.parse_args(argv)
@@ -561,10 +566,13 @@ def main(argv=None, on_green=None):
             and math.isfinite(args.max_steer_rate) and 0 <= args.max_steer_rate <= 20
             and math.isfinite(args.curve_outside_cm) and 0 <= args.curve_outside_cm <= 4
             and math.isfinite(args.camera_yaw_deg) and abs(args.camera_yaw_deg) <= 10
-            and math.isfinite(args.lost_turn_s) and 0 <= args.lost_turn_s <= 2):
+            and math.isfinite(args.lost_turn_s) and 0 <= args.lost_turn_s <= 2
+            and math.isfinite(args.servo_center) and 60 <= args.servo_center <= 120
+            and math.isfinite(args.steer_range) and 5 <= args.steer_range <= 60):
         ap.error("--k-y and --k-psi must be >= 0, --heading-delay-s between 0 and 0.5, "
                  "--max-steer-rate between 0 and 20, --curve-outside-cm between 0 and 4 "
-                 "--camera-yaw-deg between -10 and 10 and --lost-turn-s between 0 and 2")
+                 "--camera-yaw-deg between -10 and 10, --lost-turn-s between 0 and 2, "
+                 "--servo-center between 60 and 120 and --steer-range between 5 and 60")
     if args.drive and (args.dry or args.images):
         ap.error("--drive cannot be combined with --dry or --images")
     offline = args.images is not None
@@ -622,7 +630,7 @@ def main(argv=None, on_green=None):
 
     try:
         src = ImageFolder(args.images) if offline else PiCam()
-        car = Car(dry)
+        car = Car(dry, args.servo_center, args.steer_range)
         if not dry:
             input("Press Enter to start (Ctrl+C to stop) ")
         t_start = time.monotonic()
