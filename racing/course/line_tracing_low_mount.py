@@ -112,7 +112,10 @@ CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to
 # 12/03 remount: car placed straight on a straight line read heading +3.8 deg
 # and lateral +0.3 cm; a -3.8 deg yaw explains both (lateral at 4.5 cm:
 # 4.5 * tan(3.8 deg) = 0.3 cm), so the car itself was centred.
-CAMERA_YAW_DEG = -3.8
+# 12/03 after the tilt fix (13.7 -> 28 deg): same check read heading -4.2 deg
+# and lateral -0.4 cm with -3.8; +0.4 deg gives about 0 for both, so the
+# earlier -3.8 only made up for the wrong tilt.
+CAMERA_YAW_DEG = 0.4
 # Look-ahead distances from the lens. NEAR must stay beyond the closest visible
 # ground point (12/03 remounted: visible from 3.5 cm ahead of the lens).
 # 6.0 -> 4.5, 12/03: see the line closer to the car so it stays in view in sharp bends.
