@@ -111,7 +111,20 @@ LINE_WIDTH_CM = 2.0
 PARTIAL_MIN_CM = 2.0
 
 # ---- Traffic light and reverse alignment ----
-STOP_ROW = 0.95                 # bottom edge of the light in the bottom 5% of the image
+STOP_ROW = 0.95                 # backup stop: bottom edge of a red/green area in the bottom 5% of the image
+# Main stop: the line ends in front of the light after a ~25 cm straight
+# (12/03). Stop when the visible end of the line is this close to the lens.
+# 12/03 run: floor reflections of the light were taken as the line and made
+# red_bot reach the bottom of the image only right at the light.
+# [CALIB] Must be more than NEAR_CM + PARTIAL_MIN_CM (6.5 cm) and at most FAR_CM.
+# The car coasts a little after stopping, and the body front is about 3 cm
+# behind the lens (12/03), so check where it really stops.
+STOP_END_CM = 10.0
+# Reverse alignment after the first stop. Off: the TA may remove the wall and
+# switch to green as soon as the car stops, so the car aligns by following the
+# straight line before the stop instead (docs/RULES.md).
+REVERSE_ALIGN = False
+ALIGN_BAD_FRAMES = 3            # consecutive implausible frames before reverse alignment gives up
 LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
 LIGHT_CONFIRM = 2
 STOP_SETTLE_S = 0.30
@@ -245,12 +258,17 @@ def detect_line(small, view, color_mask=None):
         if not 0.3 * LINE_WIDTH_CM <= np.median(ground_width) <= 2.5 * LINE_WIDTH_CM:
             continue
         xs = component[rows] @ np.arange(PROC_W) / widths[rows]
+        # Line end: top of the line inside the image (not cut by the image
+        # side or by the top of the search band).
+        end_cm = None
+        if rows[0] == inner[0] and rows[0] > view.top + 1:
+            end_cm = float(view.distance_at(rows[0]))
         near_x, far_x = np.interp([view.near_row, far_row], rows, xs)
         near_lateral = view.lateral_at(near_x, view.near)
         far_lateral = view.lateral_at(far_x, far_distance)
         out.update(found=True, mask=component.astype(np.uint8), rows=rows, xs=xs,
                    near_x=near_x, far_x=far_x, far_row=far_row,
-                   partial=far_row != view.far_row, lateral_cm=near_lateral,
+                   partial=far_row != view.far_row, end_cm=end_cm, lateral_cm=near_lateral,
                    e_y=float(np.clip(near_lateral / ERROR_SCALE_CM, -1.5, 1.5)),
                    e_psi=math.atan2(far_lateral - near_lateral, far_distance - view.near))
         break
@@ -447,6 +465,8 @@ def annotate(small, line, light, view, state, steer, angle, speed):
         for x, y in [(line["near_x"], view.near_row), (line["far_x"], line["far_row"])]:
             cv2.circle(vis, (round(x), round(y)), 4, (0, 255, 0), -1)
         txt = f"x={line['lateral_cm']:+.1f} cm  heading={math.degrees(line['e_psi']):+.1f} deg"
+        if line.get("end_cm") is not None:
+            txt += f"  end={line['end_cm']:.1f} cm"
     else:
         txt = "no line - stopped"
     s = 2
@@ -473,6 +493,7 @@ class FinishAlignment:
         self.state = "FOLLOW"
         self.since = 0.0
         self.red_ready = self.green_ready = self.green_seen = self.aligned = 0
+        self.end_ready = self.bad = 0
         self.rear_error = self.clearance = None
 
     def update(self, now, light, line):
@@ -482,20 +503,28 @@ class FinishAlignment:
         self.red_ready = self.red_ready + 1 if red_seen and light["red_bot"] >= args.stop_row else 0
         self.green_ready = self.green_ready + 1 if green_seen and light["green_bot"] >= args.stop_row else 0
         self.green_seen = self.green_seen + 1 if green_seen else 0
+        end = line.get("end_cm") if line["found"] else None
+        self.end_ready = self.end_ready + 1 if end is not None and end <= args.stop_end_cm else 0
 
-        if self.state == "FOLLOW" and max(self.red_ready, self.green_ready) >= LIGHT_CONFIRM:
+        if (self.state == "FOLLOW"
+                and max(self.end_ready, self.red_ready, self.green_ready) >= LIGHT_CONFIRM):
             self.state, self.since = "SETTLE", now
 
         if self.state == "SETTLE":
             if now - self.since < STOP_SETTLE_S:
                 return 0.0, 0.0
-            self.state = "REVERSE" if args.vehicle_width_cm is not None else "WAIT_GREEN"
+            reverse = args.reverse_align and args.vehicle_width_cm is not None
+            self.state = "REVERSE" if reverse else "WAIT_GREEN"
             self.since = now
 
         if self.state == "REVERSE":
-            if now - self.since >= args.reverse_max_s or not line["found"]:
+            if now - self.since >= args.reverse_max_s:
                 self.state = "ALIGN_ABORT"
                 return 0.0, 0.0
+            if not line["found"]:
+                # Stopped with the line end too close to see: back up straight
+                # until it is visible again (limited by --reverse-max-s).
+                return 0.0, -args.reverse_pwm
 
             heading = line["e_psi"]
             slope = math.tan(heading)
@@ -507,8 +536,14 @@ class FinishAlignment:
             envelope = (max(abs(at_rear), abs(at_front)) + args.vehicle_width_cm / 2) * math.cos(heading)
             self.clearance = args.track_width_cm / 2 - envelope
             if self.clearance < WALL_MARGIN_CM or abs(heading) > math.radians(20):
-                self.state = "ALIGN_ABORT"
+                # One bad frame is often a reflection of the light: pause, and
+                # give up only if it persists.
+                self.bad += 1
+                self.aligned = 0
+                if self.bad >= ALIGN_BAD_FRAMES:
+                    self.state = "ALIGN_ABORT"
                 return 0.0, 0.0
+            self.bad = 0
 
             if abs(self.rear_error) <= REAR_ERROR_TOL_CM and abs(math.degrees(heading)) <= HEADING_TOL_DEG:
                 self.aligned += 1
@@ -563,6 +598,10 @@ def main(argv=None, on_green=None):
     ap.add_argument("--images-raw", action="store_true", help="apply camera rotation to offline images")
     ap.add_argument("--stop-row", type=float, default=STOP_ROW)
     ap.add_argument("--light-min-frac", type=float, default=LIGHT_MIN_FRAC)
+    ap.add_argument("--stop-end-cm", type=float, default=STOP_END_CM,
+                    help="stop when the end of the line is this close to the lens")
+    ap.add_argument("--reverse-align", action="store_true", default=REVERSE_ALIGN,
+                    help="reverse-align after the first stop at the light")
     ap.add_argument("--track-width-cm", type=float, default=TRACK_WIDTH_CM)
     ap.add_argument("--vehicle-width-cm", type=float, default=VEHICLE_WIDTH_CM)
     ap.add_argument("--lens-to-rear-axle-cm", type=float, default=LENS_TO_REAR_AXLE_CM)
@@ -615,8 +654,11 @@ def main(argv=None, on_green=None):
     if (not all(map(math.isfinite, settings)) or not 0 < args.stop_row <= 1
             or not 0 < args.light_min_frac < 1 or args.track_width_cm <= 0
             or args.lens_to_front_bumper_cm < 0 or not 0 < args.reverse_pwm <= 35
-            or not 0 < args.reverse_max_s <= 2):
-        ap.error("Invalid traffic-light, track or reverse settings")
+            or not 0 < args.reverse_max_s <= 2
+            or not (math.isfinite(args.stop_end_cm)
+                    and args.near_cm + PARTIAL_MIN_CM < args.stop_end_cm <= args.far_cm)):
+        ap.error("Invalid traffic-light, track or reverse settings "
+                 "(--stop-end-cm must be above --near-cm + 2 and at most --far-cm)")
     if any(value is not None for value in dimensions) or (not dry and use_light):
         if (any(value is None or not math.isfinite(value) or value <= 0 for value in dimensions)
                 or args.lens_to_rear_bumper_cm < args.lens_to_rear_axle_cm
@@ -638,13 +680,17 @@ def main(argv=None, on_green=None):
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm",
-                  "steer_raw", "target_cm", "search", "partial"])
+                  "steer_raw", "target_cm", "search", "partial", "end_cm"])
 
     src = car = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
                           args.curve_outside_cm)
     near_half_cm = (view.lateral_at(PROC_W - 1, view.near) - view.lateral_at(0, view.near)) / 2
     search = LostLineSearch(args.lost_turn_s, edge_cm=LOST_EDGE_FRACTION * near_half_cm)
+    if use_light:
+        print(f"Light stop: line end <= {args.stop_end_cm:.1f} cm ahead of the lens "
+              f"(backup: colour area below row {args.stop_row:.2f}), "
+              f"reverse alignment {'on' if args.reverse_align else 'off'}")
     print(f"Lost-line search: {args.lost_turn_s:.1f} s, follows the exit side when "
           f"|lateral| >= {LOST_EDGE_FRACTION * near_half_cm:.1f} cm")
 
@@ -708,6 +754,8 @@ def main(argv=None, on_green=None):
             elif following:
                 steer = ctrl.update(line["e_y"], line["e_psi"], dt)
                 speed = speed_for(steer)
+                if line.get("end_cm") is not None:
+                    speed = min(speed, SPEED_CURVE)     # line end in sight: approach slowly
                 search.seen(line)
             else:
                 ctrl.reset()
@@ -743,7 +791,8 @@ def main(argv=None, on_green=None):
                           finish.clearance if finish is not None else "",
                           f"{ctrl.raw_steer:.3f}" if following else "",
                           f"{ctrl.target_cm:.2f}" if following else "",
-                          int(searching), int(line.get("partial", False))])
+                          int(searching), int(line.get("partial", False)),
+                          f"{line['end_cm']:.1f}" if line.get("end_cm") is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
