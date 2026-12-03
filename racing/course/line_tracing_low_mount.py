@@ -33,7 +33,7 @@ STEER_DIR = +1                   # [CALIB] set to -1 if the car steers the wrong
 SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo jitter)
 
 # ---- Control gains ----
-K_Y = 1.0                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24; -> 1.6, 12/03 real course; -> 1.0, 12/03: weaved on the long straight)
+K_Y = 0.85                       # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24; -> 1.6, 12/03 real course; -> 1.0, 12/03: weaved on the long straight; -> 0.85, log 61f79c37: weave grew to +-1.6 cm on the straight and the bend began mid-swing)
 K_PSI = 1.5                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered; -> 1.8, 12/02: turned too early in corners; -> 1.5, 12/03: ran inside the bend, 1.5 tracked within 0.8 cm)
 K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation remains
 # [CALIB] The camera sees the line ahead of the car body, so a corner seen now
@@ -69,6 +69,11 @@ CURVE_OUTSIDE_CM = 0.0
 # It only searches if the line was clearly turning away (LOST_MIN_*), so at
 # the end of a straight tape the car still stops at once. 0 = off (stop at once).
 LOST_TURN_S = 1.0                # 0.6 -> 1.0, 12/03 field runs
+# Keep searching past LOST_TURN_S while the line is already back in the image
+# but still cut by the image side (not usable yet), up to this total time.
+# Log 61f79c37: the line came back at the side 1.0 s after it was lost and
+# the search gave up 0.3 s later, so the car stopped in the bend.
+LOST_MAX_S = 2.5
 # Short detection dropouts: keep the last steering for this long before the
 # full-lock search (log 7c4c5206: on the straight the line was missed for 1-7
 # frames at a time; each miss gave full lock, which made the car weave, or a
@@ -463,11 +468,16 @@ class LostLineSearch:
             self.direction = 0.0
         self.lost_at = None
 
-    def steer(self, now):
-        """Steering to search with, or None to stop."""
+    def steer(self, now, line_near=False):
+        """Steering to search with, or None to stop.
+
+        line_near: the line is visible again but not usable yet (cut by the
+        image side); the search then continues up to LOST_MAX_S.
+        """
         if self.lost_at is None:
             self.lost_at = now
-        if self.direction == 0.0 or now - self.lost_at >= self.turn_s:
+        limit = max(self.turn_s, LOST_MAX_S) if line_near else self.turn_s
+        if self.direction == 0.0 or now - self.lost_at >= limit:
             self.direction = 0.0         # give up until the line is seen again
             return None
         return self.direction
@@ -1148,7 +1158,8 @@ def main(argv=None, on_green=None):
                 steer, speed = hold_steer, SPEED_CURVE   # brief dropout: keep going
             else:
                 ctrl.reset()
-                search_steer = search.steer(now)
+                search_steer = search.steer(
+                    now, line_near=line.get("why", "").startswith("cut by image side"))
                 if search_steer is None:
                     steer, speed = 0.0, 0.0
                 else:
