@@ -27,14 +27,14 @@ SERVO_MIN_DUTY, SERVO_MAX_DUTY = 3, 12
 SERVO_LIMIT = (45, 135)          # same safety range as the Lab 6/9 code
 
 # ---- Steering ----
-SERVO_CENTER = 90                # [CALIB] servo angle at which the wheels are actually straight
+SERVO_CENTER = 94                # [CALIB] servo angle at which the wheels are actually straight (90 -> 94, 12/03: drove straight)
 STEER_RANGE = 45                 # servo deflection from centre at steer = +/-1
 STEER_DIR = +1                   # [CALIB] set to -1 if the car steers the wrong way
 SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo jitter)
 
 # ---- Control gains ----
-K_Y = 0.8                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24)
-K_PSI = 1.8                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered; -> 1.8, 12/02: turned too early in corners)
+K_Y = 1.6                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24; -> 1.6, 12/03 real course)
+K_PSI = 1.5                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered; -> 1.8, 12/02: turned too early in corners; -> 1.5, 12/03: ran inside the bend, 1.5 tracked within 0.8 cm)
 K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation remains
 # [CALIB] The camera sees the line ahead of the car body, so a corner seen now
 # reaches the front wheels a little later. The heading term uses the heading
@@ -66,7 +66,7 @@ CURVE_OUTSIDE_CM = 0.0
 # many seconds, and resume normal following as soon as the line is seen again.
 # It only searches if the line was clearly turning away (LOST_MIN_*), so at
 # the end of a straight tape the car still stops at once. 0 = off (stop at once).
-LOST_TURN_S = 0.6
+LOST_TURN_S = 1.0                # 0.6 -> 1.0, 12/03 field runs
 LOST_MIN_HEADING_DEG = 5.0       # last heading at least this, or ...
 LOST_MIN_LATERAL_CM = 1.5        # ... last lateral offset at least this
 LOST_EDGE_FRACTION = 0.6         # line last seen this close to the near-row image edge
@@ -130,6 +130,27 @@ STOP_END_CM = 10.0
 # straight line before the stop instead (docs/RULES.md).
 REVERSE_ALIGN = False
 ALIGN_BAD_FRAMES = 3            # consecutive implausible frames before reverse alignment gives up
+
+# ---- Centring between the side walls at the light (12/03) ----
+# Walls the side ultrasonics can reach exist only next to the light, so the
+# car centres with short back-and-forth moves instead of one long reverse:
+# reverse a little steering the rear axle towards the centre, then drive
+# forward to the line end again, and repeat. This happens before the final
+# stop (the TA may switch to green as soon as the car stops).
+# Side sensor pins are the existing wiring in racing/fusion/params.py.
+CENTER_ALIGN = True
+SIDE_SENSOR_BEHIND_LENS_CM = 3.0  # side sensors 30 mm behind the body front (params.py); lens on the body front (12/03)
+CENTER_SIDE_MAX_CM = 25.0         # [CALIB] a side reading beyond this is not the wall next to the light
+CENTER_SIDE_MIN_CM = 2.5          # stop the move if a side gets closer than this
+CENTER_TOL_CM = 0.8               # [CALIB] centred when the rear axle is within this of the centre ...
+CENTER_HEADING_TOL_DEG = 3.0      # ... and the heading within this
+CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
+CENTER_BACK_S = 0.25              # [CALIB] reverse at least this long per move (12/03: about 45 cm/s at 30 %) ...
+CENTER_BACK_MAX_S = 0.5           # ... and at most this long (walls are short: readings get lost)
+CENTER_K_Y = 0.13                 # reverse steering per cm of rear-axle offset (as REVERSE)
+CENTER_K_PSI = 2.2                # reverse steering per rad of heading (as REVERSE)
+CENTER_STEER_LIMIT = 0.6
+SONAR_MAX_AGE_S = 0.15
 LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
 LIGHT_CONFIRM = 2
 STOP_SETTLE_S = 0.30
@@ -489,8 +510,56 @@ def annotate(small, line, light, view, state, steer, angle, speed):
         cv2.putText(vis, t, (8, 24 + 24 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
     return vis
 
+class SideSonar:
+    """Left/right ultrasonic distances (cm) for centring at the light.
+
+    Uses racing/fusion/sonar.py and the existing pins in racing/fusion/params.py.
+    Reads one side per call so the camera loop is not slowed down much.
+    """
+
+    def __init__(self):
+        import RPi.GPIO as GPIO
+        from racing.fusion.params import HardwareParams
+        from racing.fusion.sonar import UltrasonicReader
+        GPIO.setmode(GPIO.BCM)
+        hw = HardwareParams()
+        pins = {"left": hw.left_pins, "right": hw.right_pins}
+        if any(pin is None for pair in pins.values() for pin in pair):
+            raise ValueError("side ultrasonic pins are not set in racing/fusion/params.py")
+        self.reader = UltrasonicReader(GPIO, pins, hw, max_range_m=1.0)
+        self.side = "left"
+        self.cm = {"left": None, "right": None}
+        self.at = {"left": -1e9, "right": -1e9}
+
+    def poll(self):
+        from racing.interfaces import RangeStatus
+        name = self.side
+        self.side = "right" if name == "left" else "left"
+        sample = self.reader.read(name)
+        ok = sample.status == RangeStatus.OK
+        self.cm[name] = sample.distance_m * 100 if ok else None
+        self.at[name] = time.monotonic()
+
+    def fresh(self):
+        now = time.monotonic()
+        return {name: (self.cm[name] if now - self.at[name] <= SONAR_MAX_AGE_S else None)
+                for name in ("left", "right")}
+
+    def close(self):
+        self.reader.close()
+
+
+def wall_centre_cm(sides):
+    """Corridor centre relative to the side sensors, + = to the right; None without both walls."""
+    if sides is None:
+        return None
+    left, right = sides.get("left"), sides.get("right")
+    if left is None or right is None or max(left, right) > CENTER_SIDE_MAX_CM:
+        return None
+    return (right - left) / 2
+
 # =====================================================================
-# 7. Stop, reverse-align on the straight line, then wait for green
+# 7. Stop (centre between the walls first), then wait for green
 # =====================================================================
 
 class FinishAlignment:
@@ -502,9 +571,51 @@ class FinishAlignment:
         self.red_ready = self.green_ready = self.green_seen = self.aligned = 0
         self.end_ready = self.bad = 0
         self.rear_error = self.clearance = None
+        self.tries = self.no_wall = 0
+        self.psi = 0.0                   # last camera heading (rad)
+        self.centre_rear = None          # corridor (or line) centre at the rear axle, cm, + = right
+        self.has_sonar = False
 
-    def update(self, now, light, line):
+    def wants_sonar(self, line):
+        return self.state.startswith("CENTER") or (
+            self.state == "FOLLOW" and line["found"] and line.get("end_cm") is not None)
+
+    def _centre(self, line, sides):
+        """Update heading and the centre offset at the rear axle; return (centre_rear, source)."""
+        if line["found"]:
+            self.psi = line["e_psi"]
+        slope = math.tan(self.psi)
+        wall = wall_centre_cm(sides)
+        if wall is not None:
+            back = self.args.lens_to_rear_axle_cm - SIDE_SENSOR_BEHIND_LENS_CM
+            self.centre_rear = wall - slope * back
+            return self.centre_rear, "wall"
+        if line["found"]:
+            at_lens = line["lateral_cm"] - slope * self.view.near
+            self.centre_rear = at_lens - slope * self.args.lens_to_rear_axle_cm
+            return self.centre_rear, "line"
+        return None, None
+
+    def _centred(self):
+        return (self.centre_rear is not None and abs(self.centre_rear) <= CENTER_TOL_CM
+                and abs(math.degrees(self.psi)) <= CENTER_HEADING_TOL_DEG)
+
+    def _arrive(self, now):
+        """At the line end: centre with another move, or stop for good."""
+        self.end_ready = 0
+        if self.args.center and self.has_sonar and not self._centred() and self.tries < CENTER_TRIES:
+            self.tries += 1
+            self.state, self.since, self.no_wall = "CENTER_BACK", now, 0
+            print(f"[{now:5.2f}s] centring move {self.tries}: rear offset "
+                  f"{self.centre_rear if self.centre_rear is not None else float('nan'):+.1f} cm, "
+                  f"heading {math.degrees(self.psi):+.1f} deg")
+        else:
+            self.state, self.since = "SETTLE", now
+
+    def update(self, now, light, line, sides=None):
         args = self.args
+        if self.state == "FOLLOW" or self.state.startswith("CENTER"):
+            self._centre(line, sides)
         red_seen = light["red"] >= args.light_min_frac
         green_seen = light["green"] >= args.light_min_frac and not red_seen
         self.red_ready = self.red_ready + 1 if red_seen and light["red_bot"] >= args.stop_row else 0
@@ -513,14 +624,54 @@ class FinishAlignment:
         end = line.get("end_cm") if line["found"] else None
         self.end_ready = self.end_ready + 1 if end is not None and end <= args.stop_end_cm else 0
 
-        if (self.state == "FOLLOW"
-                and max(self.end_ready, self.red_ready, self.green_ready) >= LIGHT_CONFIRM):
-            self.state, self.since = "SETTLE", now
+        if self.state == "FOLLOW" and self.end_ready >= LIGHT_CONFIRM:
+            self._arrive(now)
+        elif self.state == "FOLLOW" and max(self.red_ready, self.green_ready) >= LIGHT_CONFIRM:
+            self.state, self.since = "SETTLE", now     # backup: close to the light without a line end
+
+        if self.state == "CENTER_BACK":
+            elapsed = now - self.since
+            wall = wall_centre_cm(sides)
+            self.no_wall = 0 if wall is not None else self.no_wall + 1
+            too_close = sides is not None and any(
+                d is not None and d < CENTER_SIDE_MIN_CM for d in sides.values())
+            done = elapsed >= args.center_back_s and line["found"] and (
+                self._centred() or self.no_wall >= 2)
+            if done or too_close or elapsed >= CENTER_BACK_MAX_S:
+                # Back far enough (or the walls are out of reach): drive to the line end again.
+                self.state, self.since, self.end_ready = "CENTER_FWD", now, 0
+            else:
+                if self.centre_rear is None:
+                    steer = -CENTER_K_PSI * self.psi
+                else:
+                    # Reversing: steer towards the side the rear axle should move to.
+                    steer = CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
+                return float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), -args.reverse_pwm
+
+        if self.state == "CENTER_FWD":
+            if not line["found"]:
+                # The line end is already too close to see: this is the stop position.
+                self.state, self.since = "SETTLE", now
+            elif self.end_ready >= LIGHT_CONFIRM or now - self.since >= CENTER_BACK_MAX_S + 0.5:
+                self._arrive(now)
+            else:
+                wall = wall_centre_cm(sides)
+                slope = math.tan(line["e_psi"])
+                if wall is not None:
+                    # Corridor centre at the near look-ahead point.
+                    target = wall + slope * (self.view.near + SIDE_SENSOR_BEHIND_LENS_CM)
+                else:
+                    target = line["lateral_cm"]
+                steer = args.k_y * target / ERROR_SCALE_CM + args.k_psi * line["e_psi"]
+                return float(np.clip(steer, -1.0, 1.0)), SPEED_CURVE
+            if self.state == "CENTER_BACK":
+                return 0.0, 0.0
 
         if self.state == "SETTLE":
             if now - self.since < STOP_SETTLE_S:
                 return 0.0, 0.0
-            reverse = args.reverse_align and args.vehicle_width_cm is not None
+            reverse = (args.reverse_align and not args.center
+                       and args.vehicle_width_cm is not None)
             self.state = "REVERSE" if reverse else "WAIT_GREEN"
             self.since = now
 
@@ -608,7 +759,15 @@ def main(argv=None, on_green=None):
     ap.add_argument("--stop-end-cm", type=float, default=STOP_END_CM,
                     help="stop when the end of the line is this close to the lens")
     ap.add_argument("--reverse-align", action="store_true", default=REVERSE_ALIGN,
-                    help="reverse-align after the first stop at the light")
+                    help="reverse-align with the camera after the first stop at the light")
+    centre = ap.add_mutually_exclusive_group()
+    centre.add_argument("--center", dest="center", action="store_true",
+                        help="centre between the side walls with the ultrasonics before stopping (default)")
+    centre.add_argument("--no-center", dest="center", action="store_false",
+                        help="stop at the line end without centring")
+    ap.set_defaults(center=CENTER_ALIGN)
+    ap.add_argument("--center-back-s", type=float, default=CENTER_BACK_S,
+                    help="reverse at least this long per centring move")
     ap.add_argument("--track-width-cm", type=float, default=TRACK_WIDTH_CM)
     ap.add_argument("--vehicle-width-cm", type=float, default=VEHICLE_WIDTH_CM)
     ap.add_argument("--lens-to-rear-axle-cm", type=float, default=LENS_TO_REAR_AXLE_CM)
@@ -662,6 +821,7 @@ def main(argv=None, on_green=None):
             or not 0 < args.light_min_frac < 1 or args.track_width_cm <= 0
             or args.lens_to_front_bumper_cm < 0 or not 0 < args.reverse_pwm <= 35
             or not 0 < args.reverse_max_s <= 2
+            or not (math.isfinite(args.center_back_s) and 0 < args.center_back_s <= CENTER_BACK_MAX_S)
             or not (math.isfinite(args.stop_end_cm)
                     and args.near_cm + PARTIAL_MIN_CM < args.stop_end_cm <= args.far_cm)):
         ap.error("Invalid traffic-light, track or reverse settings "
@@ -687,9 +847,10 @@ def main(argv=None, on_green=None):
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm",
-                  "steer_raw", "target_cm", "search", "partial", "end_cm"])
+                  "steer_raw", "target_cm", "search", "partial", "end_cm",
+                  "sonar_left_cm", "sonar_right_cm", "centre_rear_cm"])
 
-    src = car = None
+    src = car = sonar = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
                           args.curve_outside_cm)
     near_half_cm = (view.lateral_at(PROC_W - 1, view.near) - view.lateral_at(0, view.near)) / 2
@@ -697,7 +858,7 @@ def main(argv=None, on_green=None):
     if use_light:
         print(f"Light stop: line end <= {args.stop_end_cm:.1f} cm ahead of the lens "
               f"(backup: colour area below row {args.stop_row:.2f}), "
-              f"reverse alignment {'on' if args.reverse_align else 'off'}")
+              f"centring with side ultrasonics {'on' if args.center else 'off'}")
     print(f"Lost-line search: {args.lost_turn_s:.1f} s, follows the exit side when "
           f"|lateral| >= {LOST_EDGE_FRACTION * near_half_cm:.1f} cm")
 
@@ -711,6 +872,12 @@ def main(argv=None, on_green=None):
     try:
         src = ImageFolder(args.images) if offline else PiCam()
         car = Car(dry, args.servo_center, args.steer_range)
+        if use_light and args.center and not offline:
+            try:
+                sonar = SideSonar()
+                finish.has_sonar = True
+            except Exception as error:     # no GPIO (PC) or pins not set
+                print(f"Side ultrasonics unavailable ({error}); stopping at the line end without centring")
         if not dry:
             input("Press Enter to start (Ctrl+C to stop) ")
         t_start = time.monotonic()
@@ -742,12 +909,19 @@ def main(argv=None, on_green=None):
             line = detect_line(small, view, light["color_mask"])
             proc_ms = (time.perf_counter() - p0) * 1e3
 
-            command = finish.update(now, light, line) if finish is not None else None
+            sides = None
+            if sonar is not None and finish.wants_sonar(line):
+                sonar.poll()
+                sides = sonar.fresh()
+            command = finish.update(now, light, line, sides) if finish is not None else None
             if finish is not None and finish.state != state:
                 state = finish.state
                 print(f"[{now:5.2f}s] {state}")
             if state == "GO" and on_green is not None:
                 car.drive(0)
+                if sonar is not None:
+                    sonar.close()            # the racing code sets the pins up again
+                    sonar = None
                 src.close()
                 src = None
                 if args.show:
@@ -799,7 +973,11 @@ def main(argv=None, on_green=None):
                           f"{ctrl.raw_steer:.3f}" if following else "",
                           f"{ctrl.target_cm:.2f}" if following else "",
                           int(searching), int(line.get("partial", False)),
-                          f"{line['end_cm']:.1f}" if line.get("end_cm") is not None else ""])
+                          f"{line['end_cm']:.1f}" if line.get("end_cm") is not None else "",
+                          *[f"{sides[k]:.1f}" if sides and sides.get(k) is not None else ""
+                            for k in ("left", "right")],
+                          f"{finish.centre_rear:.2f}" if finish is not None
+                          and finish.centre_rear is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
@@ -821,6 +999,11 @@ def main(argv=None, on_green=None):
     except KeyboardInterrupt:
         print("\nCtrl+C -> stop")
     finally:
+        if sonar is not None:
+            try:
+                sonar.close()
+            except Exception:
+                pass
         if car is not None:
             car.close()
         if src is not None:
