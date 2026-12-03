@@ -69,6 +69,9 @@ CURVE_OUTSIDE_CM = 0.0
 LOST_TURN_S = 0.6
 LOST_MIN_HEADING_DEG = 5.0       # last heading at least this, or ...
 LOST_MIN_LATERAL_CM = 1.5        # ... last lateral offset at least this
+LOST_EDGE_FRACTION = 0.6         # line last seen this close to the near-row image edge
+                                 # (fraction of the visible half width): search towards
+                                 # that edge, even if the heading points the other way
 
 # ---- Speed (motor PWM duty %) ----
 SPEED_STRAIGHT = 34              # [CALIB] at zero steering
@@ -305,14 +308,18 @@ class LineController:
 class LostLineSearch:
     """After losing the line, keep turning towards the side where it was last going."""
 
-    def __init__(self, turn_s=LOST_TURN_S):
+    def __init__(self, turn_s=LOST_TURN_S, edge_cm=None):
         self.turn_s = turn_s
+        self.edge_cm = edge_cm           # None = always prefer the heading sign
         self.direction = 0.0             # +1 = right, -1 = left, 0 = do not search
         self.lost_at = None
 
     def seen(self, line):
         heading, lateral = line["e_psi"], line["lateral_cm"]
-        if abs(heading) >= math.radians(LOST_MIN_HEADING_DEG):
+        if self.edge_cm is not None and abs(lateral) >= self.edge_cm:
+            # The line left the image through this side (e.g. after cutting a corner).
+            self.direction = math.copysign(1.0, lateral)
+        elif abs(heading) >= math.radians(LOST_MIN_HEADING_DEG):
             self.direction = math.copysign(1.0, heading)
         elif abs(lateral) >= LOST_MIN_LATERAL_CM:
             self.direction = math.copysign(1.0, lateral)
@@ -636,7 +643,10 @@ def main(argv=None, on_green=None):
     src = car = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
                           args.curve_outside_cm)
-    search = LostLineSearch(args.lost_turn_s)
+    near_half_cm = (view.lateral_at(PROC_W - 1, view.near) - view.lateral_at(0, view.near)) / 2
+    search = LostLineSearch(args.lost_turn_s, edge_cm=LOST_EDGE_FRACTION * near_half_cm)
+    print(f"Lost-line search: {args.lost_turn_s:.1f} s, follows the exit side when "
+          f"|lateral| >= {LOST_EDGE_FRACTION * near_half_cm:.1f} cm")
 
     state = "FOLLOW"
     finish = FinishAlignment(args, view) if use_light else None
