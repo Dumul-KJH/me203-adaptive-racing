@@ -2,7 +2,7 @@
 import unittest
 
 try:
-    from racing.course.line_tracing_low_mount import LineController, main
+    from racing.course.line_tracing_low_mount import LineController, LostLineSearch, main
 except ImportError:          # CI without OpenCV / numpy
     LineController = None
 
@@ -80,13 +80,37 @@ class LineControllerTest(unittest.TestCase):
         import math
         self.assertAlmostEqual(yawed.lateral_at(yawed.cx, 10.0), 10.0 * math.tan(math.radians(2.0)))
 
+    def test_lost_line_search_turns_towards_the_line(self):
+        import math
+        search = LostLineSearch(turn_s=0.6)
+        search.seen({"e_psi": math.radians(-20), "lateral_cm": 0.3})   # line bending left
+        self.assertEqual(search.steer(10.0), -1.0)
+        self.assertEqual(search.steer(10.5), -1.0)
+        self.assertIsNone(search.steer(10.61))                        # gives up after turn_s
+        self.assertIsNone(search.steer(10.7))
+        search.seen({"e_psi": math.radians(12), "lateral_cm": 0.0})   # found again, bending right
+        self.assertEqual(search.steer(11.0), 1.0)
+
+    def test_lost_line_search_uses_lateral_when_heading_is_small(self):
+        search = LostLineSearch(turn_s=0.6)
+        search.seen({"e_psi": 0.0, "lateral_cm": 2.0})
+        self.assertEqual(search.steer(0.0), 1.0)
+
+    def test_lost_line_search_stops_at_the_end_of_a_straight_line(self):
+        search = LostLineSearch(turn_s=0.6)
+        search.seen({"e_psi": 0.01, "lateral_cm": 0.2})
+        self.assertIsNone(search.steer(0.0))
+        off = LostLineSearch(turn_s=0.0)
+        off.seen({"e_psi": 0.5, "lateral_cm": 0.0})
+        self.assertIsNone(off.steer(0.0))
+
     def test_rejects_bad_tuning_flags(self):
         import contextlib
         import io
         with contextlib.redirect_stderr(io.StringIO()):
             for argv in (["--dry", "--k-psi", "-1"], ["--dry", "--heading-delay-s", "2"],
                          ["--dry", "--max-steer-rate", "-1"], ["--dry", "--curve-outside-cm", "5"],
-                         ["--dry", "--camera-yaw-deg", "20"]):
+                         ["--dry", "--camera-yaw-deg", "20"], ["--dry", "--lost-turn-s", "5"]):
                 with self.assertRaises(SystemExit):
                     main(argv)
 

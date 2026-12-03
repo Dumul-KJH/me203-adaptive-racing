@@ -56,7 +56,19 @@ MAX_STEER_RATE = 4.5
 # value at full lock). This makes the car turn in a little later and run a
 # wider arc, closer to the line. The near look-ahead row only sees about
 # +/-3.5 cm, so keep this below about 3. 0 = off (old behaviour).
-CURVE_OUTSIDE_CM = 2.0
+# 2.0 -> 0.0, 12/03: on the test mat's sharp 90 deg bend the car under-steered
+# and lost the line; keep it off unless a gentler course needs it.
+CURVE_OUTSIDE_CM = 0.0
+# [CALIB] Lost line in a corner. The camera only sees about 6-15 cm ahead, so
+# in a sharp bend the line can leave the image before the car has turned
+# enough (12/03 video). Instead of stopping at once, keep turning at full
+# steering towards the side where the line was last going, for at most this
+# many seconds, and resume normal following as soon as the line is seen again.
+# It only searches if the line was clearly turning away (LOST_MIN_*), so at
+# the end of a straight tape the car still stops at once. 0 = off (stop at once).
+LOST_TURN_S = 0.6
+LOST_MIN_HEADING_DEG = 5.0       # last heading at least this, or ...
+LOST_MIN_LATERAL_CM = 1.5        # ... last lateral offset at least this
 
 # ---- Speed (motor PWM duty %) ----
 SPEED_STRAIGHT = 34              # [CALIB] at zero steering
@@ -263,6 +275,34 @@ class LineController:
             steer = float(np.clip(steer, self.prev_steer - step, self.prev_steer + step))
         self.prev_steer = steer
         return steer
+
+
+class LostLineSearch:
+    """After losing the line, keep turning towards the side where it was last going."""
+
+    def __init__(self, turn_s=LOST_TURN_S):
+        self.turn_s = turn_s
+        self.direction = 0.0             # +1 = right, -1 = left, 0 = do not search
+        self.lost_at = None
+
+    def seen(self, line):
+        heading, lateral = line["e_psi"], line["lateral_cm"]
+        if abs(heading) >= math.radians(LOST_MIN_HEADING_DEG):
+            self.direction = math.copysign(1.0, heading)
+        elif abs(lateral) >= LOST_MIN_LATERAL_CM:
+            self.direction = math.copysign(1.0, lateral)
+        else:
+            self.direction = 0.0
+        self.lost_at = None
+
+    def steer(self, now):
+        """Steering to search with, or None to stop."""
+        if self.lost_at is None:
+            self.lost_at = now
+        if self.direction == 0.0 or now - self.lost_at >= self.turn_s:
+            self.direction = 0.0         # give up until the line is seen again
+            return None
+        return self.direction
 
 
 def speed_for(steer):
@@ -505,15 +545,18 @@ def main(argv=None, on_green=None):
                     help="largest steering change per second while following the line (0 = no limit)")
     ap.add_argument("--curve-outside-cm", type=float, default=CURVE_OUTSIDE_CM,
                     help="keep the camera this many cm outside the line at full steering (0 = off)")
+    ap.add_argument("--lost-turn-s", type=float, default=LOST_TURN_S,
+                    help="after losing the line in a corner, keep turning for at most this long (0 = stop at once)")
     args = ap.parse_args(argv)
     if not (math.isfinite(args.k_y) and math.isfinite(args.k_psi) and args.k_y >= 0 and args.k_psi >= 0
             and math.isfinite(args.heading_delay_s) and 0 <= args.heading_delay_s <= 0.5
             and math.isfinite(args.max_steer_rate) and 0 <= args.max_steer_rate <= 20
             and math.isfinite(args.curve_outside_cm) and 0 <= args.curve_outside_cm <= 4
-            and math.isfinite(args.camera_yaw_deg) and abs(args.camera_yaw_deg) <= 10):
+            and math.isfinite(args.camera_yaw_deg) and abs(args.camera_yaw_deg) <= 10
+            and math.isfinite(args.lost_turn_s) and 0 <= args.lost_turn_s <= 2):
         ap.error("--k-y and --k-psi must be >= 0, --heading-delay-s between 0 and 0.5, "
                  "--max-steer-rate between 0 and 20, --curve-outside-cm between 0 and 4 "
-                 "and --camera-yaw-deg between -10 and 10")
+                 "--camera-yaw-deg between -10 and 10 and --lost-turn-s between 0 and 2")
     if args.drive and (args.dry or args.images):
         ap.error("--drive cannot be combined with --dry or --images")
     offline = args.images is not None
@@ -555,11 +598,12 @@ def main(argv=None, on_green=None):
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm",
-                  "steer_raw", "target_cm"])
+                  "steer_raw", "target_cm", "search"])
 
     src = car = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
                           args.curve_outside_cm)
+    search = LostLineSearch(args.lost_turn_s)
 
     state = "FOLLOW"
     finish = FinishAlignment(args, view) if use_light else None
@@ -621,9 +665,16 @@ def main(argv=None, on_green=None):
             elif following:
                 steer = ctrl.update(line["e_y"], line["e_psi"], dt)
                 speed = speed_for(steer)
+                search.seen(line)
             else:
                 ctrl.reset()
-                steer, speed = 0.0, 0.0
+                search_steer = search.steer(now)
+                if search_steer is None:
+                    steer, speed = 0.0, 0.0
+                else:
+                    steer, speed = search_steer, SPEED_CURVE
+                    ctrl.prev_steer = steer      # ramp out of full lock when the line returns
+            searching = command is None and not line["found"] and speed != 0
 
             if speed == 0:
                 car.drive(0)
@@ -648,7 +699,8 @@ def main(argv=None, on_green=None):
                           finish.rear_error if finish is not None else "",
                           finish.clearance if finish is not None else "",
                           f"{ctrl.raw_steer:.3f}" if following else "",
-                          f"{ctrl.target_cm:.2f}" if following else ""])
+                          f"{ctrl.target_cm:.2f}" if following else "",
+                          int(searching)])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
