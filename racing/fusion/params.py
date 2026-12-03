@@ -48,7 +48,12 @@ class VehicleParams:
     # servo 58/130 deg with SERVO_CENTER 94): left 1095 mm -> R 54.8 cm ->
     # 18.2 deg; right 930 mm -> R 46.5 cm -> 21.2 deg. The smaller (left) is
     # used, so right turns are about 16 % stronger than commanded.
-    max_steering_rad: Optional[float] = 0.318
+    # 12/03 later: racing hit the walls in corners (turning too wide), so the
+    # racing code now uses the full servo range (HardwareParams.steer_at_max
+    # 0.8 -> 1.0). ESTIMATE, not measured: 0.318 * 1.0 / 0.8 = 0.40 rad,
+    # assuming the wheel angle is proportional to the servo angle. Re-measure
+    # with steering_circle --steer -1.0 / 1.0 and replace.
+    max_steering_rad: Optional[float] = 0.40
     # Body size. Measured: 250 mm long, 150 mm wide.
     length_m: float = 0.25
     width_m: float = 0.15
@@ -107,7 +112,8 @@ class CornerParams:
     # [TUNE] A side reading this much larger than the widest corridor means that side opened.
     opening_margin_m: float = 0.10
     # [TUNE] Ultrasonic-only turn steering as a fraction of max steering.
-    turn_steer_frac: float = 0.85
+    # 0.85 -> 1.0 (12/03: corners too wide, hit the wall).
+    turn_steer_frac: float = 1.0
     # [TUNE] Ultrasonic-only mode: smallest left/right difference that picks a turn side.
     turn_decision_margin_m: float = 0.15
     # [TUNE] Keep following the last camera corner for this long after the camera loses the path.
@@ -276,7 +282,10 @@ class HardwareParams:
     # 90 +/- 36 deg (54-126 deg), while Car.steer = +/-1 is the servo limit
     # 90 +/- 45 deg (45-135 deg). Assumes the wheel angle is roughly
     # proportional to the servo angle.
-    steer_at_max: float = 0.8
+    # 12/03: 0.8 -> 1.0 (full servo range, as the line stage uses) because the
+    # car turned too wide in racing corners. Right side is clipped by
+    # SERVO_LIMIT (94 + 45 = 139 -> 135 deg).
+    steer_at_max: float = 1.0
 
     def ultrasonic_pins(self, require_front: bool) -> dict:
         pins = {"left": self.left_pins, "right": self.right_pins}

@@ -59,8 +59,8 @@ class ParamsTest(unittest.TestCase):
         self.assertEqual(p.track.width_m, 0.45)
         self.assertEqual(p.vehicle.wheelbase_m, 0.18)
         self.assertEqual(p.ultrasonic.side_sensor_offset_m, 0.075)
-        # max_steering_rad measured 12/03 (steering_circle, left side).
-        self.assertAlmostEqual(p.vehicle.max_steering_rad, 0.318)
+        # max_steering_rad: 12/03 estimate for the full servo range (see params.py).
+        self.assertAlmostEqual(p.vehicle.max_steering_rad, 0.40)
         self.assertEqual(p.missing(), [])
 
     def test_measured_params_are_accepted(self):
