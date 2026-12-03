@@ -1,0 +1,199 @@
+{
+  "schema": "me203-field-measurements/1",
+  "measured_on": "2026-12-03 (steering only; everything else still to measure)",
+  "measured_by": "team (B: circle tests 12/03)",
+  "track_id": null,
+  "battery_v_start": null,
+  "notes": "Field measurement file used by racing.field.experiment (it backs this file up before every update). Units: m, s, deg, duty %. null = not measured. checks are set only after the operator confirms them in the experiment session. Circle tests: rear_axle_radius_m = measured diameter / 2.",
+  "checks": {
+    "steering_direction_verified": false,
+    "motor_direction_verified": false,
+    "min_moving_duty_measured": false,
+    "stop_distance_measured": false,
+    "sensor_wiring_verified": false,
+    "safety_stop_verified": false
+  },
+  "vehicle": {
+    "wheelbase_m": 0.18,
+    "body_length_m": 0.25,
+    "body_width_m": 0.15,
+    "bumper_length_m": 0.31,
+    "front_protrusion_width_m": 0.05,
+    "max_width_m": 0.15,
+    "rear_axle_to_front_bumper_m": 0.27,
+    "rear_axle_to_rear_bumper_m": 0.04,
+    "rear_axle_to_body_front_m": 0.21,
+    "front_protrusion_length_m": 0.051
+  },
+  "steering": {
+    "servo_center_deg": 94,
+    "steer_dir": 1,
+    "steer_range_deg": 45,
+    "circle_tests": [
+      {
+        "servo_deg": 58,
+        "car_steer_cmd": -0.8,
+        "observed_turn": "left",
+        "rear_axle_radius_m": 0.5475,
+        "diameter_m": 1.095,
+        "duty_pct": 30,
+        "source": "measured 12/03 by teammate: rear-axle circle DIAMETER 1095 mm at 30 % duty, Car.steer -0.8 (servo 58), SERVO_CENTER 94; radius = diameter / 2"
+      },
+      {
+        "servo_deg": 130,
+        "car_steer_cmd": 0.8,
+        "observed_turn": "right",
+        "rear_axle_radius_m": 0.465,
+        "diameter_m": 0.93,
+        "duty_pct": 30,
+        "source": "measured 12/03 by teammate: rear-axle circle DIAMETER 930 mm at 30 % duty, Car.steer +0.8 (servo 130), SERVO_CENTER 94; radius = diameter / 2"
+      },
+      {
+        "servo_deg": 76,
+        "car_steer_cmd": -0.4,
+        "observed_turn": null,
+        "rear_axle_radius_m": null,
+        "diameter_m": null,
+        "duty_pct": null,
+        "source": null
+      },
+      {
+        "servo_deg": 112,
+        "car_steer_cmd": 0.4,
+        "observed_turn": null,
+        "rear_axle_radius_m": null,
+        "diameter_m": null,
+        "duty_pct": null,
+        "source": null
+      },
+      {
+        "servo_deg": 49,
+        "car_steer_cmd": -1.0,
+        "observed_turn": null,
+        "rear_axle_radius_m": null,
+        "diameter_m": null,
+        "duty_pct": null,
+        "source": null
+      },
+      {
+        "servo_deg": 139,
+        "car_steer_cmd": 1.0,
+        "observed_turn": null,
+        "rear_axle_radius_m": null,
+        "diameter_m": null,
+        "duty_pct": null,
+        "source": null
+      }
+    ]
+  },
+  "motor": {
+    "min_moving_duty_pct": null,
+    "keep_moving_duty_pct": null,
+    "max_duty_pct": 40,
+    "speed_table": [
+      {
+        "duty_pct": 30,
+        "speed_mps": null,
+        "accel_mps2": null,
+        "coast_stop_m": null,
+        "runs": 0
+      },
+      {
+        "duty_pct": 34,
+        "speed_mps": null,
+        "accel_mps2": null,
+        "coast_stop_m": null,
+        "runs": 0
+      },
+      {
+        "duty_pct": 40,
+        "speed_mps": null,
+        "accel_mps2": null,
+        "coast_stop_m": null,
+        "runs": 0
+      }
+    ]
+  },
+  "ultrasonic": {
+    "left": {
+      "x_m": 0.18,
+      "y_m": 0.075,
+      "yaw_deg": 90
+    },
+    "front": {
+      "x_m": 0.261,
+      "y_m": 0.0,
+      "yaw_deg": 0
+    },
+    "right": {
+      "x_m": 0.18,
+      "y_m": -0.075,
+      "yaw_deg": -90
+    },
+    "max_range_m": null,
+    "min_range_m": 0.02,
+    "cycle_period_s": null,
+    "read_ms_p95": null,
+    "timeout_rate": null,
+    "invalid_rate": null,
+    "wiring": {
+      "left": [
+        5,
+        6
+      ],
+      "front": [
+        23,
+        24
+      ],
+      "right": [
+        17,
+        27
+      ],
+      "note": "BCM trigger/echo from racing/fusion/params.py (B 3c2acbd: left/right swapped after the 12/03 field check); verify with the experiment wiring step"
+    }
+  },
+  "camera": {
+    "lens_x_m": null,
+    "lens_y_m": null,
+    "height_m": null,
+    "tilt_deg": null,
+    "vfov_deg": 41.4,
+    "fps": null,
+    "capture_ms_p95": null,
+    "mount": "new bracket being fitted 12/03: position, height, tilt and offset NOT final; racing does not use the camera"
+  },
+  "track": {
+    "width_m": 0.45,
+    "width_min_m": 0.4,
+    "width_max_m": 0.5
+  },
+  "sources": {
+    "vehicle.wheelbase_m": "measured (user, 180 mm)",
+    "vehicle.body_length_m": "measured (body only, 250 mm)",
+    "vehicle.body_width_m": "measured (150 mm)",
+    "vehicle.bumper_length_m": "measured (bumper to bumper incl. front centre protrusion, 310 mm); differs from body length by design",
+    "vehicle.front_protrusion_width_m": "measured (front centre protrusion width, 50 mm)",
+    "vehicle.max_width_m": "measured 12/02 incl. wheels (line_tracing_low_mount VEHICLE_WIDTH_CM)",
+    "vehicle.rear_axle_to_front_bumper_m": "derived: bumper_length 31 cm - rear 4 cm (12/02 lens-based values). 12/03 line code gives lens->rear axle 21 + front ultrasonic 5.1 = 26.1 cm; the larger 27 cm is kept until measured; VERIFY with tape",
+    "vehicle.rear_axle_to_rear_bumper_m": "derived: line code 12/03 LENS_TO_REAR_BUMPER_CM 25 - LENS_TO_REAR_AXLE_CM 21 (both 12/02 values - 3 cm remount shift)",
+    "vehicle.rear_axle_to_body_front_m": "derived: line code 12/03 LENS_TO_REAR_AXLE_CM 21 (lens on the body front since the 12/03 remount); VERIFY with tape",
+    "steering.servo_center_deg": "measured 12/03 by teammate (B): SERVO_CENTER 94 drove straight",
+    "steering.steer_dir": "measured 12/03 by teammate: Car.steer > 0 turned right in the circle tests",
+    "steering.steer_range_deg": "code constant STEER_RANGE (Car.steer +/-1 = servo centre +/-45 deg)",
+    "steering.circle_tests": "+/-0.8: measured 12/03 (see each test's source). +/-0.4 and +/-1.0 not measured. B's params.py max_steering_rad 0.40 for +/-1.0 is an EXTRAPOLATION (0.318 x 1.0/0.8), not a measurement. servo_deg is the REQUESTED angle; +1.0 asks 139 and SERVO_LIMIT gives 135.",
+    "motor.max_duty_pct": "software cap HardwareParams.max_duty",
+    "ultrasonic.left": "derived: side sensors 30 mm behind body front (fusion params), flush with 150 mm sides; VERIFY",
+    "ultrasonic.right": "derived: same as left, mirrored; VERIFY",
+    "ultrasonic.front": "derived: body front + 51 mm (fusion params front_sensor_ahead_of_front_m); VERIFY face position from rear axle",
+    "ultrasonic.min_range_m": "code default HardwareParams.min_range_m",
+    "camera.lens_x_m": "pending: camera remounted on a new bracket (12/03), measure after mounting",
+    "camera.lens_y_m": "pending: camera remounted on a new bracket (12/03), measure after mounting",
+    "camera.height_m": "pending: camera remounted on a new bracket (12/03), measure after mounting",
+    "camera.tilt_deg": "pending: camera remounted on a new bracket (12/03), measure after mounting",
+    "camera.vfov_deg": "spec: line code CAMERA_VFOV_DEG 41.4 (official camera VFOV, assumes the 640x480 stream uses the full sensor); VERIFY with floor marks",
+    "track.width_m": "preliminary 0.45 m; re-measure",
+    "track.width_min_m": "expected range; re-measure",
+    "track.width_max_m": "expected range; re-measure",
+    "vehicle.front_protrusion_length_m": "measured (front centre protrusion = front ultrasonic, 51 mm ahead of the body front)"
+  }
+}

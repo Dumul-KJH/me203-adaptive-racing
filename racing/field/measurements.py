@@ -64,42 +64,80 @@ def car_steer_for(data: dict, servo_deg: float) -> float:
 
 
 def racing_steer_limit() -> float:
-    """HardwareParams.steer_at_max: Car.steer at the racing max_steering_rad (0.8)."""
+    """B's HardwareParams.steer_at_max (1.0 since 12/03; 0.8 before)."""
     from racing.fusion.params import HardwareParams
     return HardwareParams().steer_at_max
 
 
-def circle_test_angles(data: dict) -> Dict[str, float]:
-    """Servo angles to drive for Car.steer -/+steer_at_max and -/+steer_at_max/2 with this file's mapping."""
-    centre = get(data, "steering.servo_center_deg")
-    direction = get(data, "steering.steer_dir")
-    span = get(data, "steering.steer_range_deg")
-    full = racing_steer_limit()
-    return {f"{s:+.2f}": round(centre + direction * span * s, 3) for s in (-full, full, -full / 2, full / 2)}
+def servo_mapping(data: dict):
+    """ServoMapping of this file (centre / range / direction) with B's SERVO_LIMIT."""
+    from racing.field.steering_map import ServoMapping, line_servo_mapping
+    code = line_servo_mapping()
+    return ServoMapping(float(get(data, "steering.servo_center_deg")), float(get(data, "steering.steer_range_deg")),
+                        int(get(data, "steering.steer_dir")), code.limit_deg)
 
 
-def steering_summary(data: dict) -> dict:
-    """Wheel angle per circle test and the usable limit at Car.steer = +/-steer_at_max (racing limit)."""
-    full_steer = racing_steer_limit()
+def circle_test_angles(data: dict, magnitudes=(0.8, 0.4, 1.0)) -> Dict[str, dict]:
+    """Requested / applied servo angle for Car.steer -/+m with this file's mapping (SERVO_LIMIT clipping)."""
+    servo = servo_mapping(data)
+    out = {}
+    for m in magnitudes:
+        for s in (-m, m):
+            out[f"{s:+.2f}"] = {"requested": round(servo.requested(s), 3), "applied": round(servo.applied(s), 3)}
+    return out
+
+
+def measured_steer_limit(data: dict) -> Optional[float]:
+    """Largest |Car.steer| with a usable circle on BOTH sides (None if none)."""
+    sides = {"left": set(), "right": set()}
+    for t in get(data, "steering.circle_tests") or []:
+        if not t.get("rear_axle_radius_m") or t.get("observed_turn") not in sides:
+            continue
+        cmd = t.get("car_steer_cmd")
+        cmd = car_steer_for(data, t["servo_deg"]) if cmd is None else cmd
+        if t["observed_turn"] == ("right" if cmd > 0 else "left"):
+            sides[t["observed_turn"]].add(round(abs(cmd), 4))
+    both = sides["left"] & sides["right"]
+    return max(both) if both else None
+
+
+def steering_map(data: dict, steer_limit: Optional[float] = None):
+    """SteeringMap from the circle tests; steer_limit defaults to the measured limit."""
+    from racing.field.steering_map import map_from_circle_tests
+    limit = steer_limit if steer_limit is not None else (measured_steer_limit(data) or racing_steer_limit())
+    return map_from_circle_tests(get(data, "steering.circle_tests") or [], get(data, "vehicle.wheelbase_m"),
+                                 servo_mapping(data), limit)
+
+
+def steering_summary(data: dict, steer_limit: Optional[float] = None) -> dict:
+    """Circle tests, per-side map and the steering limit at |Car.steer| = steer_limit.
+
+    ``max_steering_rad`` is the weaker side at the limit and only if both sides
+    are MEASURED or INTERPOLATED there (never extrapolated). Default limit: the
+    largest |Car.steer| measured on both sides (12/03: 0.8).
+    """
     wb = get(data, "vehicle.wheelbase_m")
+    servo = servo_mapping(data)
     tests = []
     for t in get(data, "steering.circle_tests") or []:
         r = t.get("rear_axle_radius_m")
         steer = car_steer_for(data, t["servo_deg"])
         tests.append({**t, "car_steer": round(steer, 4),
                       "expected_turn": "right" if steer > 0 else "left",
+                      "servo_applied_deg": servo.applied(steer), "servo_clipped": servo.clipped(steer),
                       "wheel_angle_rad": wheel_angle(r, wb) if (r and wb) else None})
-    full = [t for t in tests if t["wheel_angle_rad"] is not None
-            and abs(abs(t["car_steer"]) - full_steer) < 1e-6]
-    turns = {t.get("observed_turn") for t in full}
-    max_steer = min(t["wheel_angle_rad"] for t in full) if turns >= {"left", "right"} else None
+    smap = steering_map(data, steer_limit)
+    max_steer = smap.max_steering_rad()
     linearity = None
     half = [t for t in tests if t["wheel_angle_rad"] is not None
-            and abs(abs(t["car_steer"]) - full_steer / 2) < 1e-6]
+            and abs(abs(t["car_steer"]) - smap.steer_limit / 2) < 1e-6]
     if max_steer and half:
-        # Wheel angle at Car.steer 0.4 relative to 0.8; 0.5 means proportional.
+        # Wheel angle at half the limit relative to the limit; 0.5 means proportional.
         linearity = sum(t["wheel_angle_rad"] for t in half) / len(half) / max_steer
-    return {"tests": tests, "max_steering_rad": max_steer, "half_to_full_ratio": linearity}
+    return {"tests": tests, "max_steering_rad": max_steer, "half_to_full_ratio": linearity,
+            "limit": smap.steer_limit, "limit_provenance": smap.limit_provenance(),
+            "max_steering_rad_estimate": smap.max_steering_rad(allow_extrapolated=True),
+            "measured_limit": measured_steer_limit(data), "map": smap.describe()}
 
 
 def speed_fit(table: List[dict]) -> Optional[Tuple[float, float]]:
@@ -253,12 +291,13 @@ REQUIRED = ("vehicle.wheelbase_m", "vehicle.max_width_m", "vehicle.bumper_length
             "ultrasonic.max_range_m", "ultrasonic.cycle_period_s", "camera.lens_x_m")
 
 
-def check(data: dict) -> dict:
+def check(data: dict, steer_limit: Optional[float] = None) -> dict:
     missing = [k for k in REQUIRED if get(data, k) is None]
-    steering = steering_summary(data)
+    steering = steering_summary(data, steer_limit)
     if steering["max_steering_rad"] is None:
-        missing.append(f"steering.circle_tests (left and right at Car.steer +/-{racing_steer_limit():g}, "
-                       f"servo {circle_test_angles(data)})")
+        lim = steering["limit"]
+        missing.append(f"steering.circle_tests (left and right at Car.steer +/-{lim:g}: "
+                       f"{steering['limit_provenance']}; servo {circle_test_angles(data, (lim,))})")
     table = get(data, "motor.speed_table") or []
     if speed_fit(table) is None:
         missing.append("motor.speed_table (speed at >= 2 duties)")
@@ -315,12 +354,17 @@ def check(data: dict) -> dict:
             "camera": camera_check(data)}
 
 
-def drive_allowed(data: dict) -> Tuple[bool, List[str]]:
-    """All six on-car checks must be ticked by the team before a recorded driving run."""
-    report = check(data)
+def drive_allowed(data: dict, steer_limit: Optional[float] = None) -> Tuple[bool, List[str]]:
+    """All six on-car checks must be ticked by the team before a recorded driving run.
+
+    ``steer_limit`` is the |Car.steer| the run will use; its wheel angle must be
+    measured (or interpolated) on both sides, never extrapolated.
+    """
+    report = check(data, steer_limit)
     reasons = [f"checks.{k} is not true" for k in report["open_checks"]]
     if report["steering"]["max_steering_rad"] is None:
-        reasons.append("max steering angle not measured (steering_circle)")
+        reasons.append(f"max steering angle at Car.steer +/-{report['steering']['limit']:g} not measured on both "
+                       f"sides ({report['steering']['limit_provenance']}; steering_circle)")
     if get(data, "motor.min_moving_duty_pct") is None:
         reasons.append("motor.min_moving_duty_pct not measured")
     duty = fusion_max_duty(data)
@@ -404,10 +448,16 @@ def export_a2(data: dict, allow_synthetic: bool) -> Tuple[Optional[dict], List[s
     return out, notes
 
 
-def fusion_overrides(data: dict) -> Tuple[Dict[str, dict], List[str]]:
-    """Values for FusionParams / HardwareParams / PerceptionParams (None entries are left unchanged)."""
-    from racing.fusion.params import FusionParams
-    steering = steering_summary(data)
+def fusion_overrides(data: dict, steer_limit: Optional[float] = None) -> Tuple[Dict[str, dict], List[str]]:
+    """Values for FusionParams / HardwareParams / PerceptionParams (None entries are left unchanged).
+
+    max_steering_rad and HardwareParams.steer_at_max are set TOGETHER (the
+    wheel angle measured at that |Car.steer|): B's default since 12/03 is
+    steer_at_max 1.0 with an extrapolated 0.40 rad, so overriding only the
+    angle would map 0.318 rad onto servo 139 -> 135 deg.
+    """
+    from racing.fusion.params import FusionParams, HardwareParams
+    steering = steering_summary(data, steer_limit)
     us, cam, v = data.get("ultrasonic", {}), data.get("camera", {}), data.get("vehicle", {})
     notes = []
     body_front = v.get("rear_axle_to_body_front_m")
@@ -423,7 +473,8 @@ def fusion_overrides(data: dict) -> Tuple[Dict[str, dict], List[str]]:
                                                          if body_front is not None and front_x is not None else None)},
         "track": {k: get(data, "track." + k) for k in ("width_m", "width_min_m", "width_max_m")},
         "hardware": {"min_moving_duty": get(data, "motor.min_moving_duty_pct"),
-                     "min_range_m": us.get("min_range_m")},
+                     "min_range_m": us.get("min_range_m"),
+                     "steer_at_max": steering["limit"] if steering["max_steering_rad"] is not None else None},
         "perception": {"lens_x_m": cam.get("lens_x_m"), "lens_y_m": cam.get("lens_y_m"),
                        "height_m": cam.get("height_m"),
                        "tilt_rad": math.radians(cam["tilt_deg"]) if cam.get("tilt_deg") is not None else None,
@@ -432,6 +483,14 @@ def fusion_overrides(data: dict) -> Tuple[Dict[str, dict], List[str]]:
                                                         if front_x is not None and cam.get("lens_x_m") is not None
                                                         else None)},
     }
+    if steering["max_steering_rad"] is not None:
+        notes.append(f"steering: Car.steer +/-{steering['limit']:g} -> max_steering_rad "
+                     f"{steering['max_steering_rad']:.3f} rad ({steering['limit_provenance']}); B default "
+                     f"steer_at_max {HardwareParams().steer_at_max:g} / {FusionParams().vehicle.max_steering_rad} rad "
+                     "replaced for this run")
+    else:
+        notes.append(f"steering at +/-{steering['limit']:g} not measured on both sides: B defaults kept "
+                     f"(estimate {FusionParams().vehicle.max_steering_rad} rad); driving stays blocked")
     base_stop = FusionParams().speed.front_stop_m
     duty = fusion_max_duty(data)
     needed, why = stop_distance_needed(data, duty)

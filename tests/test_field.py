@@ -109,6 +109,20 @@ class HookTests(unittest.TestCase):
         self.assertEqual(track_from_row(row), track)
         self.assertEqual(track_from_row({**row, "track_valid": "0"}), TrackState(10.25))
 
+    def test_race_frames_encoded_once(self):
+        """run_logged records the camera into video.mp4; B's JPEG FrameSaver only counts (no 2nd encoding)."""
+        from racing.field.hooks import video_only_saver_class
+        from racing.fusion import run_course as rc
+        run = tmpdir(self) / "run"
+        rec = RunRecorder(run, video=False)
+        saver = video_only_saver_class(rc.FrameSaver, rec)(run / "frames", 1)
+        for _ in range(3):
+            saver("frame")                                  # never reaches cv2.imwrite
+        rec.close()
+        self.assertEqual((saver.count, saver.saved), (3, 0))
+        self.assertEqual(list((run / "frames").iterdir()), [])
+        self.assertIn("frame_saver", [e["event"] for e in read_csv(run / "events.csv")])
+
     def test_recording_wrappers_log_inputs_and_outputs(self):
         run = tmpdir(self) / "run"
         clock = FakeClock()
@@ -392,7 +406,9 @@ class RealLineModuleTests(unittest.TestCase):
             racing = self.rc._make_sonar(gpio, hw, FusionParams(), True)
             racing.read("front")
         rec.close()
-        side_pins = tuple(sorted(hw.left_pins + hw.right_pins))
+        # 12/03 (B 3c2acbd): left (5, 6) / right (17, 27) swapped; SideSonar also reads the front (e1de3ca).
+        self.assertEqual((hw.left_pins, hw.right_pins, hw.front_pins), ((5, 6), (17, 27), (23, 24)))
+        side_pins = tuple(sorted(hw.left_pins + hw.right_pins + hw.front_pins))
         cleanup = gpio.calls.index(("cleanup", side_pins))
         later_setups = {c[1] for c in gpio.calls[cleanup:] if c[0] == "setup"}
         self.assertTrue(set(side_pins) <= later_setups)
@@ -582,11 +598,13 @@ class MeasurementTests(unittest.TestCase):
             with self.subTest(file=path.name):
                 self.assertEqual(data["steering"]["servo_center_deg"], code["SERVO_CENTER"])
                 tests = measurements.steering_summary(data)["tests"]
-                self.assertEqual(sorted(abs(t["car_steer"]) for t in tests), [0.4, 0.4, 0.8, 0.8])
+                self.assertTrue({0.4, 0.8} <= {abs(t["car_steer"]) for t in tests})
                 for t in tests:
                     self.assertAlmostEqual(t["car_steer"], t["car_steer_cmd"])
-        self.assertEqual(measurements.circle_test_angles(measurements.load(TEMPLATE)),
-                         {"-0.80": 58, "+0.80": 130, "-0.40": 76, "+0.40": 112})
+        angles = measurements.circle_test_angles(measurements.load(TEMPLATE))
+        self.assertEqual({k: v["applied"] for k, v in angles.items()},
+                         {"-0.80": 58, "+0.80": 130, "-0.40": 76, "+0.40": 112, "-1.00": 49, "+1.00": 135})
+        self.assertEqual(angles["+1.00"]["requested"], 139)            # clipped by SERVO_LIMIT
 
     def test_stale_circle_angle_blocks(self):
         data = self.ready()

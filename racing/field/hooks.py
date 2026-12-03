@@ -251,6 +251,21 @@ def recording_controller_class(base, recorder, name: str, clock):
     return RecordingController
 
 
+def video_only_saver_class(base, recorder):
+    """FrameSaver that counts frames but writes no JPEG (the video already has them)."""
+
+    class VideoOnlySaver(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            recorder.event("frame_saver", {"jpeg": False, "reason": "recorded once in video.mp4"})
+
+        def __call__(self, small):
+            self.count += 1
+
+    VideoOnlySaver.__name__ = base.__name__
+    return VideoOnlySaver
+
+
 @contextlib.contextmanager
 def patched(target, **attrs):
     old = {key: getattr(target, key) for key in attrs}
@@ -343,6 +358,12 @@ def instrument(recorder, line_module, run_course_module, record_video: bool = Tr
         line_attrs["PiCam"] = recording_camera_class(line_module.PiCam, recorder, clock)
     rc_attrs = {"_make_sonar": make_sonar, "race": race,
                 "FusionController": recording_controller_class(rc.FusionController, recorder, "fusion", clock)}
+    if record_video and hasattr(rc, "FrameSaver"):
+        # B (7257b0d) saves racing frames as JPEG (FrameSaver, also used by the
+        # --no-camera FrameRecorder thread). The camera is already recorded once
+        # into video.mp4 by RecordingPiCam, so the JPEG copy is skipped here:
+        # one camera, one encoding. B's own runs (without run_logged) are unchanged.
+        rc_attrs["FrameSaver"] = video_only_saver_class(rc.FrameSaver, recorder)
     if perception is not None:
         rc_attrs["PerceptionParams"] = lambda: perception
     if boundary is not None:

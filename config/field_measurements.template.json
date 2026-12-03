@@ -35,7 +35,9 @@
       {"servo_deg": 58, "car_steer_cmd": -0.8, "observed_turn": null, "rear_axle_radius_m": null},
       {"servo_deg": 130, "car_steer_cmd": 0.8, "observed_turn": null, "rear_axle_radius_m": null},
       {"servo_deg": 76, "car_steer_cmd": -0.4, "observed_turn": null, "rear_axle_radius_m": null},
-      {"servo_deg": 112, "car_steer_cmd": 0.4, "observed_turn": null, "rear_axle_radius_m": null}
+      {"servo_deg": 112, "car_steer_cmd": 0.4, "observed_turn": null, "rear_axle_radius_m": null},
+      {"servo_deg": 49, "car_steer_cmd": -1.0, "observed_turn": null, "rear_axle_radius_m": null},
+      {"servo_deg": 139, "car_steer_cmd": 1.0, "observed_turn": null, "rear_axle_radius_m": null}
     ]
   },
 
@@ -91,7 +93,7 @@
     "steering.servo_center_deg": "line code SERVO_CENTER 94 (12/03 B: 90 -> 94, drove straight on the line course); racing uses the same Car",
     "steering.steer_dir": "code default STEER_DIR, [CALIB] not verified",
     "steering.steer_range_deg": "code constant STEER_RANGE (Car.steer +/-1 = servo centre +/-45 deg)",
-    "steering.circle_tests": "servo_deg = SERVO_CENTER + STEER_DIR * STEER_RANGE * car_steer_cmd (94 +/- 36 / 18). Drive with steering_circle --steer <car_steer_cmd>; if SERVO_CENTER changes, update servo_center_deg and servo_deg together (--dry prints them)",
+    "steering.circle_tests": "servo_deg = REQUESTED angle SERVO_CENTER + STEER_DIR * STEER_RANGE * car_steer_cmd (94 +/- 36 / 18 / 45); Car clips it to SERVO_LIMIT 45-135, so +1.0 asks 139 and gets 135 (effective +0.911). rear_axle_radius_m = measured DIAMETER / 2. Drive with steering_circle --steer <car_steer_cmd>; if SERVO_CENTER changes, update servo_center_deg and servo_deg together (--dry prints them)",
     "motor.max_duty_pct": "software cap HardwareParams.max_duty",
     "ultrasonic.left": "derived: side sensors 30 mm behind body front (fusion params), flush with 150 mm sides; VERIFY",
     "ultrasonic.right": "derived: same as left, mirrored; VERIFY",
