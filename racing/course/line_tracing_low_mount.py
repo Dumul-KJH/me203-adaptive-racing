@@ -33,7 +33,7 @@ STEER_DIR = +1                   # [CALIB] set to -1 if the car steers the wrong
 SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo jitter)
 
 # ---- Control gains ----
-K_Y = 1.6                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24; -> 1.6, 12/03 real course)
+K_Y = 1.0                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24; -> 1.6, 12/03 real course; -> 1.0, 12/03: weaved on the long straight)
 K_PSI = 1.5                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered; -> 1.8, 12/02: turned too early in corners; -> 1.5, 12/03: ran inside the bend, 1.5 tracked within 0.8 cm)
 K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation remains
 # [CALIB] The camera sees the line ahead of the car body, so a corner seen now
@@ -41,7 +41,9 @@ K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation rem
 # measured this many seconds ago (the lateral term is not delayed).
 # Roughly: (distance from the look-ahead window to the front axle) / speed.
 # 0 = no delay. Too large: turns too late or weaves on straights.
-HEADING_DELAY_S = 0.05
+# 0.05 -> 0, 12/03: the heading term damps the weave, delaying it made the
+# long straight weave (camera now on the body front, about at the front axle).
+HEADING_DELAY_S = 0.0
 # [CALIB] Largest change of the steering command per second while following
 # the line (steer is -1..1). Makes the car turn in gradually instead of in
 # one jump. 4.5 = from straight to steer 0.5 in about 0.11 s. 0 = no limit.
@@ -145,8 +147,11 @@ CENTER_SIDE_MIN_CM = 2.5          # stop the move if a side gets closer than thi
 CENTER_TOL_CM = 0.8               # [CALIB] centred when the rear axle is within this of the centre ...
 CENTER_HEADING_TOL_DEG = 3.0      # ... and the heading within this
 CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
-CENTER_BACK_S = 0.25              # [CALIB] reverse at least this long per move (12/03: about 45 cm/s at 30 %) ...
-CENTER_BACK_MAX_S = 0.5           # ... and at most this long (walls are short: readings get lost)
+CENTER_BACK_S = 0.2               # [CALIB] reverse at least this long per move (12/03: about 45 cm/s forward at 30 %) ...
+CENTER_BACK_MAX_S = 0.35          # ... and at most this long (walls are short: readings get lost; 0.5 went back ~15 cm, 12/03)
+CENTER_PWM = 34                   # [CALIB] motor % for the centring moves (34 starts the car from rest at the start line)
+CENTER_KICK_PWM = 40              # [CALIB] short kick when a move starts from rest (30 % may not start the car)
+CENTER_KICK_S = 0.1
 CENTER_K_Y = 0.13                 # reverse steering per cm of rear-axle offset (as REVERSE)
 CENTER_K_PSI = 2.2                # reverse steering per rad of heading (as REVERSE)
 CENTER_STEER_LIMIT = 0.6
@@ -572,6 +577,8 @@ class FinishAlignment:
         self.end_ready = self.bad = 0
         self.rear_error = self.clearance = None
         self.tries = self.no_wall = 0
+        self.back_s = 0.0
+        self.seen_fwd = False
         self.psi = 0.0                   # last camera heading (rad)
         self.centre_rear = None          # corridor (or line) centre at the rear axle, cm, + = right
         self.has_sonar = False
@@ -595,6 +602,11 @@ class FinishAlignment:
             self.centre_rear = at_lens - slope * self.args.lens_to_rear_axle_cm
             return self.centre_rear, "line"
         return None, None
+
+    @staticmethod
+    def _pwm(elapsed):
+        """Motor % for a centring move: a short kick when it starts from rest."""
+        return CENTER_KICK_PWM if elapsed < CENTER_KICK_S else CENTER_PWM
 
     def _centred(self):
         return (self.centre_rear is not None and abs(self.centre_rear) <= CENTER_TOL_CM
@@ -639,6 +651,12 @@ class FinishAlignment:
                 self._centred() or self.no_wall >= 2)
             if done or too_close or elapsed >= CENTER_BACK_MAX_S:
                 # Back far enough (or the walls are out of reach): drive to the line end again.
+                reason = ("centred" if done and self._centred() else "walls lost" if done
+                          else "wall too close" if too_close else "time limit")
+                print(f"[{now:5.2f}s] reverse done after {elapsed:.2f} s ({reason}), "
+                      f"line {'seen' if line['found'] else 'NOT seen'}")
+                self.back_s = elapsed
+                self.seen_fwd = False
                 self.state, self.since, self.end_ready = "CENTER_FWD", now, 0
             else:
                 if self.centre_rear is None:
@@ -646,14 +664,26 @@ class FinishAlignment:
                 else:
                     # Reversing: steer towards the side the rear axle should move to.
                     steer = CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
-                return float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), -args.reverse_pwm
+                return (float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)),
+                        -self._pwm(elapsed))
 
         if self.state == "CENTER_FWD":
-            if not line["found"]:
-                # The line end is already too close to see: this is the stop position.
-                self.state, self.since = "SETTLE", now
-            elif self.end_ready >= LIGHT_CONFIRM or now - self.since >= CENTER_BACK_MAX_S + 0.5:
+            elapsed = now - self.since
+            if line["found"]:
+                self.seen_fwd = True
+            if self.end_ready >= LIGHT_CONFIRM or (line["found"] and elapsed >= self.back_s + 0.6):
                 self._arrive(now)
+            elif not line["found"]:
+                if self.seen_fwd or elapsed >= self.back_s:
+                    # Passed the line end (too close to see), or back where the
+                    # car stopped before reversing: this is the stop position.
+                    print(f"[{now:5.2f}s] line end reached without seeing it again: final stop")
+                    self.state, self.since = "SETTLE", now
+                else:
+                    # Line not visible yet after reversing (12/03: the move ended
+                    # here and the car stayed ~15 cm back). Creep straight forward,
+                    # at most as long as it reversed.
+                    return 0.0, self._pwm(elapsed)
             else:
                 wall = wall_centre_cm(sides)
                 slope = math.tan(line["e_psi"])
@@ -663,7 +693,7 @@ class FinishAlignment:
                 else:
                     target = line["lateral_cm"]
                 steer = args.k_y * target / ERROR_SCALE_CM + args.k_psi * line["e_psi"]
-                return float(np.clip(steer, -1.0, 1.0)), SPEED_CURVE
+                return float(np.clip(steer, -1.0, 1.0)), self._pwm(elapsed)
             if self.state == "CENTER_BACK":
                 return 0.0, 0.0
 
