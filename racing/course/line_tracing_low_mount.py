@@ -163,6 +163,9 @@ ALIGN_BAD_FRAMES = 3            # consecutive implausible frames before reverse 
 # stop (the TA may switch to green as soon as the car stops).
 # Side sensor pins are the existing wiring in racing/fusion/params.py.
 CENTER_ALIGN = True
+# Read and log all ultrasonics (left, right, front) every frame, not only near
+# the light (12/03: wanted in the log). Costs a few ms per frame.
+LOG_SONAR = True
 SIDE_SENSOR_BEHIND_LENS_CM = 3.0  # side sensors 30 mm behind the body front (params.py); lens on the body front (12/03)
 # [CALIB] Side sensor bias, cm: (right - left)/2 read with the car placed
 # exactly at the corridor centre (measure with a ruler, not on the line: the
@@ -599,10 +602,11 @@ def annotate(small, line, light, view, state, steer, angle, speed):
     return vis
 
 class SideSonar:
-    """Left/right ultrasonic distances (cm) for centring at the light.
+    """Ultrasonic distances (cm): left/right for centring at the light, plus
+    the front sensor (if its pins are set) for the log.
 
-    Uses racing/fusion/sonar.py and the existing pins in racing/fusion/params.py.
-    Reads one side per call so the camera loop is not slowed down much.
+    Uses racing/fusion/sonar.py and the pins in racing/fusion/params.py.
+    Reads one sensor per call so the camera loop is not slowed down much.
     """
 
     def __init__(self):
@@ -614,24 +618,34 @@ class SideSonar:
         pins = {"left": hw.left_pins, "right": hw.right_pins}
         if any(pin is None for pair in pins.values() for pin in pair):
             raise ValueError("side ultrasonic pins are not set in racing/fusion/params.py")
+        if None not in hw.front_pins:
+            pins["front"] = hw.front_pins
         self.reader = UltrasonicReader(GPIO, pins, hw, max_range_m=1.0)
-        self.side = "left"
-        self.cm = {"left": None, "right": None}
-        self.at = {"left": -1e9, "right": -1e9}
+        self.names = tuple(pins)
+        self.turn = 0
+        self.cm = {name: None for name in self.names}
+        self.at = {name: -1e9 for name in self.names}
 
-    def poll(self):
+    def poll(self, names=None):
+        """Read the next sensor of ``names`` (default: all, in turn)."""
         from racing.interfaces import RangeStatus
-        name = self.side
-        self.side = "right" if name == "left" else "left"
+        names = [n for n in (names or self.names) if n in self.names]
+        name = names[self.turn % len(names)]
+        self.turn += 1
         sample = self.reader.read(name)
         ok = sample.status == RangeStatus.OK
         self.cm[name] = sample.distance_m * 100 if ok else None
         self.at[name] = time.monotonic()
 
-    def fresh(self):
+    def fresh(self, names=("left", "right")):
         now = time.monotonic()
-        return {name: (self.cm[name] if now - self.at[name] <= SONAR_MAX_AGE_S else None)
-                for name in ("left", "right")}
+        return {name: (self.cm.get(name) if now - self.at.get(name, -1e9) <= SONAR_MAX_AGE_S else None)
+                for name in names}
+
+    def latest(self):
+        """Last reading of every sensor and its age (for the log)."""
+        now = time.monotonic()
+        return {name: (self.cm[name], now - self.at[name]) for name in self.names}
 
     def close(self):
         self.reader.close()
@@ -924,6 +938,13 @@ def main(argv=None, on_green=None):
     centre.add_argument("--no-center", dest="center", action="store_false",
                         help="stop at the line end without centring")
     ap.set_defaults(center=CENTER_ALIGN)
+    sonar_log = ap.add_mutually_exclusive_group()
+    sonar_log.add_argument("--log-sonar", dest="log_sonar", action="store_true",
+                           help="read and log the ultrasonics every frame (default; the loop is a "
+                                "few ms slower per frame)")
+    sonar_log.add_argument("--no-log-sonar", dest="log_sonar", action="store_false",
+                           help="read the side ultrasonics only near the light, for centring")
+    ap.set_defaults(log_sonar=LOG_SONAR)
     ap.add_argument("--center-back-end-cm", type=float, default=CENTER_BACK_END_CM,
                     help="in a centring move, reverse until the line end is this far ahead of the lens")
     ap.add_argument("--track-width-cm", type=float, default=TRACK_WIDTH_CM)
@@ -1015,7 +1036,9 @@ def main(argv=None, on_green=None):
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm",
                   "steer_raw", "target_cm", "search", "partial", "end_cm",
                   "sonar_left_cm", "sonar_right_cm", "centre_rear_cm",
-                  "threshold", "floor_median", "why_not_found"])
+                  "threshold", "floor_median", "why_not_found",
+                  "us_left_cm", "us_right_cm", "us_front_cm",
+                  "us_left_age_ms", "us_right_age_ms", "us_front_age_ms"])
 
     src = car = sonar = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
@@ -1041,12 +1064,16 @@ def main(argv=None, on_green=None):
     try:
         src = ImageFolder(args.images) if offline else PiCam()
         car = Car(dry, args.servo_center, args.steer_range)
-        if use_light and args.center and not offline:
+        centring = use_light and args.center
+        if not offline and (centring or args.log_sonar):
             try:
                 sonar = SideSonar()
-                finish.has_sonar = True
+                if finish is not None:
+                    finish.has_sonar = centring
+                print(f"Ultrasonics: {', '.join(sonar.names)} "
+                      f"({'every frame' if args.log_sonar else 'near the light only'})")
             except Exception as error:     # no GPIO (PC) or pins not set
-                print(f"Side ultrasonics unavailable ({error}); stopping at the line end without centring")
+                print(f"Ultrasonics unavailable ({error}); stopping at the line end without centring")
         if not dry:
             input("Press Enter to start (Ctrl+C to stop) ")
         t_start = time.monotonic()
@@ -1079,9 +1106,13 @@ def main(argv=None, on_green=None):
             proc_ms = (time.perf_counter() - p0) * 1e3
 
             sides = None
-            if sonar is not None and finish.wants_sonar(line):
-                sonar.poll()
-                sides = sonar.fresh()
+            if sonar is not None:
+                if finish is not None and finish.has_sonar and finish.wants_sonar(line):
+                    sonar.poll(("left", "right"))       # centring: sides only, fresher
+                    sides = sonar.fresh()
+                elif args.log_sonar:
+                    sonar.poll()                        # log only: all sensors in turn
+            readings = sonar.latest() if sonar is not None else {}
             command = finish.update(now, light, line, sides) if finish is not None else None
             if finish is not None and finish.state != state:
                 state = finish.state
@@ -1154,7 +1185,12 @@ def main(argv=None, on_green=None):
                           f"{finish.centre_rear:.2f}" if finish is not None
                           and finish.centre_rear is not None else "",
                           f"{line.get('threshold', 0):.0f}", f"{line.get('median', 0):.0f}",
-                          line.get("why", "")])
+                          line.get("why", ""),
+                          # every ultrasonic reading (last value, any age) and its age
+                          *[f"{readings[k][0]:.1f}" if k in readings and readings[k][0] is not None
+                            else "" for k in ("left", "right", "front")],
+                          *[f"{readings[k][1] * 1e3:.0f}" if k in readings and readings[k][1] < 1e6
+                            else "" for k in ("left", "right", "front")]])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
