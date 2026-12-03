@@ -115,6 +115,14 @@ NEAR_CM, FAR_CM = 4.5, 15.0
 ERROR_SCALE_CM = 5.0             # controller's lateral error unit
 SAT_MAX = 90
 MIN_CONTRAST = 30
+# On a bright floor the tape is only a little brighter than the floor
+# (12/03 grey concrete: floor median ~200, so median + 30 = 230 was above
+# most of the tape and the line was found in ~10 % of frames). The required
+# contrast shrinks with the headroom above the floor:
+#   contrast = clip(CONTRAST_FRACTION * (255 - median), MIN_CONTRAST_LOW, MIN_CONTRAST)
+# Dark mat (median ~40): 30 as before. Floor 200: 22. --min-contrast fixes it.
+CONTRAST_FRACTION = 0.4          # [CALIB]
+MIN_CONTRAST_LOW = 12            # [CALIB]
 LINE_WIDTH_CM = 2.0
 # In a sharp bend the line can leave the image at the side before it reaches
 # the far look-ahead row (12/03 log: lost at about -37 deg heading). Such a
@@ -259,13 +267,15 @@ class GroundView:
                 + distance * self.yaw_tan)
 
 
-def detect_line(small, view, color_mask=None):
+def detect_line(small, view, color_mask=None, min_contrast=None):
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     region = gray[view.top:view.bottom + 1]
     otsu, _ = cv2.threshold(region, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     median = float(np.median(region))
-    threshold = max(otsu, median + MIN_CONTRAST)
+    if min_contrast is None:
+        min_contrast = float(np.clip(CONTRAST_FRACTION * (255 - median), MIN_CONTRAST_LOW, MIN_CONTRAST))
+    threshold = max(otsu, median + min_contrast)
     mask = ((gray >= threshold) & (hsv[..., 1] <= SAT_MAX)).astype(np.uint8)
     mask[:view.top] = 0
     mask[view.bottom + 1:] = 0
@@ -831,6 +841,9 @@ def main(argv=None, on_green=None):
                     help="servo angle at which the wheels are straight")
     ap.add_argument("--steer-range", type=float, default=STEER_RANGE,
                     help="servo deflection from centre at full steering")
+    ap.add_argument("--min-contrast", type=float, default=None,
+                    help="fixed brightness margin of the tape above the floor median "
+                         "(default: adapts to the floor brightness)")
     ap.add_argument("--lost-hold-s", type=float, default=LOST_HOLD_S,
                     help="keep the last steering this long after losing the line before searching")
     ap.add_argument("--lost-turn-s", type=float, default=LOST_TURN_S,
@@ -843,12 +856,14 @@ def main(argv=None, on_green=None):
             and math.isfinite(args.camera_yaw_deg) and abs(args.camera_yaw_deg) <= 10
             and math.isfinite(args.lost_turn_s) and 0 <= args.lost_turn_s <= 2
             and math.isfinite(args.lost_hold_s) and 0 <= args.lost_hold_s <= 0.5
+            and (args.min_contrast is None or (math.isfinite(args.min_contrast)
+                                               and 3 <= args.min_contrast <= 100))
             and math.isfinite(args.servo_center) and 60 <= args.servo_center <= 120
             and math.isfinite(args.steer_range) and 5 <= args.steer_range <= 60):
         ap.error("--k-y and --k-psi must be >= 0, --heading-delay-s between 0 and 0.5, "
                  "--max-steer-rate between 0 and 20, --curve-outside-cm between 0 and 4 "
                  "--camera-yaw-deg between -10 and 10, --lost-turn-s between 0 and 2, "
-                 "--lost-hold-s between 0 and 0.5, "
+                 "--lost-hold-s between 0 and 0.5, --min-contrast between 3 and 100, "
                  "--servo-center between 60 and 120 and --steer-range between 5 and 60")
     if args.drive and (args.dry or args.images):
         ap.error("--drive cannot be combined with --dry or --images")
@@ -958,7 +973,7 @@ def main(argv=None, on_green=None):
             light = detect_light(small) if use_light else {
                 "red": 0.0, "green": 0.0, "red_bot": -1.0, "green_bot": -1.0, "color_mask": None}
             light["stop_row"] = args.stop_row if use_light else None
-            line = detect_line(small, view, light["color_mask"])
+            line = detect_line(small, view, light["color_mask"], args.min_contrast)
             proc_ms = (time.perf_counter() - p0) * 1e3
 
             sides = None
