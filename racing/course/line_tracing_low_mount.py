@@ -77,7 +77,7 @@ SPEED_GO = 40                    # speed when leaving on green
 
 # ---- Camera geometry and line detection ----
 PROC_W, PROC_H = 320, 240
-CAMERA_HEIGHT_CM = 2.4           # floor to centre of lens
+CAMERA_HEIGHT_CM = 1.9           # floor to centre of lens (2.4 -> 1.9, camera lowered 12/03)
 CAMERA_TILT_DEG = 8.0             # down from horizontal
 CAMERA_VFOV_DEG = 48.0            # starting estimate for the processed 4:3 stream
 CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to the right
@@ -88,7 +88,10 @@ CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to
 # bend the car drifted left while the heading read -1 to -2 deg, so check this
 # and SERVO_CENTER.)
 CAMERA_YAW_DEG = 0.0
-NEAR_CM, FAR_CM = 6.0, 15.0      # look-ahead distances from the lens
+# Look-ahead distances from the lens. NEAR must stay beyond the closest visible
+# ground point (12/03, height 1.9 cm: visible from 3.5 cm ahead of the lens).
+# 6.0 -> 4.5, 12/03: see the line closer to the car so it stays in view in sharp bends.
+NEAR_CM, FAR_CM = 4.5, 15.0
 ERROR_SCALE_CM = 5.0             # controller's lateral error unit
 SAT_MAX = 90
 MIN_CONTRAST = 30
