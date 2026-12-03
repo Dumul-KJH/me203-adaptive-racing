@@ -319,13 +319,29 @@ def detect_line(small, view, color_mask=None, min_contrast=None):
             far_row = float(min(inner[0] + 1, view.min_top_row))
             far_distance = float(view.distance_at(far_row))
         # Limit the width check to the interval between the two ground targets.
+        # Rows cut by the image side are too narrow, so measure on the others.
         check_rows = rows[(rows >= far_row) & (rows <= view.near_row)]
-        ground_width = widths[check_rows] * view.depth_at(view.distance_at(check_rows)) / view.focal
+        full_rows = np.intersect1d(check_rows, inner)
+        if len(full_rows):
+            check_rows = full_rows
+        px_per_cm = view.focal / view.depth_at(view.distance_at(rows))
+        ground_width = widths[check_rows] / px_per_cm[np.searchsorted(rows, check_rows)]
         width_cm = float(np.median(ground_width)) if len(ground_width) else 0.0
         if not 0.3 * LINE_WIDTH_CM <= width_cm <= 2.5 * LINE_WIDTH_CM:
             reject(f"width {width_cm:.1f} cm")
             continue
         xs = component[rows] @ np.arange(PROC_W) / widths[rows]
+        # Row cut by one image side: the mean of the visible part is pulled
+        # towards the image centre (12/03 dry run: tape centre about 2.4 cm
+        # right, measured 1.6 cm). Use the visible inner edge and half the
+        # measured tape width instead.
+        on_left = component[rows, 0]
+        on_right = component[rows, PROC_W - 1]
+        first = np.argmax(component[rows], axis=1)
+        last = PROC_W - 1 - np.argmax(component[rows, ::-1], axis=1)
+        half = 0.5 * width_cm * px_per_cm
+        xs = np.where(on_left & ~on_right, last - half + 0.5, xs)
+        xs = np.where(on_right & ~on_left, first + half - 0.5, xs)
         # Line end: top of the line inside the image (not cut by the image
         # side or by the top of the search band).
         end_cm = None
