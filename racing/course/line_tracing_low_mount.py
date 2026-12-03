@@ -80,11 +80,13 @@ SPEED_GO = 40                    # speed when leaving on green
 
 # ---- Camera geometry and line detection ----
 PROC_W, PROC_H = 320, 240
-CAMERA_HEIGHT_CM = 1.9           # floor to centre of lens (2.4 -> 1.9, camera lowered 12/03)
-# Down from horizontal (designed 8 deg). The closest visible ground point
-# (12/03: 4.5 cm ahead of the lens at 2.4 cm height, 3.5 cm at 1.9 cm) is a
-# 28.3 deg ray; minus half the official VFOV (41.4 / 2) gives about 7.6 deg.
-CAMERA_TILT_DEG = 7.6
+# 12/03 (later): camera moved back onto the body front (it was 3 cm ahead of it).
+CAMERA_HEIGHT_CM = 2.4           # floor to centre of lens (1.9 -> 2.4, camera remounted 12/03)
+# Down from horizontal. The closest visible ground point (12/03, remounted:
+# 3.5 cm ahead of the body front = the lens, at 2.4 cm height) is a
+# atan(2.4 / 3.5) = 34.4 deg ray; minus half the official VFOV (41.4 / 2)
+# gives 13.7 deg. (Before remounting: 1.9 cm, 3.5 cm -> 7.6 deg.)
+CAMERA_TILT_DEG = 13.7
 # Official camera VFOV (HFOV 53.5 deg). Assumes the 640x480 stream uses the
 # full sensor; was a 48 deg estimate before 12/03.
 CAMERA_VFOV_DEG = 41.4
@@ -97,7 +99,7 @@ CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to
 # and SERVO_CENTER.)
 CAMERA_YAW_DEG = 0.0
 # Look-ahead distances from the lens. NEAR must stay beyond the closest visible
-# ground point (12/03, height 1.9 cm: visible from 3.5 cm ahead of the lens).
+# ground point (12/03 remounted: visible from 3.5 cm ahead of the lens).
 # 6.0 -> 4.5, 12/03: see the line closer to the car so it stays in view in sharp bends.
 NEAR_CM, FAR_CM = 4.5, 15.0
 ERROR_SCALE_CM = 5.0             # controller's lateral error unit
@@ -117,8 +119,8 @@ STOP_ROW = 0.95                 # backup stop: bottom edge of a red/green area i
 # 12/03 run: floor reflections of the light were taken as the line and made
 # red_bot reach the bottom of the image only right at the light.
 # [CALIB] Must be more than NEAR_CM + PARTIAL_MIN_CM (6.5 cm) and at most FAR_CM.
-# The car coasts a little after stopping, and the body front is about 3 cm
-# behind the lens (12/03), so check where it really stops.
+# The car coasts a little after stopping (not measured yet); the body front
+# is at the lens since the 12/03 remount, so check where it really stops.
 STOP_END_CM = 10.0
 # Reverse alignment after the first stop. Off: the TA may remove the wall and
 # switch to green as soon as the car stops, so the car aligns by following the
@@ -132,9 +134,11 @@ TRACK_WIDTH_CM = 35.0
 
 # Measure horizontally with the car on level ground. Replace None with cm values.
 VEHICLE_WIDTH_CM = 15.0           # widest part of the car, including wheels (measured 12/02)
-LENS_TO_REAR_AXLE_CM = 24.0        # lens to centre of rear axle (measured 12/02)
-LENS_TO_REAR_BUMPER_CM = 28.0      # lens to rearmost part of the car (measured 12/02)
-LENS_TO_FRONT_BUMPER_CM = 2.1      # distance forward of lens, 0 if lens is foremost (12/03: lens 3 cm ahead of the body front, front ultrasonic 5.1 cm ahead of it)
+# 12/03 remount: lens moved 3 cm back onto the body front, so the 12/02
+# values (24.0 / 28.0, lens 3 cm ahead of the body front) are reduced by 3 cm.
+LENS_TO_REAR_AXLE_CM = 21.0        # lens to centre of rear axle
+LENS_TO_REAR_BUMPER_CM = 25.0      # lens to rearmost part of the car
+LENS_TO_FRONT_BUMPER_CM = 5.1      # distance forward of lens, 0 if lens is foremost (front ultrasonic is 5.1 cm ahead of the body front)
 
 WALL_MARGIN_CM = 2.0
 REAR_ERROR_TOL_CM = 0.5
