@@ -101,6 +101,11 @@ ERROR_SCALE_CM = 5.0             # controller's lateral error unit
 SAT_MAX = 90
 MIN_CONTRAST = 30
 LINE_WIDTH_CM = 2.0
+# In a sharp bend the line can leave the image at the side before it reaches
+# the far look-ahead row (12/03 log: lost at about -37 deg heading). Such a
+# line is still used if it reaches at least this far beyond NEAR_CM; the
+# heading is then measured up to the highest visible point instead of FAR_CM.
+PARTIAL_MIN_CM = 2.0
 
 # ---- Traffic light and reverse alignment ----
 STOP_ROW = 0.95                 # bottom edge of the light in the bottom 5% of the image
@@ -174,6 +179,7 @@ class GroundView:
         self.focal = (PROC_H / 2) / math.tan(math.radians(args.vfov_deg) / 2)
         self.near_row = self.row_at(self.near)
         self.far_row = self.row_at(self.far)
+        self.min_top_row = self.row_at(min(self.near + PARTIAL_MIN_CM, self.far))
         if not 2 <= self.far_row < self.near_row - 6 or self.near_row > PROC_H - 3:
             raise ValueError("Near/far rows are outside the image or too close together. "
                              "Adjust --near-cm, --far-cm or camera geometry.")
@@ -213,26 +219,37 @@ def detect_line(small, view, color_mask=None):
     out = {"found": False, "mask": mask}
     n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     for k in np.argsort(stats[1:, cv2.CC_STAT_AREA])[::-1] + 1:
-        if stats[k, cv2.CC_STAT_HEIGHT] < view.near_row - view.far_row - 4:
+        if stats[k, cv2.CC_STAT_HEIGHT] < view.near_row - view.min_top_row - 4:
             continue
         component = labels == k
         widths = component.sum(axis=1)
         rows = np.flatnonzero(widths >= 2)
-        if len(rows) < 6 or rows[0] > view.far_row + 2 or rows[-1] < view.near_row - 2:
+        # Rows where the line is cut by the image side give a biased centre.
+        inner = rows[~(component[rows, 0] | component[rows, PROC_W - 1])]
+        if (len(rows) < 6 or len(inner) == 0 or inner[0] > view.min_top_row
+                or rows[-1] < view.near_row - 2):
             continue
+        # Far point: the far look-ahead row, or (line leaving the image at the
+        # side in a sharp bend) the highest row where the line is fully visible.
+        if inner[0] <= view.far_row + 2:
+            far_row, far_distance = view.far_row, view.far
+        else:
+            far_row = float(min(inner[0] + 1, view.min_top_row))
+            far_distance = float(view.distance_at(far_row))
         # Limit the width check to the interval between the two ground targets.
-        check_rows = rows[(rows >= view.far_row) & (rows <= view.near_row)]
+        check_rows = rows[(rows >= far_row) & (rows <= view.near_row)]
         ground_width = widths[check_rows] * view.depth_at(view.distance_at(check_rows)) / view.focal
         if not 0.3 * LINE_WIDTH_CM <= np.median(ground_width) <= 2.5 * LINE_WIDTH_CM:
             continue
         xs = component[rows] @ np.arange(PROC_W) / widths[rows]
-        near_x, far_x = np.interp([view.near_row, view.far_row], rows, xs)
+        near_x, far_x = np.interp([view.near_row, far_row], rows, xs)
         near_lateral = view.lateral_at(near_x, view.near)
-        far_lateral = view.lateral_at(far_x, view.far)
+        far_lateral = view.lateral_at(far_x, far_distance)
         out.update(found=True, mask=component.astype(np.uint8), rows=rows, xs=xs,
-                   near_x=near_x, far_x=far_x, lateral_cm=near_lateral,
+                   near_x=near_x, far_x=far_x, far_row=far_row,
+                   partial=far_row != view.far_row, lateral_cm=near_lateral,
                    e_y=float(np.clip(near_lateral / ERROR_SCALE_CM, -1.5, 1.5)),
-                   e_psi=math.atan2(far_lateral - near_lateral, view.far - view.near))
+                   e_psi=math.atan2(far_lateral - near_lateral, far_distance - view.near))
         break
     return out
 
@@ -420,7 +437,7 @@ def annotate(small, line, light, view, state, steer, angle, speed):
         cv2.line(vis, (0, y), (PROC_W - 1, y), (0, 255, 255), 1)
         cv2.circle(vis, (centre, y), 4, (0, 255, 255), 1)
     if line["found"]:
-        for x, y in [(line["near_x"], view.near_row), (line["far_x"], view.far_row)]:
+        for x, y in [(line["near_x"], view.near_row), (line["far_x"], line["far_row"])]:
             cv2.circle(vis, (round(x), round(y)), 4, (0, 255, 0), -1)
         txt = f"x={line['lateral_cm']:+.1f} cm  heading={math.degrees(line['e_psi']):+.1f} deg"
     else:
@@ -614,7 +631,7 @@ def main(argv=None, on_green=None):
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "lateral_cm", "rear_error_cm", "clearance_cm",
-                  "steer_raw", "target_cm", "search"])
+                  "steer_raw", "target_cm", "search", "partial"])
 
     src = car = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
@@ -716,7 +733,7 @@ def main(argv=None, on_green=None):
                           finish.clearance if finish is not None else "",
                           f"{ctrl.raw_steer:.3f}" if following else "",
                           f"{ctrl.target_cm:.2f}" if following else "",
-                          int(searching)])
+                          int(searching), int(line.get("partial", False))])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
