@@ -76,6 +76,11 @@ class RacingCamera:
         columns = self._extract(small, self.boundary)
         return self.perception.update(columns, captured, sensors)
 
+    def log_fields(self):
+        d = self.perception.debug
+        return [d.mode, f"{math.degrees(d.pitch_rad):.2f}", d.pitch_source, f"{math.degrees(d.roll_rad):.2f}",
+                f"{d.height_m * 1000:.1f}", "" if d.front_range_m is None else f"{d.front_range_m:.3f}"]
+
 
 class FrameSaver:
     """Write every N-th processed frame as <seconds since race start>.jpg."""
@@ -132,10 +137,6 @@ class FrameRecorder:
             self._thread.join(timeout=2.0)
         self.echo(f"Camera recording: {self.saver.saved} frames in {self.saver.out_dir}")
 
-    def log_fields(self):
-        d = self.perception.debug
-        return [d.mode, f"{math.degrees(d.pitch_rad):.2f}", d.pitch_source, f"{math.degrees(d.roll_rad):.2f}",
-                f"{d.height_m * 1000:.1f}", "" if d.front_range_m is None else f"{d.front_range_m:.3f}"]
 
 
 def to_car_command(cmd: ControlCommand, max_steering_rad: float, hw: HardwareParams) -> Tuple[float, float]:
