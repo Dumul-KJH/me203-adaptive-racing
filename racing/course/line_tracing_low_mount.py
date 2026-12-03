@@ -518,6 +518,9 @@ class Car:
         self.motor.ChangeDutyCycle(0)
         self.motor.stop()
         self.servo.stop()
+        # Drop the PWM objects before cleanup: their __del__ calls stop() again,
+        # which raised "unknown handle" after cleanup on the Pi (lgpio).
+        self.motor = self.servo = None
         self.GPIO.cleanup()
 
 # =====================================================================

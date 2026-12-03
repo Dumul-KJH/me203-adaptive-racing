@@ -226,7 +226,9 @@ class HandOffTest(unittest.TestCase):
     def test_main_refuses_unmeasured_values(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
-                main(["--dry"])   # wheelbase, steering and sensor offset are still None
+                unmeasured = FusionParams()
+                unmeasured.vehicle = replace(unmeasured.vehicle, max_steering_rad=None)
+                main(["--dry"], fusion=unmeasured)   # steering angle not measured
             with self.assertRaises(SystemExit):
                 main([], fusion=measured_params(),   # front pins not set for a real run
                      hw=HardwareParams(front_pins=(None, None)))

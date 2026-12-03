@@ -44,7 +44,11 @@ class VehicleParams:
     # linkage changes it. One way to measure it: drive a slow full-lock circle,
     # measure the radius R of the rear axle centre path, then
     # max_steering_rad = atan(wheelbase_m / R).
-    max_steering_rad: Optional[float] = None
+    # 12/03 measured (rear-axle circle diameter, 30 % duty, Car.steer +/-0.8 =
+    # servo 58/130 deg with SERVO_CENTER 94): left 1095 mm -> R 54.8 cm ->
+    # 18.2 deg; right 930 mm -> R 46.5 cm -> 21.2 deg. The smaller (left) is
+    # used, so right turns are about 16 % stronger than commanded.
+    max_steering_rad: Optional[float] = 0.318
     # Body size. Measured: 250 mm long, 150 mm wide.
     length_m: float = 0.25
     width_m: float = 0.15
