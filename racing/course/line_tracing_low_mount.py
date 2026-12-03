@@ -921,6 +921,8 @@ def main(argv=None, on_green=None):
     ap.add_argument("--images", help="offline test on an image folder instead of the camera (implies --dry)")
     ap.add_argument("--show", action="store_true", help="show a debug window (slows the loop)")
     ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
+    ap.add_argument("--save-raw", action="store_true",
+                    help="with --save-every, also save the unannotated frame as <frame>_raw.jpg")
     light_mode = ap.add_mutually_exclusive_group()
     light_mode.add_argument("--light", dest="light", action="store_true",
                             help="enable the traffic-light stop and finish alignment (default)")
@@ -1218,6 +1220,8 @@ def main(argv=None, on_green=None):
                 vis = annotate(small, line, light, view, state, steer, angle, speed)
                 name = Path(src.name).stem if offline else f"{frame_i:05d}"
                 cv2.imwrite(str(run_dir / f"{name}.jpg"), vis)
+                if args.save_raw:
+                    cv2.imwrite(str(run_dir / f"{name}_raw.jpg"), small)
             if args.show:
                 cv2.imshow("line_tracing", annotate(small, line, light, view, state, steer, angle, speed))
                 if cv2.waitKey(1) & 0xFF == ord("q"):
