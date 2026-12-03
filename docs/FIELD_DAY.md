@@ -3,6 +3,8 @@
 브랜치 `feat/field-day-kit` = B `feat/b-fusion-racing`(`f1075aa`, 12/03 라인·신호등 실차 반영) + A2 `feat/a2-v2`(`10dfb6c`) + 현장 도구 `racing/field/`.
 B의 라인트레이싱 튜닝값·하드웨어·Fusion 코드는 **수정하지 않았다**. 예외는 `racing/fusion/steering_circle.py`의 측정 범위 계산뿐이다(아래). 도구는 B의 `Car` / `PiCam` / `SideSonar` / `UltrasonicReader` / `run_course.main`을 import하거나 감싸서 쓴다.
 
+> **통합 실행기**: 점검 → 빠진 측정 → dry run → 연습 주행 → 분석을 한 명령으로 하려면 [docs/EXPERIMENT.md](EXPERIMENT.md)의 `python3 -m racing.field.experiment`를 쓴다. 아래 개별 명령은 단계별로 따로 실행하거나 문제를 추적할 때 쓴다.
+
 ### 12/03 B 변경과 이 키트의 대응
 
 | B 12/03 변경 (`line_tracing_low_mount.py`) | 값의 성격 | 키트 대응 |
@@ -389,7 +391,7 @@ python3 -m racing.simulation --suite logs/field/export-1/simulation_suite.json \
 - 카메라 좌우 편심: B 코드(7.5mm 왼쪽)와 사용자 전달값(4.5mm, 방향 미확정)이 다르다. 확정 전에는 Racing 카메라 기하를 적용하지 않는다. Line 쪽 값은 B가 실측 후 결정한다.
 - `CAMERA_TILT_DEG 28`은 영상 추정, `VFOV 41.4`는 사양값이다. 바닥 격자(§5)로 확인 전까지 측정값이 아니다.
 - B의 `params.py` 주석(`servo 90 +/- 36 deg (54-126 deg)`)과 `to_car_command` docstring은 90 기준 서술이 남아 있다. 동작은 `Car` 중립(94)을 따르므로 기능 영향은 없고, 주석 정리는 B 판단으로 남겼다.
-- `steering_circle --steer`는 B가 ±1까지 허용했으나, 이 키트에서 `±steer_at_max`(0.8)로 제한했다(Racing이 쓰는 최대 조향과 같은 범위만 측정).
+- `steering_circle --steer`는 `±steer_at_max`까지만 허용한다. B 7257b0d부터 `steer_at_max`는 1.0이라 ±1.0도 가능하다. +1.0은 서보 139°를 요청하고 SERVO_LIMIT으로 135°가 된다(출력의 "requested" 각). ±1.0의 바퀴각은 원 주행을 측정하기 전까지 추정값(0.397 rad)이다. 실행기는 이 값으로 주행하지 않는다.
 - **Pi의 영상 인코딩 부하**(mp4v 640×480 30fps)가 제어 루프에 미치는 영향은 모른다. 실험 순서는 이렇다.
   1. `run_logged -- --dry`에서 `control.csv`의 step 간격과 `frames_dropped`를 확인한다.
   2. 문제가 있으면 `--video-every 2` 또는 `--no-video`를 쓴다.

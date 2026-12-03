@@ -1,6 +1,8 @@
 # Field-day tools (A1 measurements, logging, replay)
 
 Field procedure and commands: [docs/FIELD_DAY.md](../../docs/FIELD_DAY.md).
+Integrated practice runner (preflight -> measurements -> dry -> practice runs -> analysis):
+[docs/EXPERIMENT.md](../../docs/EXPERIMENT.md), `python3 -m racing.field.experiment`.
 
 | Module | Purpose | Reuses |
 |---|---|---|
@@ -13,6 +15,12 @@ Field procedure and commands: [docs/FIELD_DAY.md](../../docs/FIELD_DAY.md).
 | `recorder.py` | bounded-queue background writer (CSV + video), drop counts | - |
 | `hooks.py` | recording subclasses / wrappers and `instrument()` patching | - |
 | `hardware.py` | open B's hardware classes, or PC fakes (`--pc-fake`) | - |
+| `experiment.py` | integrated runner: sessions / resume, operator-confirmed checks, missing measurements, gate, dry run, practice runs | everything above, `run_course.race` |
+| `profiles.py` | steering limit + duty cap per profile; stop distance at the same duty; blockers | `measurements`, fusion params |
+| `steering_map.py` | Car.steer <-> servo requested/applied (SERVO_LIMIT) <-> wheel angle per side, measured / interpolated / extrapolated | circle tests |
+| `supervisor.py` | wraps B's `FusionController`: side TIMEOUT confirmation, turn evidence, front clearance bound, fault latch, stale / loop delay, contact; only removes motor output | `FusionController` (unchanged) |
+| `race_session.py` | one recorded race: B `race()` + supervisor + per-side command adapter (`command.csv`) + background camera | `run_course.race` (unchanged) |
+| `analysis.py` | run report: drive time, sensor errors, control P50/P95/P99, saturation, stops, candidates (never applied) | `racing.logging.merge_run` |
 
 No module defines GPIO pins, duty conversion or camera settings, and none
 lifts an existing safety gate. `--pc-fake` numbers are not vehicle data.

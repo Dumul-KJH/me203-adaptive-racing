@@ -95,27 +95,39 @@ def bench(hw, rec, duties: List[float], hold_s: float, pc_fake: bool, input_fn=i
     return {"bench": results}
 
 
-def steer_check(hw, rec, pc_fake: bool, input_fn=input) -> dict:
+def steer_check(hw, rec, pc_fake: bool, input_fn=input, limit: float = 0.8) -> dict:
+    """Wheels lifted: centre, sign at +/-0.5 and binding at +/-limit (servo requested -> applied shown)."""
+    from racing.field.steering_map import line_servo_mapping
+    servo = line_servo_mapping()
     car = hw.car
     answers = {}
     _ask("Lift the front wheels OFF the floor (or make sure they can turn freely). Enter.", pc_fake, input_fn)
     for steer, question in ((0.0, "Car.steer(0): are the front wheels straight? [y/n]"),
                             (0.5, "Car.steer(+0.5): do the front wheels point to the car's RIGHT? [y/n]"),
                             (-0.5, "Car.steer(-0.5): do the front wheels point to the car's LEFT? [y/n]"),
-                            (0.8, "Car.steer(+0.8) (racing limit): any binding/noise? [y=binding/n]"),
-                            (-0.8, "Car.steer(-0.8) (racing limit): any binding/noise? [y=binding/n]")):
+                            (limit, f"Car.steer(+{limit:g}) (racing limit): moves freely, no binding or buzzing? [y/n]"),
+                            (-limit, f"Car.steer(-{limit:g}) (racing limit): moves freely, no binding or buzzing? [y/n]")):
         angle = car.steer(steer)
         hw.sleep(0.6)
+        print(f"  Car.steer {steer:+.2f}: servo requested {servo.requested(steer):g} deg, applied "
+              f"{servo.applied(steer):g} deg" + (" (clipped by SERVO_LIMIT)" if servo.clipped(steer) else ""))
         answer = _ask(question, pc_fake, input_fn)
-        answers[f"{steer:+.1f}"] = {"servo_angle_deg": angle, "answer": answer}
-        rec.event("steer_check", {"car_steer": steer, "servo_angle_deg": angle, "answer": answer})
+        key = f"{steer:+.1f}" if abs(steer) in (0.0, 0.5) else ("+limit" if steer > 0 else "-limit")
+        answers[key] = {"car_steer": steer, "servo_angle_deg": angle, "servo_requested_deg": servo.requested(steer),
+                        "servo_applied_deg": servo.applied(steer), "answer": answer}
+        rec.event("steer_check", answers[key])
     car.steer(0)
     right_ok = answers["+0.5"]["answer"] == "y" and answers["-0.5"]["answer"] == "y"
+    centre_ok = answers["+0.0"]["answer"] == "y"
+    binding = [k for k in ("+limit", "-limit") if answers[k]["answer"] != "y"]
     print("Steering sign:", "matches the code convention (Car.steer > 0 = right)" if right_ok else
           "DOES NOT match: set STEER_DIR = -1 in line_tracing_low_mount.py (B) and repeat")
-    if answers["+0.0"]["answer"] != "y":
+    if not centre_ok:
         print("Centre: adjust SERVO_CENTER in line_tracing_low_mount.py (B) and repeat")
-    return {"steer_check": answers, "steering_direction_ok": right_ok}
+    if binding:
+        print("Binding/noise at the racing limit:", ", ".join(binding), "- use a smaller limit (profile *-08)")
+    return {"steer_check": answers, "steering_direction_ok": right_ok, "centre_ok": centre_ok,
+            "limit": limit, "binding": binding}
 
 
 def min_duty(hw, rec, hw_params, start: float, stop: float, step: float, hold_s: float,

@@ -1,0 +1,139 @@
+"""One recorded practice race with B's race() loop, the supervisor and the measured steering map.
+
+B's run_course.race() is used unchanged: it reads one ultrasonic per step,
+calls controller.step(), maps the command with ``to_car_command`` and drives
+``Car``. Here, only for the duration of the run:
+    * the controller is SupervisedController(FusionController(profile params)),
+      wrapped by the field recorder (control.csv incl. B's and the supervisor's debug),
+    * ``run_course.to_car_command`` is replaced by CommandAdapter: the per-side
+      steering map and the profile's duty cap (logged in command.csv),
+    * the camera (if wanted) is recorded by ONE background thread into the run's
+      video; it is never used for control and its failure never stops the race.
+"""
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+from racing.field.hooks import RecordingSonar, patched, recording_controller_class
+from racing.field.supervisor import SupervisedController, SupervisorStop
+
+
+class CommandAdapter:
+    """ControlCommand -> (Car.steer, duty %) like run_course.to_car_command, per side, logged."""
+
+    def __init__(self, steering_map, hw, recorder, full_lock_at_max: bool = True):
+        self.map, self.hw, self.rec, self.full_lock = steering_map, hw, recorder, full_lock_at_max
+        self.calls = 0
+
+    def __call__(self, cmd, max_steering_rad, hw=None):
+        hw = hw or self.hw
+        car_steer, info = self.map.to_car_steer(cmd.steering_rad, max_steering_rad, self.full_lock)
+        servo = self.map.servo
+        if cmd.motor_pwm <= 0:
+            requested = duty = 0.0
+        else:
+            requested = cmd.motor_pwm * hw.duty_per_command
+            duty = min(max(requested, hw.min_moving_duty), hw.max_duty)
+        wheel, provenance = self.map.wheel_angle(car_steer)
+        self.calls += 1
+        self.rec.log("command", motor_pwm=repr(float(cmd.motor_pwm)), steering_rad=repr(float(cmd.steering_rad)),
+                     car_steer=round(car_steer, 4), side=info["side"], steer_saturated=int(info["saturated"]),
+                     full_lock=int(info["full_lock"]),
+                     servo_requested_deg=round(servo.requested(car_steer), 2),
+                     servo_applied_deg=round(servo.applied(car_steer), 2),
+                     servo_clipped=int(servo.clipped(car_steer)),
+                     wheel_expected_rad="" if wheel is None else round(wheel, 4), wheel_provenance=provenance,
+                     duty_requested=round(requested, 2), duty_applied=round(duty, 2),
+                     duty_floor_raised=int(0 < requested < hw.min_moving_duty),
+                     duty_capped=int(requested > hw.max_duty))
+        return car_steer, duty
+
+
+class CameraLogger:
+    """Background camera recording (not used for control). Errors end only this thread."""
+
+    def __init__(self, open_camera: Callable, recorder, clock: Callable[[], float] = time.monotonic):
+        self.open_camera, self.rec, self.clock = open_camera, recorder, clock
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.frames = 0
+        self.error: Optional[str] = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="camera-logger", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        cam = None
+        try:
+            cam = self.open_camera()
+            self.rec.event("camera_open", {"class": type(cam).__name__})
+            while not self._stop.is_set():
+                start = self.clock()
+                frame = cam.read()
+                captured = self.clock()
+                if frame is None:
+                    continue
+                self.frames += 1
+                self.rec.frame(frame, self.frames, start, captured)
+        except Exception as error:                     # recording must never stop the race
+            self.error = f"{type(error).__name__}: {error}"
+            self.rec.event("camera_error", self.error)
+        finally:
+            if cam is not None:
+                try:
+                    cam.close()
+                except Exception as error:
+                    self.rec.event("camera_error", f"close: {error}")
+
+    def stop(self) -> dict:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+        out = {"frames": self.frames, "error": self.error,
+               "thread_finished": self._thread is None or not self._thread.is_alive()}
+        self.rec.event("camera_stop", out)
+        return out
+
+
+def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float,
+             camera_factory: Optional[Callable] = None, echo=print, full_lock_at_max: bool = True) -> dict:
+    """Run B's race() once with the supervisor; returns how it ended. Motor 0 on every exit."""
+    from racing.fusion import run_course as rc
+    from racing.fusion.controller import FusionController
+    clock = hardware.clock
+    controller_cls = recording_controller_class(SupervisedController, rec, "supervised", clock)
+    controller = controller_cls(FusionController(resolved.fusion), resolved.supervisor)
+    adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max)
+    sonar = hardware.sonar if isinstance(hardware.sonar, RecordingSonar) else RecordingSonar(hardware.sonar, rec)
+    camera = CameraLogger(camera_factory, rec, clock) if camera_factory is not None else None
+    end = {"end_reason": "max_run_s", "dry": dry}
+    rec.set_phase("RACE")
+    rec.event("race_start", {"dry": dry, "max_run_s": max_run_s, "profile": resolved.profile.name})
+    if camera is not None:
+        camera.start()
+    try:
+        with patched(rc, to_car_command=adapter):
+            rc.race(hardware.car, dry, sonar, controller, resolved.hw, max_run_s, clock=clock, camera=None,
+                    log_path=Path(run_dir) / "b" / "race.csv", echo=echo, recorder=None)
+    except SupervisorStop as stop:
+        end["end_reason"] = "supervisor: " + stop.reason
+        echo(f"Supervisor stopped the run: {stop.reason}")
+    except KeyboardInterrupt:
+        end["end_reason"] = "ctrl-c"
+        echo("\nCtrl+C: motor 0")
+    except Exception as error:
+        end["end_reason"] = f"exception: {type(error).__name__}: {error}"
+        rec.event("exception", end["end_reason"])
+        raise
+    finally:
+        try:
+            hardware.car.drive(0)
+        finally:
+            if camera is not None:
+                end["camera"] = camera.stop()
+            end["supervisor_counts"] = dict(controller.counts)
+            end["commands"] = adapter.calls
+            rec.event("race_end", end)
+    return end
