@@ -32,6 +32,7 @@ Current limits (read before driving):
 import argparse
 import csv
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional, Tuple
@@ -52,22 +53,84 @@ class RacingCamera:
     read_frame() returns a raw frame, prepare(frame) returns the processed
     320 x 240 BGR frame (resize + 180 deg rotation on the Pi). Both are
     injected so this class can be tested without a camera.
+    ``save(prepared_frame)``, if given, is called with every processed frame
+    (frame recording for the log).
     """
 
     def __init__(self, read_frame, prepare, perception, boundary: BoundaryParams,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, save=None):
         from racing.fusion.boundary import extract_boundary
         self._extract = extract_boundary
         self.read_frame, self.prepare = read_frame, prepare
         self.perception, self.boundary, self.clock = perception, boundary, clock
+        self.save = save
 
     def __call__(self, now: float, sensors: SensorData) -> TrackState:
         frame = self.read_frame()
         captured = self.clock()
         if frame is None:
             return TrackState(captured)
-        columns = self._extract(self.prepare(frame), self.boundary)
+        small = self.prepare(frame)
+        if self.save is not None:
+            self.save(small)
+        columns = self._extract(small, self.boundary)
         return self.perception.update(columns, captured, sensors)
+
+
+class FrameSaver:
+    """Write every N-th processed frame as <seconds since race start>.jpg."""
+
+    def __init__(self, out_dir: Path, every: int, clock: Callable[[], float] = time.monotonic):
+        self.out_dir, self.every, self.clock = out_dir, every, clock
+        self.t0 = clock()
+        self.count = self.saved = 0
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    def __call__(self, small) -> None:
+        self.count += 1
+        if self.every > 0 and self.count % self.every == 0:
+            import cv2
+            cv2.imwrite(str(self.out_dir / f"{self.clock() - self.t0:08.3f}.jpg"), small)
+            self.saved += 1
+
+
+class FrameRecorder:
+    """Record the camera in a background thread while racing without camera
+    perception (--no-camera). Only for the log: control does not use it.
+
+    The ultrasonic timing stays in the control loop (main thread); the camera
+    wait and the JPEG writing release the GIL, so the loop is barely affected.
+    """
+
+    def __init__(self, open_camera, prepare, saver: FrameSaver, echo=print):
+        self.open_camera, self.prepare, self.saver, self.echo = open_camera, prepare, saver, echo
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self, t0: float) -> None:
+        self.saver.t0 = t0
+        self._thread = threading.Thread(target=self._run, name="frame-recorder", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        cam = None
+        try:
+            cam = self.open_camera()
+            while not self._stop.is_set():
+                frame = cam.read()
+                if frame is not None:
+                    self.saver(self.prepare(frame))
+        except Exception as error:          # recording must never stop the race
+            self.echo(f"Camera recording stopped: {error}")
+        finally:
+            if cam is not None:
+                cam.close()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self.echo(f"Camera recording: {self.saver.saved} frames in {self.saver.out_dir}")
 
     def log_fields(self):
         d = self.perception.debug
@@ -101,7 +164,8 @@ def _format(sample: RangeSample) -> Tuple[str, str]:
 def race(car, dry: bool, sonar, controller: FusionController, hw: HardwareParams, max_run_s: float,
          clock: Callable[[], float] = time.monotonic,
          camera: Optional[Callable[[float, SensorData], TrackState]] = None,
-         log_path: Optional[Path] = None, status_every_s: float = 0.5, echo=print) -> None:
+         log_path: Optional[Path] = None, status_every_s: float = 0.5, echo=print,
+         recorder: Optional[FrameRecorder] = None) -> None:
     """Fusion racing loop. Reads one ultrasonic sensor per control step.
 
     Runs until ``max_run_s`` has passed or an exception (for example Ctrl+C)
@@ -121,6 +185,8 @@ def race(car, dry: bool, sonar, controller: FusionController, hw: HardwareParams
         echo("Camera perception is not available: racing in ultrasonic-only mode.")
     echo("Racing started. Ctrl+C to stop.")
     start = clock()
+    if recorder is not None:
+        recorder.start(start)
     last_status = -math.inf
     step = 0
     try:
@@ -159,6 +225,8 @@ def race(car, dry: bool, sonar, controller: FusionController, hw: HardwareParams
                 last_status = now
     finally:
         car.drive(0)
+        if recorder is not None:
+            recorder.stop()
         if log_file is not None:
             log_file.close()
 
@@ -169,7 +237,8 @@ def camera_problems(perception: PerceptionParams, boundary: BoundaryParams):
 
 def make_on_green(fusion: FusionParams, hw: HardwareParams, max_run_s: float, require_front: bool,
                   log_dir: Path, perception: Optional[PerceptionParams] = None,
-                  boundary: Optional[BoundaryParams] = None, use_camera: bool = True, echo=print):
+                  boundary: Optional[BoundaryParams] = None, use_camera: bool = True, echo=print,
+                  record_every: int = 0):
     """Build the on_green(car, dry) callback for line_tracing_low_mount.main."""
     perception = perception or PerceptionParams()
     boundary = boundary or BoundaryParams()
@@ -184,14 +253,18 @@ def make_on_green(fusion: FusionParams, hw: HardwareParams, max_run_s: float, re
         import RPi.GPIO as GPIO
         GPIO.setmode(GPIO.BCM)
         sonar = picam = None
+        run_dir = log_dir / time.strftime("%Y%m%d_%H%M%S")
         try:
             sonar = _make_sonar(GPIO, hw, fusion, require_front)
             controller = FusionController(fusion)
-            camera = None
+            camera = recorder = None
+            saver = FrameSaver(run_dir / "frames", record_every) if record_every > 0 else None
             if use_camera:
-                picam, camera = _make_camera(fusion, perception, boundary)
+                picam, camera = _make_camera(fusion, perception, boundary, save=saver)
+            elif saver is not None:
+                recorder = _make_recorder(perception, saver, echo)
             race(car, dry, sonar, controller, hw, max_run_s, camera=camera,
-                 log_path=log_dir / time.strftime("%Y%m%d_%H%M%S") / "race.csv")
+                 log_path=run_dir / "race.csv", recorder=recorder)
         finally:
             car.drive(0)
             if picam is not None:
@@ -202,18 +275,29 @@ def make_on_green(fusion: FusionParams, hw: HardwareParams, max_run_s: float, re
     return on_green
 
 
-def _make_camera(fusion: FusionParams, perception: PerceptionParams, boundary: BoundaryParams):
-    """Open the Pi camera like the line stage and build the racing camera."""
+def _prepare_for(perception: PerceptionParams):
+    """Resize to the processing size and rotate by 180 deg, like the line stage."""
     import cv2
-    from racing.course import line_tracing_low_mount as line
-    from racing.fusion.perception import WallPerception
     size = (perception.image_width_px, perception.image_height_px)
 
     def prepare(frame):
         small = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
         return cv2.rotate(small, cv2.ROTATE_180)
+    return prepare
+
+
+def _make_camera(fusion: FusionParams, perception: PerceptionParams, boundary: BoundaryParams, save=None):
+    """Open the Pi camera like the line stage and build the racing camera."""
+    from racing.course import line_tracing_low_mount as line
+    from racing.fusion.perception import WallPerception
     picam = line.PiCam()
-    return picam, RacingCamera(picam.read, prepare, WallPerception(perception, fusion), boundary)
+    return picam, RacingCamera(picam.read, _prepare_for(perception), WallPerception(perception, fusion),
+                               boundary, save=save)
+
+
+def _make_recorder(perception: PerceptionParams, saver: FrameSaver, echo=print) -> FrameRecorder:
+    from racing.course import line_tracing_low_mount as line
+    return FrameRecorder(line.PiCam, _prepare_for(perception), saver, echo)
 
 
 def _make_sonar(gpio, hw: HardwareParams, fusion: FusionParams, require_front: bool):
@@ -221,10 +305,12 @@ def _make_sonar(gpio, hw: HardwareParams, fusion: FusionParams, require_front: b
     return UltrasonicReader(gpio, hw.ultrasonic_pins(require_front), hw, fusion.ultrasonic.max_range_m)
 
 
-def run_from_line(line_main, dry: bool, show: bool, on_green) -> None:
+def run_from_line(line_main, dry: bool, show: bool, on_green, save_every: int = 0) -> None:
     argv = ["--dry"] if dry else []
     if show:
         argv.append("--show")
+    if save_every > 0:
+        argv += ["--save-every", str(save_every)]
     line_main(argv=argv, on_green=on_green)
 
 
@@ -235,22 +321,29 @@ def main(argv=None, fusion: Optional[FusionParams] = None, hw: Optional[Hardware
     ap.add_argument("--show", action="store_true", help="show the line-tracing debug window")
     ap.add_argument("--max-run-s", type=float, default=300.0, help="racing time limit in seconds")
     ap.add_argument("--no-camera", action="store_true", help="race with the ultrasonics only")
+    ap.add_argument("--record-every", type=int, default=3,
+                    help="racing: save every N-th camera frame to the log folder (0 = off; "
+                         "with --no-camera the camera is only recorded, not used)")
+    ap.add_argument("--line-save-every", type=int, default=5,
+                    help="line stage: save an annotated image every N frames (0 = off)")
     args = ap.parse_args(argv)
     fusion = fusion or FusionParams()
     hw = hw or HardwareParams()
     issues = fusion.problems() + hw.problems(require_front=not args.dry)
     if not 0 < args.max_run_s <= 600:
         issues.append("--max-run-s must be between 0 and 600")
+    if args.record_every < 0 or args.line_save_every < 0:
+        issues.append("--record-every and --line-save-every must not be negative")
     if issues:
         ap.error("Fix these values in racing/fusion/params.py first:\n  - " + "\n  - ".join(issues))
 
     from racing.course import line_tracing_low_mount as line
     log_dir = Path(__file__).resolve().parent / "logs"
     on_green = make_on_green(fusion, hw, args.max_run_s, require_front=not args.dry, log_dir=log_dir,
-                             use_camera=not args.no_camera)
+                             use_camera=not args.no_camera, record_every=args.record_every)
     try:
         if args.from_line:
-            run_from_line(line.main, args.dry, args.show, on_green)
+            run_from_line(line.main, args.dry, args.show, on_green, save_every=args.line_save_every)
             return
         if not args.dry:
             input("Press Enter to start racing (Ctrl+C to stop) ")
