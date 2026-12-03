@@ -178,6 +178,13 @@ CENTER_PWM = 34                   # [CALIB] motor % forward in a centring move (
 CENTER_K_Y = 0.13                 # reverse steering per cm of rear-axle offset (as REVERSE)
 CENTER_K_PSI = 2.2                # reverse steering per rad of heading (as REVERSE)
 CENTER_STEER_LIMIT = 0.45        # 0.6 -> 0.45, 12/03: swung from +2.6 to -6.9 cm in one reverse
+# Forward part of a centring move. 12/03 log 727ea107: full lock (-1.0) swung
+# the camera off the line sideways within 0.2 s; it was taken as "passed the
+# line end" and the car stopped about 11 cm before the end, still at -12 deg.
+CENTER_FWD_STEER_LIMIT = 0.45
+# Speed estimate used only to creep to the line end after the line is lost
+# sideways (log 727ea107: end 15.2 -> 9.0 cm in 0.19 s at 30 % = 33 cm/s).
+CENTER_CREEP_CM_S = 35.0
 SONAR_MAX_AGE_S = 0.15
 LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
 LIGHT_CONFIRM = 2
@@ -636,6 +643,8 @@ class FinishAlignment:
         self.tries = self.no_wall = 0
         self.back_s = 0.0
         self.seen_fwd = False
+        self.last_end = None             # line end (cm) when the line was last seen in CENTER_FWD
+        self.creep_s = None              # blind creep time left after losing the line sideways
         self.psi = 0.0                   # last camera heading (rad)
         self.centre_rear = None          # corridor (or line) centre at the rear axle, cm, + = right
         self.has_sonar = False
@@ -710,6 +719,7 @@ class FinishAlignment:
                       f"line {'seen' if line['found'] else 'NOT seen'}")
                 self.back_s = elapsed
                 self.seen_fwd = False
+                self.last_end = self.creep_s = None
                 self.state, self.since, self.end_ready = "CENTER_FWD", now, 0
             else:
                 if self.centre_rear is None:
@@ -723,8 +733,25 @@ class FinishAlignment:
             elapsed = now - self.since
             if line["found"]:
                 self.seen_fwd = True
+                self.last_end = line.get("end_cm")
+                self.creep_s = None
             if self.end_ready >= LIGHT_CONFIRM or (line["found"] and elapsed >= self.back_s + 0.5):
                 self._arrive(now)
+            elif not line["found"] and self.seen_fwd and (
+                    self.last_end is None or self.last_end > args.stop_end_cm + 2.0):
+                # Lost sideways, not past the end: creep straight on for the
+                # remaining distance to the stop point (if the end was seen).
+                if self.creep_s is None:
+                    remaining = (self.last_end - args.stop_end_cm if self.last_end is not None
+                                 else 0.0)
+                    self.creep_s = now + max(0.0, remaining) / CENTER_CREEP_CM_S
+                    print(f"[{now:5.2f}s] line lost sideways (end was "
+                          f"{self.last_end if self.last_end is not None else float('nan'):.1f} cm): "
+                          f"creeping {self.creep_s - now:.2f} s")
+                if now < self.creep_s:
+                    return 0.0, CENTER_PWM
+                print(f"[{now:5.2f}s] creep done: final stop")
+                self.state, self.since = "SETTLE", now
             elif not line["found"]:
                 if self.seen_fwd or elapsed >= self.back_s:
                     # Passed the line end (too close to see), or back where the
@@ -745,7 +772,8 @@ class FinishAlignment:
                 else:
                     target = line["lateral_cm"]
                 steer = args.k_y * target / ERROR_SCALE_CM + args.k_psi * line["e_psi"]
-                return float(np.clip(steer, -1.0, 1.0)), CENTER_PWM
+                return (float(np.clip(steer, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT)),
+                        CENTER_PWM)
             if self.state == "CENTER_BACK":
                 return 0.0, 0.0
 
