@@ -97,7 +97,10 @@ CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to
 # there, set this so that it becomes 0. (12/02 log: on the straight before the
 # bend the car drifted left while the heading read -1 to -2 deg, so check this
 # and SERVO_CENTER.)
-CAMERA_YAW_DEG = 0.0
+# 12/03 remount: car placed straight on a straight line read heading +3.8 deg
+# and lateral +0.3 cm; a -3.8 deg yaw explains both (lateral at 4.5 cm:
+# 4.5 * tan(3.8 deg) = 0.3 cm), so the car itself was centred.
+CAMERA_YAW_DEG = -3.8
 # Look-ahead distances from the lens. NEAR must stay beyond the closest visible
 # ground point (12/03 remounted: visible from 3.5 cm ahead of the lens).
 # 6.0 -> 4.5, 12/03: see the line closer to the car so it stays in view in sharp bends.
