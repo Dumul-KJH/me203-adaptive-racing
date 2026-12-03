@@ -102,7 +102,9 @@ CAMERA_TILT_DEG = 28.0
 # Official camera VFOV (HFOV 53.5 deg). Assumes the 640x480 stream uses the
 # full sensor; was a 48 deg estimate before 12/03.
 CAMERA_VFOV_DEG = 41.4
-CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to the right
+# Lens offset from the vehicle centre, positive to the right (12/03 measured:
+# 7.5 mm left of centre).
+CAMERA_X_CM = -0.75
 # [CALIB] Camera yaw: how many degrees the camera points to the RIGHT of the
 # car's straight-ahead direction (negative = to the left). Measure with the car
 # placed straight on a straight line and --dry --show: if "heading" is not 0
@@ -114,8 +116,9 @@ CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to
 # 4.5 * tan(3.8 deg) = 0.3 cm), so the car itself was centred.
 # 12/03 after the tilt fix (13.7 -> 28 deg): same check read heading -4.2 deg
 # and lateral -0.4 cm with -3.8; +0.4 deg gives about 0 for both, so the
-# earlier -3.8 only made up for the wrong tilt.
-CAMERA_YAW_DEG = 0.4
+# earlier -3.8 only made up for the wrong tilt. Camera is taped on and may
+# move a little, so it is assumed straight (0) for now.
+CAMERA_YAW_DEG = 0.0
 # Look-ahead distances from the lens. NEAR must stay beyond the closest visible
 # ground point (12/03 remounted: visible from 3.5 cm ahead of the lens).
 # 6.0 -> 4.5, 12/03: see the line closer to the car so it stays in view in sharp bends.
