@@ -105,7 +105,7 @@ TRACK_WIDTH_CM = 35.0
 VEHICLE_WIDTH_CM = 15.0           # widest part of the car, including wheels (measured 12/02)
 LENS_TO_REAR_AXLE_CM = 24.0        # lens to centre of rear axle (measured 12/02)
 LENS_TO_REAR_BUMPER_CM = 28.0      # lens to rearmost part of the car (measured 12/02)
-LENS_TO_FRONT_BUMPER_CM = 3.0      # distance forward of lens, 0 if lens is foremost (measured 12/02)
+LENS_TO_FRONT_BUMPER_CM = 2.1      # distance forward of lens, 0 if lens is foremost (12/03: lens 3 cm ahead of the body front, front ultrasonic 5.1 cm ahead of it)
 
 WALL_MARGIN_CM = 2.0
 REAR_ERROR_TOL_CM = 0.5
