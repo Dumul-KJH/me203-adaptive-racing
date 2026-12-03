@@ -239,9 +239,14 @@ Pins = Tuple[Optional[int], Optional[int]]
 
 @dataclass
 class HardwareParams:
-    # BCM pin numbers as (trigger, echo). Left and right are the existing wiring.
-    left_pins: Pins = (17, 27)
-    right_pins: Pins = (5, 6)
+    # BCM pin numbers as (trigger, echo).
+    # 12/03 field check: the readings were swapped (the "left" pins read the
+    # right wall), so the pairs are exchanged here. This also explains the
+    # 2.6 cm wall/line disagreement at the traffic light (logs 727ea107,
+    # 601bb17e): with the sides swapped the car was left of the corridor
+    # centre, not right, and the centring move pushed it the wrong way.
+    left_pins: Pins = (5, 6)
+    right_pins: Pins = (17, 27)
     # Front sensor: trigger BCM 23 (physical pin 16), echo BCM 24 (physical pin 18).
     front_pins: Pins = (23, 24)
     # Motor direction, motor PWM and servo pins. Must match
