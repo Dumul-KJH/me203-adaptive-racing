@@ -16,7 +16,13 @@ On the Raspberry Pi, from the repository root:
     python3 -m racing.fusion.steering_circle --dry              # print the plan only
     python3 -m racing.fusion.steering_circle --angle 54         # drive the circle
     python3 -m racing.fusion.steering_circle --angle 126        # other direction
+    python3 -m racing.fusion.steering_circle --steer -0.8       # racing full lock, left
+    python3 -m racing.fusion.steering_circle --steer 0.8        # racing full lock, right
     python3 -m racing.fusion.steering_circle --radius-cm 40     # compute the angle
+
+--steer sets Car.steer directly (servo = SERVO_CENTER + STEER_RANGE * steer),
+so it follows the calibrated SERVO_CENTER (94 since 12/03). The racing code
+uses Car.steer = +/-HardwareParams.steer_at_max (0.8) for max_steering_rad.
 
 How to measure R:
     1. Put the car on a large flat floor with at least 1.5 m free around it.
@@ -82,6 +88,8 @@ def main(argv=None) -> None:
                                              "or compute the wheel angle from a measured radius.")
     ap.add_argument("--angle", type=float, default=54.0,
                     help="servo angle in degrees, %g-%g (default 54)" % ANGLE_LIMITS_DEG)
+    ap.add_argument("--steer", type=float,
+                    help="Car.steer value, -1..1 (overrides --angle; racing full lock is +/-0.8)")
     ap.add_argument("--duty", type=float, default=30.0,
                     help="motor duty in %%, %g-%g (default 30)" % DUTY_LIMITS)
     ap.add_argument("--seconds", type=float, default=8.0,
@@ -102,7 +110,10 @@ def main(argv=None) -> None:
               f"(use the smaller of the left and right results).")
         return
 
-    if not ANGLE_LIMITS_DEG[0] <= args.angle <= ANGLE_LIMITS_DEG[1]:
+    if args.steer is not None:
+        if not -1 <= args.steer <= 1:
+            ap.error("--steer must be between -1 and 1")
+    elif not ANGLE_LIMITS_DEG[0] <= args.angle <= ANGLE_LIMITS_DEG[1]:
         ap.error("--angle must be between %g and %g degrees" % ANGLE_LIMITS_DEG)
     if not DUTY_LIMITS[0] <= args.duty <= DUTY_LIMITS[1]:
         ap.error("--duty must be between %g and %g %%" % DUTY_LIMITS)
@@ -110,7 +121,11 @@ def main(argv=None) -> None:
         ap.error("--seconds must be between 0 and %g" % MAX_SECONDS)
 
     from racing.course import line_tracing_low_mount as line
-    steer = steer_for_servo_angle(args.angle, line.SERVO_CENTER, line.STEER_RANGE, line.STEER_DIR)
+    if args.steer is not None:
+        steer = args.steer
+        args.angle = line.SERVO_CENTER + line.STEER_DIR * line.STEER_RANGE * steer
+    else:
+        steer = steer_for_servo_angle(args.angle, line.SERVO_CENTER, line.STEER_RANGE, line.STEER_DIR)
     turn = expected_turn(args.angle, line.SERVO_CENTER, line.STEER_DIR)
     print(f"Servo {args.angle:.0f} deg -> Car.steer {steer:+.2f}, expected to turn {turn} "
           f"(if STEER_DIR in line_tracing_low_mount.py is calibrated).")
