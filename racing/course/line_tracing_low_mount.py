@@ -148,7 +148,8 @@ STOP_ROW = 0.95                 # backup stop: bottom edge of a red/green area i
 # [CALIB] Must be more than NEAR_CM + PARTIAL_MIN_CM (6.5 cm) and at most FAR_CM.
 # The car coasts a little after stopping (not measured yet); the body front
 # is at the lens since the 12/03 remount, so check where it really stops.
-STOP_END_CM = 10.0
+# 12/03: 10 -> 11 cm, stop about 1 cm earlier for safety (light region).
+STOP_END_CM = 11.0
 # Reverse alignment after the first stop. Off: the TA may remove the wall and
 # switch to green as soon as the car stops, so the car aligns by following the
 # straight line before the stop instead (docs/RULES.md).
@@ -202,7 +203,8 @@ CENTER_PAUSE_S = 0.25
 # [CALIB] Extra forward drive after the final stop decision (the car is still
 # moving then). 12/03: the car stopped a little short of the light; 3-5 cm
 # more was wanted. 0.12 s at ~33 cm/s is about 4 cm. 0 turns it off.
-FINAL_ADVANCE_S = 0.12
+# 12/03 later: turned off again (not wanted), the stop is set by STOP_END_CM.
+FINAL_ADVANCE_S = 0.0
 FINAL_ADVANCE_PWM = 34
 SONAR_MAX_AGE_S = 0.15
 LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
