@@ -78,7 +78,10 @@ SPEED_GO = 40                    # speed when leaving on green
 # ---- Camera geometry and line detection ----
 PROC_W, PROC_H = 320, 240
 CAMERA_HEIGHT_CM = 1.9           # floor to centre of lens (2.4 -> 1.9, camera lowered 12/03)
-CAMERA_TILT_DEG = 8.0             # down from horizontal
+# Down from horizontal. Designed 8 deg, but the closest visible ground point
+# (12/03: 4.5 cm ahead of the lens at 2.4 cm height, 3.5 cm at 1.9 cm; both a
+# 28.3 deg ray) gives about 4.3 deg with the 48 deg VFOV estimate below.
+CAMERA_TILT_DEG = 4.3
 CAMERA_VFOV_DEG = 48.0            # starting estimate for the processed 4:3 stream
 CAMERA_X_CM = 0.0                 # lens offset from vehicle centre, positive to the right
 # [CALIB] Camera yaw: how many degrees the camera points to the RIGHT of the
