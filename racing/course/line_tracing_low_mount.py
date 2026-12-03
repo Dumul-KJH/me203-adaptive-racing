@@ -190,6 +190,12 @@ CENTER_FWD_STEER_LIMIT = 0.45
 # Speed estimate used only to creep to the line end after the line is lost
 # sideways (log 727ea107: end 15.2 -> 9.0 cm in 0.19 s at 30 % = 33 cm/s).
 CENTER_CREEP_CM_S = 35.0
+# [CALIB] Stand still this long before each reverse and each forward move.
+# Log 601bb17e: without it the car kept rolling the old way for ~0.15 s
+# after every direction change (line end 8.2 -> 6.9 cm while "reversing",
+# 8.4 -> 11.4 cm while "driving forward"), so most of each move went the
+# wrong way and the steering made the heading worse (-11 -> -20 deg).
+CENTER_PAUSE_S = 0.25
 # [CALIB] Extra forward drive after the final stop decision (the car is still
 # moving then). 12/03: the car stopped a little short of the light; 3-5 cm
 # more was wanted. 0.12 s at ~33 cm/s is about 4 cm. 0 turns it off.
@@ -695,6 +701,12 @@ class FinishAlignment:
         else:
             self._final(now)
 
+    def _back_steer(self):
+        if self.centre_rear is None:
+            return -CENTER_K_PSI * self.psi
+        # Reversing: steer towards the side the rear axle should move to.
+        return CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
+
     def _final(self, now):
         """Final stop decided: drive the extra distance first, then settle."""
         if FINAL_ADVANCE_S > 0:
@@ -721,7 +733,10 @@ class FinishAlignment:
             self._final(now)     # backup: close to the light without a line end
 
         if self.state == "CENTER_BACK":
-            elapsed = now - self.since
+            elapsed = now - self.since - CENTER_PAUSE_S
+            if elapsed < 0:
+                # Let the car come to rest first; turn the wheels already.
+                return float(np.clip(self._back_steer(), -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), 0.0
             wall = wall_centre_cm(sides)
             self.no_wall = 0 if wall is not None else self.no_wall + 1
             too_close = sides is not None and any(
@@ -740,15 +755,14 @@ class FinishAlignment:
                 self.last_end = self.creep_s = None
                 self.state, self.since, self.end_ready = "CENTER_FWD", now, 0
             else:
-                if self.centre_rear is None:
-                    steer = -CENTER_K_PSI * self.psi
-                else:
-                    # Reversing: steer towards the side the rear axle should move to.
-                    steer = CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
+                steer = self._back_steer()
                 return float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), -args.reverse_pwm
 
         if self.state == "CENTER_FWD":
-            elapsed = now - self.since
+            elapsed = now - self.since - CENTER_PAUSE_S
+            if elapsed < 0:
+                self.end_ready = 0
+                return 0.0, 0.0            # come to rest after reversing
             if line["found"]:
                 self.seen_fwd = True
                 self.last_end = line.get("end_cm")
@@ -756,7 +770,12 @@ class FinishAlignment:
             if self.end_ready >= LIGHT_CONFIRM or (line["found"] and elapsed >= self.back_s + 0.5):
                 self._arrive(now)
             elif not line["found"] and self.seen_fwd and (
-                    self.last_end is None or self.last_end > args.stop_end_cm + 2.0):
+                    self.last_end is None
+                    or self.last_end > self.view.near + PARTIAL_MIN_CM + 1.5):
+                # (Log 601bb17e: lost sideways with the end at 11 cm, which the
+                # old "> stop_end + 2" rule took as passing the end. The end
+                # itself disappears only once it is closer than about
+                # near + PARTIAL_MIN_CM.)
                 # Lost sideways, not past the end: creep straight on for the
                 # remaining distance to the stop point (if the end was seen).
                 if self.creep_s is None:
