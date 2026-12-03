@@ -190,6 +190,11 @@ CENTER_FWD_STEER_LIMIT = 0.45
 # Speed estimate used only to creep to the line end after the line is lost
 # sideways (log 727ea107: end 15.2 -> 9.0 cm in 0.19 s at 30 % = 33 cm/s).
 CENTER_CREEP_CM_S = 35.0
+# [CALIB] Extra forward drive after the final stop decision (the car is still
+# moving then). 12/03: the car stopped a little short of the light; 3-5 cm
+# more was wanted. 0.12 s at ~33 cm/s is about 4 cm. 0 turns it off.
+FINAL_ADVANCE_S = 0.12
+FINAL_ADVANCE_PWM = 34
 SONAR_MAX_AGE_S = 0.15
 LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
 LIGHT_CONFIRM = 2
@@ -688,6 +693,14 @@ class FinishAlignment:
                   f"{self.centre_rear if self.centre_rear is not None else float('nan'):+.1f} cm, "
                   f"heading {math.degrees(self.psi):+.1f} deg")
         else:
+            self._final(now)
+
+    def _final(self, now):
+        """Final stop decided: drive the extra distance first, then settle."""
+        if FINAL_ADVANCE_S > 0:
+            print(f"[{now:5.2f}s] final stop: {FINAL_ADVANCE_S:.2f} s more forward")
+            self.state, self.since = "ADVANCE", now
+        else:
             self.state, self.since = "SETTLE", now
 
     def update(self, now, light, line, sides=None):
@@ -705,7 +718,7 @@ class FinishAlignment:
         if self.state == "FOLLOW" and self.end_ready >= LIGHT_CONFIRM:
             self._arrive(now)
         elif self.state == "FOLLOW" and max(self.red_ready, self.green_ready) >= LIGHT_CONFIRM:
-            self.state, self.since = "SETTLE", now     # backup: close to the light without a line end
+            self._final(now)     # backup: close to the light without a line end
 
         if self.state == "CENTER_BACK":
             elapsed = now - self.since
@@ -756,13 +769,13 @@ class FinishAlignment:
                 if now < self.creep_s:
                     return 0.0, CENTER_PWM
                 print(f"[{now:5.2f}s] creep done: final stop")
-                self.state, self.since = "SETTLE", now
+                self._final(now)
             elif not line["found"]:
                 if self.seen_fwd or elapsed >= self.back_s:
                     # Passed the line end (too close to see), or back where the
                     # car stopped before reversing: this is the stop position.
                     print(f"[{now:5.2f}s] line end reached without seeing it again: final stop")
-                    self.state, self.since = "SETTLE", now
+                    self._final(now)
                 else:
                     # Line not visible yet after reversing (12/03: the move ended
                     # here and the car stayed ~15 cm back). Creep straight forward,
@@ -781,6 +794,14 @@ class FinishAlignment:
                         CENTER_PWM)
             if self.state == "CENTER_BACK":
                 return 0.0, 0.0
+
+        if self.state == "ADVANCE":
+            if now - self.since < FINAL_ADVANCE_S:
+                # Straight on; turn a little against the last heading error
+                # (12/03: stopped with the front to the right).
+                steer = np.clip(args.k_psi * self.psi, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT)
+                return float(steer), FINAL_ADVANCE_PWM
+            self.state, self.since = "SETTLE", now
 
         if self.state == "SETTLE":
             if now - self.since < STOP_SETTLE_S:
