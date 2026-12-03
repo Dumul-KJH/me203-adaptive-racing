@@ -164,6 +164,11 @@ ALIGN_BAD_FRAMES = 3            # consecutive implausible frames before reverse 
 # Side sensor pins are the existing wiring in racing/fusion/params.py.
 CENTER_ALIGN = True
 SIDE_SENSOR_BEHIND_LENS_CM = 3.0  # side sensors 30 mm behind the body front (params.py); lens on the body front (12/03)
+# [CALIB] Side sensor bias, cm: (right - left)/2 read with the car placed
+# exactly at the corridor centre (measure with a ruler, not on the line: the
+# line is only roughly central, 12/03). Corrects unequal sensor mounting;
+# 0 until measured.
+SIDE_SONAR_BIAS_CM = 0.0
 CENTER_SIDE_MAX_CM = 25.0         # [CALIB] a side reading beyond this is not the wall next to the light
 CENTER_SIDE_MIN_CM = 2.5          # stop the move if a side gets closer than this
 CENTER_TOL_CM = 0.8               # [CALIB] centred when the rear axle is within this of the centre ...
@@ -625,7 +630,7 @@ def wall_centre_cm(sides):
     left, right = sides.get("left"), sides.get("right")
     if left is None or right is None or max(left, right) > CENTER_SIDE_MAX_CM:
         return None
-    return (right - left) / 2
+    return (right - left) / 2 - SIDE_SONAR_BIAS_CM
 
 # =====================================================================
 # 7. Stop (centre between the walls first), then wait for green
