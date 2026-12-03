@@ -69,6 +69,11 @@ CURVE_OUTSIDE_CM = 0.0
 # It only searches if the line was clearly turning away (LOST_MIN_*), so at
 # the end of a straight tape the car still stops at once. 0 = off (stop at once).
 LOST_TURN_S = 1.0                # 0.6 -> 1.0, 12/03 field runs
+# Short detection dropouts: keep the last steering for this long before the
+# full-lock search (log 7c4c5206: on the straight the line was missed for 1-7
+# frames at a time; each miss gave full lock, which made the car weave, or a
+# stop when no search side was known).
+LOST_HOLD_S = 0.2
 LOST_MIN_HEADING_DEG = 5.0       # last heading at least this, or ...
 LOST_MIN_LATERAL_CM = 1.5        # ... last lateral offset at least this
 LOST_EDGE_FRACTION = 0.6         # line last seen this close to the near-row image edge
@@ -147,14 +152,15 @@ CENTER_SIDE_MIN_CM = 2.5          # stop the move if a side gets closer than thi
 CENTER_TOL_CM = 0.8               # [CALIB] centred when the rear axle is within this of the centre ...
 CENTER_HEADING_TOL_DEG = 3.0      # ... and the heading within this
 CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
-CENTER_BACK_S = 0.2               # [CALIB] reverse at least this long per move (12/03: about 45 cm/s forward at 30 %) ...
-CENTER_BACK_MAX_S = 0.35          # ... and at most this long (walls are short: readings get lost; 0.5 went back ~15 cm, 12/03)
-CENTER_PWM = 34                   # [CALIB] motor % for the centring moves (34 starts the car from rest at the start line)
-CENTER_KICK_PWM = 40              # [CALIB] short kick when a move starts from rest (30 % may not start the car)
-CENTER_KICK_S = 0.1
+# Reverse until the line end is this far ahead of the lens again (stop point
+# is ~7-10 cm), i.e. about 4-6 cm back. Log 7c4c5206: reversing at 30 % ran
+# at ~60 cm/s and lost the side walls after ~0.45 s, so use distance, not time.
+CENTER_BACK_END_CM = 13.0         # [CALIB]
+CENTER_BACK_MAX_S = 0.35          # safety limit per reverse
+CENTER_PWM = 34                   # [CALIB] motor % forward in a centring move (34 starts the car from rest at the start line)
 CENTER_K_Y = 0.13                 # reverse steering per cm of rear-axle offset (as REVERSE)
 CENTER_K_PSI = 2.2                # reverse steering per rad of heading (as REVERSE)
-CENTER_STEER_LIMIT = 0.6
+CENTER_STEER_LIMIT = 0.45        # 0.6 -> 0.45, 12/03: swung from +2.6 to -6.9 cm in one reverse
 SONAR_MAX_AGE_S = 0.15
 LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
 LIGHT_CONFIRM = 2
@@ -603,11 +609,6 @@ class FinishAlignment:
             return self.centre_rear, "line"
         return None, None
 
-    @staticmethod
-    def _pwm(elapsed):
-        """Motor % for a centring move: a short kick when it starts from rest."""
-        return CENTER_KICK_PWM if elapsed < CENTER_KICK_S else CENTER_PWM
-
     def _centred(self):
         return (self.centre_rear is not None and abs(self.centre_rear) <= CENTER_TOL_CM
                 and abs(math.degrees(self.psi)) <= CENTER_HEADING_TOL_DEG)
@@ -647,11 +648,12 @@ class FinishAlignment:
             self.no_wall = 0 if wall is not None else self.no_wall + 1
             too_close = sides is not None and any(
                 d is not None and d < CENTER_SIDE_MIN_CM for d in sides.values())
-            done = elapsed >= args.center_back_s and line["found"] and (
-                self._centred() or self.no_wall >= 2)
+            end = line.get("end_cm")
+            far_enough = line["found"] and (end is None or end >= args.center_back_end_cm)
+            done = far_enough or (line["found"] and self._centred() and elapsed > 0.1)
             if done or too_close or elapsed >= CENTER_BACK_MAX_S:
                 # Back far enough (or the walls are out of reach): drive to the line end again.
-                reason = ("centred" if done and self._centred() else "walls lost" if done
+                reason = ("back far enough" if far_enough else "centred" if done
                           else "wall too close" if too_close else "time limit")
                 print(f"[{now:5.2f}s] reverse done after {elapsed:.2f} s ({reason}), "
                       f"line {'seen' if line['found'] else 'NOT seen'}")
@@ -664,14 +666,13 @@ class FinishAlignment:
                 else:
                     # Reversing: steer towards the side the rear axle should move to.
                     steer = CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
-                return (float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)),
-                        -self._pwm(elapsed))
+                return float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), -args.reverse_pwm
 
         if self.state == "CENTER_FWD":
             elapsed = now - self.since
             if line["found"]:
                 self.seen_fwd = True
-            if self.end_ready >= LIGHT_CONFIRM or (line["found"] and elapsed >= self.back_s + 0.6):
+            if self.end_ready >= LIGHT_CONFIRM or (line["found"] and elapsed >= self.back_s + 0.5):
                 self._arrive(now)
             elif not line["found"]:
                 if self.seen_fwd or elapsed >= self.back_s:
@@ -683,7 +684,7 @@ class FinishAlignment:
                     # Line not visible yet after reversing (12/03: the move ended
                     # here and the car stayed ~15 cm back). Creep straight forward,
                     # at most as long as it reversed.
-                    return 0.0, self._pwm(elapsed)
+                    return 0.0, CENTER_PWM
             else:
                 wall = wall_centre_cm(sides)
                 slope = math.tan(line["e_psi"])
@@ -693,7 +694,7 @@ class FinishAlignment:
                 else:
                     target = line["lateral_cm"]
                 steer = args.k_y * target / ERROR_SCALE_CM + args.k_psi * line["e_psi"]
-                return float(np.clip(steer, -1.0, 1.0)), self._pwm(elapsed)
+                return float(np.clip(steer, -1.0, 1.0)), CENTER_PWM
             if self.state == "CENTER_BACK":
                 return 0.0, 0.0
 
@@ -796,8 +797,8 @@ def main(argv=None, on_green=None):
     centre.add_argument("--no-center", dest="center", action="store_false",
                         help="stop at the line end without centring")
     ap.set_defaults(center=CENTER_ALIGN)
-    ap.add_argument("--center-back-s", type=float, default=CENTER_BACK_S,
-                    help="reverse at least this long per centring move")
+    ap.add_argument("--center-back-end-cm", type=float, default=CENTER_BACK_END_CM,
+                    help="in a centring move, reverse until the line end is this far ahead of the lens")
     ap.add_argument("--track-width-cm", type=float, default=TRACK_WIDTH_CM)
     ap.add_argument("--vehicle-width-cm", type=float, default=VEHICLE_WIDTH_CM)
     ap.add_argument("--lens-to-rear-axle-cm", type=float, default=LENS_TO_REAR_AXLE_CM)
@@ -817,6 +818,8 @@ def main(argv=None, on_green=None):
                     help="servo angle at which the wheels are straight")
     ap.add_argument("--steer-range", type=float, default=STEER_RANGE,
                     help="servo deflection from centre at full steering")
+    ap.add_argument("--lost-hold-s", type=float, default=LOST_HOLD_S,
+                    help="keep the last steering this long after losing the line before searching")
     ap.add_argument("--lost-turn-s", type=float, default=LOST_TURN_S,
                     help="after losing the line in a corner, keep turning for at most this long (0 = stop at once)")
     args = ap.parse_args(argv)
@@ -826,11 +829,13 @@ def main(argv=None, on_green=None):
             and math.isfinite(args.curve_outside_cm) and 0 <= args.curve_outside_cm <= 4
             and math.isfinite(args.camera_yaw_deg) and abs(args.camera_yaw_deg) <= 10
             and math.isfinite(args.lost_turn_s) and 0 <= args.lost_turn_s <= 2
+            and math.isfinite(args.lost_hold_s) and 0 <= args.lost_hold_s <= 0.5
             and math.isfinite(args.servo_center) and 60 <= args.servo_center <= 120
             and math.isfinite(args.steer_range) and 5 <= args.steer_range <= 60):
         ap.error("--k-y and --k-psi must be >= 0, --heading-delay-s between 0 and 0.5, "
                  "--max-steer-rate between 0 and 20, --curve-outside-cm between 0 and 4 "
                  "--camera-yaw-deg between -10 and 10, --lost-turn-s between 0 and 2, "
+                 "--lost-hold-s between 0 and 0.5, "
                  "--servo-center between 60 and 120 and --steer-range between 5 and 60")
     if args.drive and (args.dry or args.images):
         ap.error("--drive cannot be combined with --dry or --images")
@@ -851,7 +856,8 @@ def main(argv=None, on_green=None):
             or not 0 < args.light_min_frac < 1 or args.track_width_cm <= 0
             or args.lens_to_front_bumper_cm < 0 or not 0 < args.reverse_pwm <= 35
             or not 0 < args.reverse_max_s <= 2
-            or not (math.isfinite(args.center_back_s) and 0 < args.center_back_s <= CENTER_BACK_MAX_S)
+            or not (math.isfinite(args.center_back_end_cm)
+                    and args.stop_end_cm < args.center_back_end_cm <= args.far_cm)
             or not (math.isfinite(args.stop_end_cm)
                     and args.near_cm + PARTIAL_MIN_CM < args.stop_end_cm <= args.far_cm)):
         ap.error("Invalid traffic-light, track or reverse settings "
@@ -895,6 +901,8 @@ def main(argv=None, on_green=None):
     state = "FOLLOW"
     finish = FinishAlignment(args, view) if use_light else None
     steer = 0.0
+    lost_since = None
+    hold_steer = 0.0
     t_prev = None
     sim_t = 0.0
     frame_i = 0
@@ -960,6 +968,10 @@ def main(argv=None, on_green=None):
                 on_green(car, dry)
                 break
             following = command is None and line["found"]
+            if command is None and not line["found"] and lost_since is None:
+                lost_since, hold_steer = now, steer
+            elif line["found"] or command is not None:
+                lost_since = None
             if command is not None:
                 steer, speed = command
             elif following:
@@ -968,6 +980,8 @@ def main(argv=None, on_green=None):
                 if line.get("end_cm") is not None:
                     speed = min(speed, SPEED_CURVE)     # line end in sight: approach slowly
                 search.seen(line)
+            elif lost_since is not None and now - lost_since < args.lost_hold_s:
+                steer, speed = hold_steer, SPEED_CURVE   # brief dropout: keep going
             else:
                 ctrl.reset()
                 search_steer = search.steer(now)
