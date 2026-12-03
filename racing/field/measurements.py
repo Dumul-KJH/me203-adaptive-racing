@@ -63,8 +63,24 @@ def car_steer_for(data: dict, servo_deg: float) -> float:
     return (servo_deg - centre) / (direction * span)
 
 
+def racing_steer_limit() -> float:
+    """HardwareParams.steer_at_max: Car.steer at the racing max_steering_rad (0.8)."""
+    from racing.fusion.params import HardwareParams
+    return HardwareParams().steer_at_max
+
+
+def circle_test_angles(data: dict) -> Dict[str, float]:
+    """Servo angles to drive for Car.steer -/+steer_at_max and -/+steer_at_max/2 with this file's mapping."""
+    centre = get(data, "steering.servo_center_deg")
+    direction = get(data, "steering.steer_dir")
+    span = get(data, "steering.steer_range_deg")
+    full = racing_steer_limit()
+    return {f"{s:+.2f}": round(centre + direction * span * s, 3) for s in (-full, full, -full / 2, full / 2)}
+
+
 def steering_summary(data: dict) -> dict:
-    """Wheel angle per circle test and the usable limit at Car.steer = +/-0.8 (racing limit)."""
+    """Wheel angle per circle test and the usable limit at Car.steer = +/-steer_at_max (racing limit)."""
+    full_steer = racing_steer_limit()
     wb = get(data, "vehicle.wheelbase_m")
     tests = []
     for t in get(data, "steering.circle_tests") or []:
@@ -73,11 +89,13 @@ def steering_summary(data: dict) -> dict:
         tests.append({**t, "car_steer": round(steer, 4),
                       "expected_turn": "right" if steer > 0 else "left",
                       "wheel_angle_rad": wheel_angle(r, wb) if (r and wb) else None})
-    full = [t for t in tests if t["wheel_angle_rad"] is not None and abs(abs(t["car_steer"]) - 0.8) < 1e-6]
+    full = [t for t in tests if t["wheel_angle_rad"] is not None
+            and abs(abs(t["car_steer"]) - full_steer) < 1e-6]
     turns = {t.get("observed_turn") for t in full}
     max_steer = min(t["wheel_angle_rad"] for t in full) if turns >= {"left", "right"} else None
     linearity = None
-    half = [t for t in tests if t["wheel_angle_rad"] is not None and abs(abs(t["car_steer"]) - 0.4) < 1e-6]
+    half = [t for t in tests if t["wheel_angle_rad"] is not None
+            and abs(abs(t["car_steer"]) - full_steer / 2) < 1e-6]
     if max_steer and half:
         # Wheel angle at Car.steer 0.4 relative to 0.8; 0.5 means proportional.
         linearity = sum(t["wheel_angle_rad"] for t in half) / len(half) / max_steer
@@ -157,10 +175,14 @@ def fusion_max_duty(data: dict) -> float:
 LINE_FILE = ROOT / "racing" / "course" / "line_tracing_low_mount.py"
 
 
-def line_constants(path: Path = LINE_FILE) -> dict:
-    """STEER_DIR / SERVO_CENTER / STEER_RANGE as written in B's line code (parsed, not imported)."""
+STEERING_NAMES = ("STEER_DIR", "SERVO_CENTER", "STEER_RANGE")
+CAMERA_NAMES = ("CAMERA_X_CM", "CAMERA_HEIGHT_CM", "CAMERA_TILT_DEG", "CAMERA_VFOV_DEG", "LENS_TO_REAR_AXLE_CM")
+
+
+def line_constants(path: Path = LINE_FILE, names=STEERING_NAMES) -> dict:
+    """Constants as written in B's line code (parsed, not imported: no cv2 needed)."""
     import ast
-    wanted = {"STEER_DIR", "SERVO_CENTER", "STEER_RANGE"}
+    wanted = set(names)
     found = {}
     try:
         tree = ast.parse(Path(path).read_text())
@@ -178,6 +200,51 @@ def line_constants(path: Path = LINE_FILE) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Camera: line code (cm, x to the RIGHT) vs racing PerceptionParams (m, y to the LEFT)
+# ---------------------------------------------------------------------------
+
+LENS_Y_TOL_M = 0.002     # 2 mm: lens_y_m must match the line code's CAMERA_X_CM (sign flipped)
+LENS_X_TOL_M = 0.005
+GEOMETRY_TOL = {"height_m": 0.003, "tilt_deg": 1.0, "vfov_deg": 1.0}
+
+
+def lens_y_from_line_x_cm(camera_x_cm: float) -> float:
+    """Line GroundView offset (cm, + = right of the centreline) -> racing lens_y_m (m, + = left)."""
+    return -camera_x_cm / 100.0
+
+
+def camera_check(data: dict, line_values: Optional[dict] = None) -> dict:
+    """Compare the racing camera values with B's line code. Issues block --camera-params only.
+
+    The line code (racing/course/line_tracing_low_mount.py) measures the lens
+    offset with x positive to the RIGHT (CAMERA_X_CM); racing PerceptionParams
+    and racing/interfaces.py use y positive to the LEFT. The same lens therefore
+    has opposite signs: CAMERA_X_CM = -0.75 (7.5 mm left) <-> lens_y_m = +0.0075.
+    """
+    line = line_constants(names=CAMERA_NAMES) if line_values is None else line_values
+    cam = data.get("camera", {})
+    issues = []
+    expected_y = lens_y_from_line_x_cm(line["CAMERA_X_CM"]) if "CAMERA_X_CM" in line else None
+    expected_x = line["LENS_TO_REAR_AXLE_CM"] / 100 if "LENS_TO_REAR_AXLE_CM" in line else None
+    lens_y, lens_x = cam.get("lens_y_m"), cam.get("lens_x_m")
+    if lens_y is None:
+        issues.append("camera.lens_y_m is not confirmed (left/right offset of the lens; + = LEFT in racing)")
+    elif expected_y is not None and abs(lens_y - expected_y) > LENS_Y_TOL_M:
+        issues.append(f"camera.lens_y_m {lens_y:+.4f} m (+ = left) does not match line CAMERA_X_CM "
+                      f"{line['CAMERA_X_CM']:+g} cm (+ = right) -> expected {expected_y:+.4f} m; "
+                      "check the sign, or B updates CAMERA_X_CM after measuring")
+    if lens_x is None:
+        issues.append("camera.lens_x_m is not set (lens forward of the rear axle)")
+    elif expected_x is not None and abs(lens_x - expected_x) > LENS_X_TOL_M:
+        issues.append(f"camera.lens_x_m {lens_x} m differs from line LENS_TO_REAR_AXLE_CM {expected_x * 100:g} cm")
+    for key, name, scale in (("height_m", "CAMERA_HEIGHT_CM", 0.01), ("tilt_deg", "CAMERA_TILT_DEG", 1.0),
+                             ("vfov_deg", "CAMERA_VFOV_DEG", 1.0)):
+        if cam.get(key) is not None and name in line and abs(cam[key] - line[name] * scale) > GEOMETRY_TOL[key]:
+            issues.append(f"camera.{key} {cam[key]} differs from line {name} {line[name]}")
+    return {"issues": issues, "line": line, "expected_lens_y_m": expected_y, "expected_lens_x_m": expected_x}
+
+
+# ---------------------------------------------------------------------------
 # Check
 # ---------------------------------------------------------------------------
 
@@ -190,7 +257,8 @@ def check(data: dict) -> dict:
     missing = [k for k in REQUIRED if get(data, k) is None]
     steering = steering_summary(data)
     if steering["max_steering_rad"] is None:
-        missing.append("steering.circle_tests (left and right at Car.steer +/-0.8)")
+        missing.append(f"steering.circle_tests (left and right at Car.steer +/-{racing_steer_limit():g}, "
+                       f"servo {circle_test_angles(data)})")
     table = get(data, "motor.speed_table") or []
     if speed_fit(table) is None:
         missing.append("motor.speed_table (speed at >= 2 duties)")
@@ -219,6 +287,12 @@ def check(data: dict) -> dict:
             blocking.append(f"servo {t['servo_deg']} (Car.steer {t['car_steer']:+.2f}): observed "
                             f"{t['observed_turn']}, convention expects {t['expected_turn']}; "
                             "fix STEER_DIR in line_tracing_low_mount.py and measure again")
+    for t in tests:
+        cmd = t.get("car_steer_cmd")
+        if cmd is not None and abs(cmd - t["car_steer"]) > 1e-6:
+            blocking.append(f"circle test servo {t['servo_deg']} is Car.steer {t['car_steer']:+.3f} with this "
+                            f"mapping, not car_steer_cmd {cmd:+g}: update servo_deg after a SERVO_CENTER change "
+                            "(steering_circle --dry prints the angles)")
     code = line_constants()
     for key, name in (("steering.steer_dir", "STEER_DIR"), ("steering.servo_center_deg", "SERVO_CENTER"),
                       ("steering.steer_range_deg", "STEER_RANGE")):
@@ -237,7 +311,8 @@ def check(data: dict) -> dict:
         if min_duty is not None and row.get("duty_pct") is not None and row["duty_pct"] < min_duty:
             warnings.append(f"speed_table duty {row['duty_pct']} is below min_moving_duty_pct {min_duty}")
     return {"missing": missing, "unverified": unverified, "open_checks": open_checks, "warnings": warnings,
-            "blocking": blocking, "steering": steering, "speed_fit": speed_fit(table)}
+            "blocking": blocking, "steering": steering, "speed_fit": speed_fit(table),
+            "camera": camera_check(data)}
 
 
 def drive_allowed(data: dict) -> Tuple[bool, List[str]]:
@@ -477,6 +552,7 @@ def export(path, out: Path, allow_synthetic: bool = False) -> dict:
     lines += [f"- open check: {c}" for c in report["open_checks"]]
     lines += [f"- BLOCKING: {b}" for b in report["blocking"]]
     lines += [f"- warning: {w}" for w in report["warnings"]]
+    lines += [f"- racing camera (--camera-params blocked): {c}" for c in report["camera"]["issues"]]
     (out / "export_report.md").write_text("\n".join(lines) + "\n")
     return {"a2": a2 is not None, "simulation": suite is not None, "report": report}
 
@@ -489,6 +565,11 @@ def _print_check(report: dict) -> None:
         if t["wheel_angle_rad"] is not None:
             print(f"  servo {t['servo_deg']} -> R {t['rear_axle_radius_m']} m -> "
                   f"{math.degrees(t['wheel_angle_rad']):.1f} deg ({t.get('observed_turn')})")
+    cam = report["camera"]
+    print("Racing camera (--camera-params):", "OK" if not cam["issues"] else "NOT ready",
+          f"(line code: {cam['line']}; expected lens_y_m {cam['expected_lens_y_m']}, + = left)")
+    for item in cam["issues"]:
+        print("  -", item)
     fit = report["speed_fit"]
     print("Speed fit:", None if fit is None else f"v = {fit[0]:.3f} * (duty/100 - {fit[1]:.3f}) m/s")
     for title, key in (("Missing", "missing"), ("Not verified (derived/estimate)", "unverified"),

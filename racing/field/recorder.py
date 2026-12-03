@@ -10,6 +10,7 @@ Run directory layout (docs/TESTING.md log contract, plus actuator/line files):
     control.csv      every controller step: inputs, TrackState, command, mode
     actuator.csv     every Car.steer / Car.drive call and the value actually applied
     line.csv         line-tracing vision results (line stage only)
+    finish.csv       stop / centring at the light: side walls (cm), centre offset, command
     frames.csv       every camera frame: id, capture times, video index or drop
     events.csv       phase changes, stops, operator checks
     video.mp4        frames as captured (raw orientation, see config.json)
@@ -45,7 +46,9 @@ STREAMS: Dict[str, list] = {
     "actuator": ["t", "phase", "call", "requested", "servo_angle_deg", "servo_duty_pct",
                  "motor_duty_pct", "direction", "dry"],
     "line": ["t", "phase", "found", "e_y", "e_psi_rad", "lateral_cm", "red", "red_bot",
-             "green", "green_bot", "state"],
+             "green", "green_bot", "state", "partial", "end_cm", "threshold", "floor_median", "why_not_found"],
+    "finish": ["t", "phase", "now_s", "state", "sonar_left_cm", "sonar_right_cm", "centre_rear_cm",
+               "heading_deg", "tries", "steer", "speed"],
     "frames": ["t", "phase", "frame_id", "read_start_s", "captured_at_s", "video_index", "dropped",
                "skipped", "width", "height"],
     "events": ["t", "phase", "event", "detail"],

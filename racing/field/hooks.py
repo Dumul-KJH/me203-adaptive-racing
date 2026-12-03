@@ -3,9 +3,12 @@
 Nothing here re-implements a driver. Each wrapper subclasses or wraps B's
 class, calls it unchanged and records what went in and what came out:
 
-    line.Car            -> actuator.csv (servo angle / duty actually applied)
+    line.Car            -> actuator.csv (servo angle / duty actually applied),
+                           events.csv car_open (servo centre / range in use)
     line.PiCam          -> frames.csv + video (both line stage and racing)
-    line.detect_line / detect_light, FinishAlignment -> line.csv / events.csv
+    line.detect_line / detect_light -> line.csv
+    line.FinishAlignment -> finish.csv (side walls, centring) + events.csv (states)
+    line.SideSonar      -> ultrasonic.csv (phase LINE) + events.csv side_sonar_close
     run_course._make_sonar (UltrasonicReader) -> ultrasonic.csv
     run_course.FusionController  -> control.csv (inputs, TrackState, command, mode)
     run_course.race              -> phase LINE -> RACE events
@@ -148,6 +151,14 @@ def recording_car_class(base, recorder, line_module):
     servo_min, servo_max = line_module.SERVO_MIN_DUTY, line_module.SERVO_MAX_DUTY
 
     class RecordingCar(base):
+        def __init__(self, *args, **kwargs):
+            # Same arguments as the wrapped Car (12/03: Car(dry, center, steer_range)).
+            super().__init__(*args, **kwargs)
+            recorder.event("car_open", {"dry": getattr(self, "dry", None),
+                                        "servo_center_deg": getattr(self, "center", None),
+                                        "steer_range_deg": getattr(self, "steer_range", None),
+                                        "steer_dir": getattr(line_module, "STEER_DIR", None)})
+
         def steer(self, steer):
             angle = super().steer(steer)
             recorder.log("actuator", call="steer", requested=_num(steer), servo_angle_deg=_num(angle, 2),
@@ -186,6 +197,28 @@ def recording_camera_class(base, recorder, clock):
 
     RecordingPiCam.__name__ = base.__name__
     return RecordingPiCam
+
+
+def recording_side_sonar_class(base, recorder):
+    """Subclass of line_tracing_low_mount.SideSonar: every side read goes to ultrasonic.csv.
+
+    SideSonar reads through ``self.reader`` (an UltrasonicReader), so only the
+    reader is wrapped; polling, freshness and close() stay B's code.
+    """
+
+    class RecordingSideSonar(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.reader = RecordingSonar(self.reader, recorder)
+            recorder.event("side_sonar_open", {"pins": getattr(self.reader, "pins", None)})
+
+        def close(self):
+            # B releases only the side pins here; the racing reader sets them up again.
+            recorder.event("side_sonar_close", {"pins": getattr(self.reader, "pins", None)})
+            super().close()
+
+    RecordingSideSonar.__name__ = base.__name__
+    return RecordingSideSonar
 
 
 def recording_controller_class(base, recorder, name: str, clock):
@@ -264,28 +297,48 @@ def instrument(recorder, line_module, run_course_module, record_video: bool = Tr
         last_light.update({k: out[k] for k in ("red", "green", "red_bot", "green_bot")})
         return out
 
-    def detect_line(small, view, color_mask=None):
-        out = original_detect_line(small, view, color_mask)
+    def detect_line(small, view, *args, **kwargs):
+        # Pass every argument through (12/03: detect_line(small, view, color_mask, min_contrast)).
+        out = original_detect_line(small, view, *args, **kwargs)
         row = {"found": int(out["found"]), "state": line_state["state"],
-               **{k: _num(v) for k, v in last_light.items()}}
+               **{k: _num(v) for k, v in last_light.items()},
+               "threshold": _num(out.get("threshold"), 1), "floor_median": _num(out.get("median"), 1),
+               "why_not_found": out.get("why", "")}
         if out["found"]:
-            row.update(e_y=_num(out["e_y"]), e_psi_rad=_num(out["e_psi"]), lateral_cm=_num(out["lateral_cm"], 2))
+            row.update(e_y=_num(out["e_y"]), e_psi_rad=_num(out["e_psi"]), lateral_cm=_num(out["lateral_cm"], 2),
+                       partial=int(bool(out.get("partial", False))), end_cm=_num(out.get("end_cm"), 2))
         recorder.log("line", **row)
         return out
 
     class RecordingFinish(line_module.FinishAlignment):
-        def update(self, now, light, line):
+        def update(self, now, light, line, *args, **kwargs):
+            # 12/03: update(now, light, line, sides=None); sides = SideSonar.fresh() in cm or None.
             before = self.state
-            command = super().update(now, light, line)
+            command = super().update(now, light, line, *args, **kwargs)
             line_state["state"] = self.state
+            sides = args[0] if args else kwargs.get("sides")
+            if sides is not None or self.state != "FOLLOW" or before != "FOLLOW":
+                psi = getattr(self, "psi", None)
+                recorder.log("finish", now_s=_num(now), state=self.state,
+                             sonar_left_cm=_num((sides or {}).get("left"), 2),
+                             sonar_right_cm=_num((sides or {}).get("right"), 2),
+                             centre_rear_cm=_num(getattr(self, "centre_rear", None), 2),
+                             heading_deg=_num(math.degrees(psi), 2) if psi is not None else "",
+                             tries=getattr(self, "tries", ""),
+                             steer=_num(command[0]) if command else "", speed=_num(command[1], 1) if command else "")
             if self.state != before:
                 recorder.event("line_state", {"from": before, "to": self.state,
-                                              "rear_error_cm": self.rear_error, "clearance_cm": self.clearance})
+                                              "rear_error_cm": getattr(self, "rear_error", None),
+                                              "clearance_cm": getattr(self, "clearance", None),
+                                              "centre_rear_cm": getattr(self, "centre_rear", None),
+                                              "tries": getattr(self, "tries", None)})
             return command
 
     line_attrs = {"Car": recording_car_class(line_module.Car, recorder, line_module),
                   "detect_line": detect_line, "detect_light": detect_light,
                   "FinishAlignment": RecordingFinish}
+    if hasattr(line_module, "SideSonar"):
+        line_attrs["SideSonar"] = recording_side_sonar_class(line_module.SideSonar, recorder)
     if record_video:
         line_attrs["PiCam"] = recording_camera_class(line_module.PiCam, recorder, clock)
     rc_attrs = {"_make_sonar": make_sonar, "race": race,

@@ -25,27 +25,31 @@
     "rear_axle_to_body_front_m": 0.21
   },
   "steering": {
-    "servo_center_deg": 90,
+    "servo_center_deg": 94,
     "steer_dir": 1,
     "steer_range_deg": 45,
     "circle_tests": [
       {
-        "servo_deg": 54,
+        "servo_deg": 58,
+        "car_steer_cmd": -0.8,
         "observed_turn": "left",
         "rear_axle_radius_m": 0.4
       },
       {
-        "servo_deg": 126,
+        "servo_deg": 130,
+        "car_steer_cmd": 0.8,
         "observed_turn": "right",
         "rear_axle_radius_m": 0.42
       },
       {
-        "servo_deg": 72,
+        "servo_deg": 76,
+        "car_steer_cmd": -0.4,
         "observed_turn": "left",
         "rear_axle_radius_m": 0.85
       },
       {
-        "servo_deg": 108,
+        "servo_deg": 112,
+        "car_steer_cmd": 0.4,
         "observed_turn": "right",
         "rear_axle_radius_m": 0.88
       }
@@ -103,11 +107,11 @@
     "invalid_rate": 0.0
   },
   "camera": {
-    "lens_x_m": 0.24,
-    "lens_y_m": 0.0,
+    "lens_x_m": 0.21,
+    "lens_y_m": 0.0075,
     "height_m": 0.024,
-    "tilt_deg": 8.0,
-    "vfov_deg": 48.0,
+    "tilt_deg": 28.0,
+    "vfov_deg": 41.4,
     "fps": null,
     "capture_ms_p95": null
   },

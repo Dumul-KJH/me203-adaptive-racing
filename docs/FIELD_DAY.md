@@ -1,7 +1,27 @@
 # 현장 5시간 가이드 (A1 실측 · Line/신호등 · Racing · 데이터 확보)
 
-브랜치 `feat/field-day-kit` = B `feat/b-fusion-racing`(`dcc98ab`) + A2 `feat/a2-v2`(`10dfb6c`) + 현장 도구 `racing/field/`.
-B의 하드웨어·Fusion 코드는 **수정하지 않았다**. 도구는 B의 `Car` / `PiCam` / `UltrasonicReader` / `run_course.main`을 import하거나 감싸서 쓴다.
+브랜치 `feat/field-day-kit` = B `feat/b-fusion-racing`(`f1075aa`, 12/03 라인·신호등 실차 반영) + A2 `feat/a2-v2`(`10dfb6c`) + 현장 도구 `racing/field/`.
+B의 라인트레이싱 튜닝값·하드웨어·Fusion 코드는 **수정하지 않았다**. 예외는 `racing/fusion/steering_circle.py`의 측정 범위 계산뿐이다(아래). 도구는 B의 `Car` / `PiCam` / `SideSonar` / `UltrasonicReader` / `run_course.main`을 import하거나 감싸서 쓴다.
+
+### 12/03 B 변경과 이 키트의 대응
+
+| B 12/03 변경 (`line_tracing_low_mount.py`) | 값의 성격 | 키트 대응 |
+|---|---|---|
+| `SERVO_CENTER` 90 → **94** | 실차 직진 확인(B) | 측정 템플릿·fixture 94 기준, `steering_circle` 범위를 코드값에서 계산 |
+| 카메라를 차체 앞면으로 이동, `LENS_TO_REAR_AXLE_CM` 24 → **21** | 12/02 줄자값 − 3cm 이동(유도) | 템플릿 `camera.lens_x_m` 0.24 → 0.21 (VERIFY) |
+| `CAMERA_HEIGHT_CM` 2.4 | 재장착 후 값 | 템플릿 0.024 (VERIFY) |
+| `CAMERA_TILT_DEG` **28** | 직선 테이프 폭으로 **추정** (직접 각도 측정 아님) | 템플릿 28 (estimate) |
+| `CAMERA_VFOV_DEG` **41.4** | 공식 사양값(640×480이 센서 전체를 쓴다고 가정) | 템플릿 41.4 (spec) |
+| `CAMERA_X_CM` **−0.75** (7.5mm 왼쪽, Line 좌표 + = 오른쪽) | B 12/03 기록 | 사용자 전달 값은 **4.5mm, 방향 미확정** → 템플릿 `lens_y_m = null` (미확정) |
+| `Car(dry, center, steer_range)` | API | 기록 wrapper가 인자를 그대로 전달, `events.csv car_open`에 사용된 중립 기록 |
+| `detect_line(..., min_contrast)` | API | 기록 wrapper 수정 (이전 PR 상태에서는 `--from-line` 기록이 첫 프레임에서 TypeError) |
+| `FinishAlignment.update(..., sides)` / `SideSonar` (신호등 앞 중앙 정렬) | 신규 | `finish.csv`·`ultrasonic.csv`(phase LINE)에 기록, GPIO 해제 이벤트 기록 |
+
+**카메라 횡방향 부호 (Line ↔ Racing)**
+- Line: `CAMERA_X_CM`, cm, **+ = 오른쪽** (`GroundView.lateral_at`)
+- Racing: `PerceptionParams.lens_y_m`, m, **+ = 왼쪽** (`racing/interfaces.py`)
+- 변환은 `lens_y_m = −CAMERA_X_CM / 100`. 예) 7.5mm 왼쪽: `CAMERA_X_CM = −0.75` ↔ `lens_y_m = +0.0075`. 4.5mm 오른쪽: `+0.45` ↔ `−0.0045`.
+- `measurements check`가 측정 파일의 `lens_y_m`과 Line 코드의 `CAMERA_X_CM`를 이 규칙으로 비교한다. 2mm 넘게 다르거나 비어 있으면 `run_logged --camera-params`가 거부된다. 값 확정은 실측 후 B가 `CAMERA_X_CM`를 고치고 측정 파일에 같은 값을 부호 반대로 넣는 순서로 한다.
 
 **목표 우선순위**
 1. 실측값 확보와 안전 확인 (G0)
@@ -28,13 +48,14 @@ B의 하드웨어·Fusion 코드는 **수정하지 않았다**. 도구는 B의 `
 
 ```sh
 git fetch && git switch feat/field-day-kit
-python3 -m unittest discover -s tests -v          # 176 tests, numpy/cv2 없으면 영상 관련 10개 skip
+python3 -m unittest discover -s tests -v          # 195 tests, numpy/cv2 없으면 영상·Line 관련 21개 skip
 # 명령 리허설 (가짜 하드웨어, 결과는 차량 값 아님)
 python3 -m racing.field.drive_test run --pc-fake --duty 34 --cut-m 0.8 --out-base /tmp/rehearsal
 python3 -m racing.field.sonar_test record --pc-fake --seconds 2 --out-base /tmp/rehearsal
 python3 -m racing.field.camera_record --pc-fake --seconds 2 --with-sonar --out-base /tmp/rehearsal
 python3 -m racing.field.run_logged --pc-fake --measurements tests/fixtures/field_measurements_fake.json \
     --out-base /tmp/rehearsal -- --max-run-s 2
+python3 -m racing.fusion.steering_circle --dry          # cv2 필요. 58/130/76/112 출력 확인
 cp config/field_measurements.template.json config/field_measurements.json
 ```
 
@@ -74,11 +95,11 @@ python3 -m racing.field.sonar_test record --sensors right --seconds 5 --label wi
 |---|---|---|
 | wheelbase | 180mm (측정) | 유지 |
 | 차체 / 범퍼 길이 | 250 / 310mm | 측정 대상이 다르다. 차체 250은 돌출부 제외, 310은 앞 중앙 돌출부(폭 50mm) 포함 |
-| 후륜축 → 앞 범퍼 끝 / 뒤 범퍼 | 0.27 / 0.04m | 렌즈 기준 12/02 측정값에서 유도했다. 0.27 + 0.04 = 0.31로 일치. 줄자로 직접 확인 |
-| 후륜축 → 차체 앞면(돌출부 제외) | 0.21m (유도) | 직접 측정 |
+| 후륜축 → 앞 범퍼 끝 / 뒤 범퍼 | 0.27 / 0.04m | 12/02 값에서 유도. 12/03 B 코드로는 렌즈→후륜축 21 + 전방 초음파 5.1 = 0.261m. 큰 값(0.27)을 유지 중, 줄자로 직접 확인 |
+| 후륜축 → 차체 앞면(돌출부 제외) | 0.21m (유도) | 12/03 카메라가 차체 앞면에 있으므로 렌즈→후륜축과 같다. 직접 측정 |
 | 전방 초음파 면 x | 0.261m (유도) | **직접 측정**. 돌출부가 센서 하우징이면 범퍼 끝과 거의 같다 |
 | 측면 초음파 x, y | 0.18, ±0.075m (유도) | 직접 측정. 센서 면 기준, 각도(수직 여부) 확인 |
-| 렌즈 x / y / 높이 / 하향각 | 0.24 / 0 / 0.024m / 8° | 높이와 하향각은 추정값이다. 측정 |
+| 렌즈 x / y / 높이 / 하향각 / VFOV | 0.21 / **미확정** / 0.024m / 28° / 41.4° | x는 유도, 하향각은 영상 추정, VFOV는 사양값. **y(좌우 편심)는 사용자 4.5mm·B 코드 7.5mm 왼쪽으로 서로 다르다. 방향과 크기를 실측**(차 중심선 기준 렌즈 중심, 위에서 직각자) |
 | 최대 폭(바퀴 포함) | 0.15m | 최대 조향에서 바퀴가 튀어나오는지 확인 |
 
 측정한 값은 `config/field_measurements.json`에 넣는다. `sources`의 해당 항목도 `"measured 12/03 tape (이름)"`처럼 고친다. `derived`나 `VERIFY` 문구가 남아 있으면 A2 export의 provenance가 `simulation`으로 남는다.
@@ -103,19 +124,22 @@ python3 -m racing.field.drive_test steer-check
 ```
 
 - 규약은 `Car.steer(+0.5)` = 오른쪽이다. 반대로 돌면 **B가** `line_tracing_low_mount.STEER_DIR = -1`로 고친 뒤 다시 확인한다.
-- 중심이 틀어져 있으면 B가 `SERVO_CENTER`를 조정한다.
+- 중립은 12/03부터 `SERVO_CENTER = 94`(B 실차 직진 확인). `actuator.csv`의 `servo_angle_deg`가 steer 0에서 94인지 본다. 다시 틀어져 있으면 B가 조정하고, 측정 파일 `servo_center_deg`와 `circle_tests[*].servo_deg`를 같이 고친다(§3-4).
 - 확인되면 `checks.steering_direction_verified = true`
 
 ### 3-4. 회전반경 → 최대 조향각 (45–75분, 기존 `steering_circle.py` 사용)
 
 넓은 바닥에서 차량 주변 1.5m 이상을 비운다. 휴대폰으로 위에서 촬영하면 교차검증에 쓸 수 있다.
 
+측정 범위는 코드값으로 계산한다: `SERVO_CENTER ± STEER_DIR × STEER_RANGE × steer`, `|steer| ≤ HardwareParams.steer_at_max`(0.8).
+중립 94 기준 ±0.8 = **58° / 130°**, ±0.4 = **76° / 112°**. 범위 밖(예: 이전 기준 54°, ±0.9)은 거부된다. `--steer`로 지정하면 중립이 바뀌어도 그대로 쓸 수 있다.
+
 ```sh
-python3 -m racing.fusion.steering_circle --dry --angle 54     # 계획만 출력 (Car.steer -0.8, 좌회전 예상)
-python3 -m racing.fusion.steering_circle --angle 54 --duty 30 --seconds 8
-python3 -m racing.fusion.steering_circle --angle 126 --duty 30 --seconds 8   # Car.steer +0.8, 우회전
-python3 -m racing.fusion.steering_circle --angle 72 --duty 30 --seconds 8    # 선형성 확인 (steer -0.4)
-python3 -m racing.fusion.steering_circle --angle 108 --duty 30 --seconds 8   # steer +0.4
+python3 -m racing.fusion.steering_circle --dry                # 계획: 매핑과 4개 서보각 출력 (실제 값 확인)
+python3 -m racing.fusion.steering_circle --steer -0.8 --duty 30 --seconds 8   # 서보 58, 좌회전 예상
+python3 -m racing.fusion.steering_circle --steer 0.8 --duty 30 --seconds 8    # 서보 130, 우회전 예상
+python3 -m racing.fusion.steering_circle --steer -0.4 --duty 30 --seconds 8   # 서보 76, 선형성 확인
+python3 -m racing.fusion.steering_circle --steer 0.4 --duty 30 --seconds 8    # 서보 112
 python3 -m racing.fusion.steering_circle --radius-cm 40       # 측정 R(cm) -> 바퀴각
 ```
 
@@ -129,6 +153,7 @@ python3 -m racing.fusion.steering_circle --radius-cm 40       # 측정 R(cm) -> 
 - `steering.circle_tests[*].observed_turn`: 실제로 돈 방향, `"left"` 또는 `"right"`
 
 `max_steering_rad`는 좌우 ±0.8 중 **작은 쪽**이다. 측정 파일이 이를 계산하고 STEER_DIR 불일치와 비선형성(0.4 / 0.8 비율)도 경고한다.
+템플릿의 각 회전 시험에는 `car_steer_cmd`가 있다. `servo_deg`가 현재 `servo_center_deg` 기준으로 그 steer와 맞지 않으면(예: 90 기준 54°가 남아 있음) `BLOCKING`이다.
 
 30%로 움직이지 않으면 바로 3-5의 min-duty를 먼저 한다. 그런 다음 `--duty`를 그 값으로 하되 35% 이하로 둔다.
 
@@ -204,6 +229,8 @@ python3 -m racing.field.measurements export config/field_measurements.json --out
   - `export_report.md`
 - `run_logged --measurements`는 이 값들을 **실행 시점에만** fusion params에 적용하고, 적용한 값을 출력한다. B의 params.py 커밋은 B가 리뷰한 뒤 한다.
 - 카메라 기하(`lens_x_m` 등)는 기본적으로 적용하지 않는다. 적용하면 실영상에서 검증되지 않은 B의 레이싱 카메라가 켜지기 때문이다. B가 §5 영상으로 확인한 뒤에만 `--camera-params`를 붙인다.
+  - `check` 출력의 `Racing camera (--camera-params)`가 `OK`여야 한다. `lens_y_m` 미확정, Line `CAMERA_X_CM`과 부호·크기 불일치(위 부호 규칙), `lens_x_m`/높이/하향각/VFOV가 Line 코드와 다르면 `--camera-params`가 거부된다.
+  - B의 `racing/fusion/params.py` `PerceptionParams` 기본값은 아직 12/02 이전 값(8°, 48°, `lens_x_m=None`)이다. `--camera-params`는 측정 파일 값을 실행 시점에만 적용한다.
 - 정지거리는 늘어나기만 한다.
   - 필요 정지거리 = coast 거리 + 속도 × (초음파 주기 + read p95) + 0.05m
   - 기준 duty는 실제로 적용될 수 있는 **최대 duty**다. fusion은 B의 speed 설정 최대값과 최소 구동 duty를 비교해 정하고 `max_duty`로 상한을 둔다. A2는 `max_pwm`이다.
@@ -228,15 +255,26 @@ python3 -m racing.field.camera_record --seconds 20 --stills-every 10 --label lig
 
 ## 6. Line tracing · 신호등 (155–200분, B 주도)
 
-B의 기존 실행법을 그대로 쓴다. 조정은 B가 한다.
+B의 기존 실행법을 그대로 쓴다. 조정은 B가 한다. 12/03 튜닝값(`K_Y 1.0`, `K_PSI 1.5`, `MAX_STEER_RATE 4.5`, `LOST_TURN_S 1.0`, `STOP_END_CM 10`, 중앙 정렬 등)은 이 키트에서 바꾸지 않는다.
 
 ```sh
 python3 racing/course/line_tracing_low_mount.py --dry --show                  # 출력 없음, 오버레이 확인
 python3 racing/course/line_tracing_low_mount.py --no-light --save-every 10    # 라인만
-python3 racing/course/line_tracing_low_mount.py --save-every 10               # 신호등 정지·정렬·대기 포함
+python3 racing/course/line_tracing_low_mount.py --save-every 10               # 신호등 정지·중앙 정렬·대기 포함
 ```
 
-- 녹색 이후 Racing으로 넘어가는 handoff를 기록과 함께 확인하려면 `run_logged`를 쓴다(§7).
+- 신호등 앞 중앙 정렬(`--center`, 기본)은 좌우 초음파(`SideSonar`, 핀은 fusion `HardwareParams`)를 쓴다. `SIDE_SONAR_BIAS_CM`는 아직 0(미측정)이다. 차를 복도 중앙에 자로 맞춰 놓고 `(right − left)/2`를 재서 B에게 전달한다:
+
+```sh
+python3 -m racing.field.sonar_test record --sensors left right --seconds 10 --label side-bias-centre
+```
+
+- 녹색 이후 Racing으로 넘어가는 handoff를 기록과 함께 확인하려면 `run_logged`를 쓴다(§7). Line 단계 기록:
+  - `line.csv`: 검출 여부, `why_not_found`, threshold/floor, `partial`, `end_cm`(라인 끝 거리), 신호등 비율
+  - `finish.csv`: 정지·중앙 정렬 중 좌우 초음파(cm), 후륜축 중앙 오차, 명령(steer, duty)
+  - `ultrasonic.csv` phase `LINE`: `SideSonar`의 모든 read
+  - `events.csv`: `car_open`(사용된 중립·range), `line_state`, `side_sonar_open/close`
+- **GPIO 순서 (검토 결과)**: GO에서 B 코드는 `car.drive(0)` → `SideSonar.close()`(좌우 핀 4개만 `GPIO.cleanup([...])`) → 카메라 close → `on_green`에서 `GPIO.setmode(BCM)` 후 Racing reader가 좌·전·우 핀을 다시 설정한다. 모터/서보 핀은 그대로이고, 전체 `GPIO.cleanup()`은 마지막 `Car.close()`(비-dry)에서 한 번이다. dry에서는 Racing reader가 자기 핀을 해제한다. 이 순서는 fake GPIO 테스트로만 확인했다.
 - 저장 영상 오프라인 확인:
 
 ```sh
@@ -265,7 +303,13 @@ python3 -m racing.field.run_logged --measurements config/field_measurements.json
 python3 -m racing.field.run_logged --measurements config/field_measurements.json --label course-1 -- --from-line --max-run-s 180
 ```
 
-**순서**: (a) → (b) 1회 → 로그 확인 → (b) 반복 → (d).
+`--from-line` 기록 dry 리허설 (모터·서보 OFF, 카메라·좌우 초음파 실제 동작, 손으로 이동):
+
+```sh
+python3 -m racing.field.run_logged --measurements config/field_measurements.json --label dry-course -- --dry --from-line --max-run-s 60
+```
+
+**순서**: (a) → dry-course → (b) 1회 → 로그 확인 → (b) 반복 → (d).
 - 충돌, 벽 접촉, 반복 정지가 있으면 그 자리에서 튜닝하지 않는다. 로그만 남기고 다음 항목으로 넘어간다.
 - 매 run 뒤 확인할 것
   - `summary.json`의 `rows_dropped`와 `frames_dropped`
@@ -317,9 +361,35 @@ python3 -m racing.simulation --suite logs/field/export-1/simulation_suite.json \
 - 기록 큐는 유한하다(행 4096개, frame 8개). 가득 차면 버리고 수를 센다. 제어 루프는 기다리지 않는다.
 - 카메라 시각은 `PiCam.read()` 전후의 시각이다. 센서 노출 시각이 아니다.
 
+## 오늘(12/03) 현장 실행 순서 요약
+
+모든 주행은 바퀴를 띄운 확인 → 저속 → Enter 확인 순서다. 각 단계의 상세는 위 절을 따른다.
+
+| 순서 | 목적 | 명령 | 측정 파일에 넣을 값 |
+|---|---|---|---|
+| 1 | 코드·환경 | `git log -1 --oneline` / `python3 -m unittest discover -s tests` | – |
+| 2 | 센서 배선 | `sonar_test record --sensors left` (front, right 각각) | `checks.sensor_wiring_verified` |
+| 3 | 모터 방향·안전 정지 (바퀴 띄움) | `drive_test bench --duties 20 25 30 35 --hold-s 2 --battery-v <V>` | `checks.motor_direction_verified`, `checks.safety_stop_verified` |
+| 4 | 조향 방향·중립 94 | `drive_test steer-check` | `checks.steering_direction_verified` |
+| 5 | 회전반경 | `steering_circle --dry` → `--steer -0.8 / 0.8 / -0.4 / 0.4 --duty 30 --seconds 8` (각 2회) → `--radius-cm R` | `circle_tests[*].rear_axle_radius_m`, `observed_turn` |
+| 6 | 최소 duty | `drive_test min-duty --start 18 --stop 36 --battery-v <V>` | `motor.min_moving_duty_pct`, `checks.min_moving_duty_measured` |
+| 7 | PWM-속도·제동거리 | `drive_test run --duty 30/34 --cut-m 0.8`, `--duty 40 --cut-m 1.0` (각 3회) → `drive_test analyze logs/field/*_run-d* --json logs/field/speed_analysis.json` | `motor.speed_table`, `checks.stop_distance_measured` |
+| 8 | 초음파 특성·측면 bias | `sonar_test record --sensors left front right --seconds 20 --label all-in-track`, `--sensors left right --label side-bias-centre` | `ultrasonic.max_range_m`, `cycle_period_s`, `read_ms_p95`, rate |
+| 9 | 카메라 횡오프셋 | 직각자로 렌즈 중심의 좌우 편심 측정 → B가 `CAMERA_X_CM` 갱신 | `camera.lens_y_m = −CAMERA_X_CM/100` |
+| 10 | 반영 | `measurements check config/field_measurements.json` → `export ... --out logs/field/export-1` | `ALLOWED` 확인 |
+| 11 | 센서 기록 | `camera_record --seconds 90 --with-sonar --label lap-hand-1`, `run_logged ... -- --dry --max-run-s 120`, `... -- --dry --from-line --max-run-s 60` | – |
+| 12 | Racing | `run_logged --measurements config/field_measurements.json --label race-1 --battery-v <V> -- --max-run-s 120` → `--label race-us -- --no-camera` → `--label course-1 -- --from-line --max-run-s 180` | 로그만, 현장 튜닝 금지 |
+
+(모듈 접두어 `python3 -m racing.field.` / `python3 -m racing.fusion.`는 생략했다.)
+
 ## 미확인 / 한계
 
-- 이 도구들은 PC fake와 unit test로만 검증했다. 실제 Pi, GPIO, Picamera2에서는 내일 처음 실행한다. 첫 실행은 반드시 `--dry`나 바퀴를 띄운 상태에서 한다.
+- 이 도구들은 PC fake와 unit test로만 검증했다. 실제 Pi, GPIO, Picamera2에서는 아직 실행하지 않았다. 첫 실행은 반드시 `--dry`나 바퀴를 띄운 상태에서 한다.
+- Line 단계 기록은 B의 실제 `line_tracing_low_mount`를 오프라인 합성 영상(`--images`)과 fake GPIO로만 확인했다. 실제 `SideSonar`/Picamera2와 함께 돌린 적은 없다.
+- 카메라 좌우 편심: B 코드(7.5mm 왼쪽)와 사용자 전달값(4.5mm, 방향 미확정)이 다르다. 확정 전에는 Racing 카메라 기하를 적용하지 않는다. Line 쪽 값은 B가 실측 후 결정한다.
+- `CAMERA_TILT_DEG 28`은 영상 추정, `VFOV 41.4`는 사양값이다. 바닥 격자(§5)로 확인 전까지 측정값이 아니다.
+- B의 `params.py` 주석(`servo 90 +/- 36 deg (54-126 deg)`)과 `to_car_command` docstring은 90 기준 서술이 남아 있다. 동작은 `Car` 중립(94)을 따르므로 기능 영향은 없고, 주석 정리는 B 판단으로 남겼다.
+- `steering_circle --steer`는 B가 ±1까지 허용했으나, 이 키트에서 `±steer_at_max`(0.8)로 제한했다(Racing이 쓰는 최대 조향과 같은 범위만 측정).
 - **Pi의 영상 인코딩 부하**(mp4v 640×480 30fps)가 제어 루프에 미치는 영향은 모른다. 실험 순서는 이렇다.
   1. `run_logged -- --dry`에서 `control.csv`의 step 간격과 `frames_dropped`를 확인한다.
   2. 문제가 있으면 `--video-every 2` 또는 `--no-video`를 쓴다.

@@ -11,6 +11,12 @@ as is (--dry, --from-line, --show, --max-run-s, --no-camera). Examples:
     # Driving (only with a measurement file whose six checks are all true)
     python3 -m racing.field.run_logged --measurements config/field_measurements.json --label lap1 -- --from-line
 
+Line stage (--from-line) is recorded too: line.csv (detections, why not found,
+line end), finish.csv (side ultrasonic cm, centre offset, command while
+stopping / centring), ultrasonic.csv phase LINE (every SideSonar read), and
+events car_open (servo centre in use), side_sonar_open / side_sonar_close
+(side pins released before the racing reader sets them up again).
+
 Recorded per run (logs/field/<time>_<label>/): frames + video of both stages,
 every ultrasonic read, every fusion controller step (inputs, TrackState,
 command, mode / stop reason), every Car.steer / Car.drive output, the line
@@ -98,8 +104,15 @@ def main(argv=None, open_modules=None) -> int:
             passthrough.append("--dry")
     dry = "--dry" in passthrough
 
-    from racing.field.measurements import apply_fusion, drive_allowed, fusion_overrides, load
+    from racing.field.measurements import apply_fusion, camera_check, drive_allowed, fusion_overrides, load
     data = load(args.measurements) if args.measurements else None
+    if args.camera_params:
+        if data is None:
+            ap.error("--camera-params needs --measurements")
+        camera_issues = camera_check(data)["issues"]
+        if camera_issues:
+            ap.error("--camera-params blocked (line code: x + = right, racing: y + = left):\n  - "
+                     + "\n  - ".join(camera_issues))
     fusion = hw = perception = None
     overrides = {}
     if data is not None:

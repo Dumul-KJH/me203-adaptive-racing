@@ -1,8 +1,8 @@
 """Drive a slow circle at a fixed servo angle to measure the real steering angle.
 
-The servo angle is known (for example 54 deg = 90 - 36 deg, the largest
-steering the racing code uses) but the front wheel angle depends on the
-steering linkage. Driving a steady circle and measuring its radius gives the
+The servo angle is known (for example SERVO_CENTER - 36 deg = 58 deg since
+12/03, the largest steering the racing code uses) but the front wheel angle
+depends on the steering linkage. Driving a steady circle and measuring its radius gives the
 wheel angle:
 
     wheel angle = atan(wheelbase / R)
@@ -13,16 +13,20 @@ Uses line_tracing_low_mount.Car, so the pins and the servo conversion are the
 same as the line-tracing code.
 
 On the Raspberry Pi, from the repository root:
-    python3 -m racing.fusion.steering_circle --dry              # print the plan only
-    python3 -m racing.fusion.steering_circle --angle 54         # drive the circle
-    python3 -m racing.fusion.steering_circle --angle 126        # other direction
-    python3 -m racing.fusion.steering_circle --steer -0.8       # racing full lock, left
-    python3 -m racing.fusion.steering_circle --steer 0.8        # racing full lock, right
+    python3 -m racing.fusion.steering_circle --dry              # print the plan (servo angles) only
+    python3 -m racing.fusion.steering_circle --steer -0.8       # racing full lock, left  (servo 58)
+    python3 -m racing.fusion.steering_circle --steer 0.8        # racing full lock, right (servo 130)
+    python3 -m racing.fusion.steering_circle --steer -0.4       # half, linearity check   (servo 76)
+    python3 -m racing.fusion.steering_circle --steer 0.4        #                         (servo 112)
+    python3 -m racing.fusion.steering_circle --angle 58         # same as --steer -0.8
     python3 -m racing.fusion.steering_circle --radius-cm 40     # compute the angle
 
---steer sets Car.steer directly (servo = SERVO_CENTER + STEER_RANGE * steer),
+--steer sets Car.steer directly (servo = SERVO_CENTER + STEER_DIR * STEER_RANGE * steer),
 so it follows the calibrated SERVO_CENTER (94 since 12/03). The racing code
 uses Car.steer = +/-HardwareParams.steer_at_max (0.8) for max_steering_rad.
+The allowed range is computed from these values, not fixed: with SERVO_CENTER
+94, STEER_RANGE 45, steer_at_max 0.8 it is servo 58-130 deg (Car.steer +/-0.8).
+Servo angles in brackets above assume those values; --dry prints the real ones.
 
 How to measure R:
     1. Put the car on a large flat floor with at least 1.5 m free around it.
@@ -40,9 +44,8 @@ import argparse
 import math
 import time
 
-from racing.fusion.params import FusionParams
+from racing.fusion.params import FusionParams, HardwareParams
 
-ANGLE_LIMITS_DEG = (54.0, 126.0)   # servo 90 +/- 36 deg, the racing steering range
 DUTY_LIMITS = (25.0, 35.0)         # keep the test slow
 MAX_SECONDS = 20.0
 SERVO_SETTLE_S = 0.5
@@ -54,6 +57,24 @@ def steer_for_servo_angle(angle_deg: float, center_deg: float, range_deg: float,
     Car.steer computes: angle = center + direction * range * steer.
     """
     return (angle_deg - center_deg) / (direction * range_deg)
+
+
+def servo_angle_for_steer(steer: float, center_deg: float, range_deg: float, direction: int) -> float:
+    """Servo angle Car.steer sets for a steer value (before Car's SERVO_LIMIT clamp)."""
+    return center_deg + direction * range_deg * steer
+
+
+def racing_angle_limits(center_deg: float, range_deg: float, direction: int, steer_at_max: float):
+    """Servo angles (low, high) of the racing steering range Car.steer = +/-steer_at_max."""
+    a = servo_angle_for_steer(-steer_at_max, center_deg, range_deg, direction)
+    b = servo_angle_for_steer(steer_at_max, center_deg, range_deg, direction)
+    return min(a, b), max(a, b)
+
+
+def servo_mapping():
+    """(SERVO_CENTER, STEER_RANGE, STEER_DIR) of line_tracing_low_mount.Car (needs cv2 / numpy)."""
+    from racing.course import line_tracing_low_mount as line
+    return line.SERVO_CENTER, line.STEER_RANGE, line.STEER_DIR
 
 
 def expected_turn(angle_deg: float, center_deg: float, direction: int) -> str:
@@ -83,17 +104,20 @@ def drive_circle(car, steer: float, duty: float, seconds: float, sleep=time.slee
         echo("Stopped.")
 
 
-def main(argv=None) -> None:
+def main(argv=None, mapping=None, steer_at_max=None) -> None:
+    """``mapping`` = (center, range, dir) and ``steer_at_max`` replace the code values in tests."""
     ap = argparse.ArgumentParser(description="Drive a slow circle at a fixed servo angle, "
                                              "or compute the wheel angle from a measured radius.")
-    ap.add_argument("--angle", type=float, default=54.0,
-                    help="servo angle in degrees, %g-%g (default 54)" % ANGLE_LIMITS_DEG)
+    ap.add_argument("--angle", type=float,
+                    help="servo angle in degrees, within the racing range "
+                         "SERVO_CENTER +/- STEER_RANGE * steer_at_max (58-130 with centre 94)")
     ap.add_argument("--steer", type=float,
-                    help="Car.steer value, -1..1 (overrides --angle; racing full lock is +/-0.8)")
+                    help="Car.steer value, -steer_at_max..steer_at_max (overrides --angle; "
+                         "racing full lock is +/-0.8; default -steer_at_max = left full lock)")
     ap.add_argument("--duty", type=float, default=30.0,
-                    help="motor duty in %%, %g-%g (default 30)" % DUTY_LIMITS)
+                    help=f"motor duty in %%, {DUTY_LIMITS[0]:g}-{DUTY_LIMITS[1]:g} (default 30)")
     ap.add_argument("--seconds", type=float, default=8.0,
-                    help="driving time in seconds, up to %g (default 8)" % MAX_SECONDS)
+                    help=f"driving time in seconds, up to {MAX_SECONDS:g} (default 8)")
     ap.add_argument("--dry", action="store_true", help="print the plan without moving the car")
     ap.add_argument("--radius-cm", type=float,
                     help="measured rear-axle circle radius in cm: print the wheel angle and exit")
@@ -110,31 +134,45 @@ def main(argv=None) -> None:
               f"(use the smaller of the left and right results).")
         return
 
-    if args.steer is not None:
-        if not -1 <= args.steer <= 1:
-            ap.error("--steer must be between -1 and 1")
-    elif not ANGLE_LIMITS_DEG[0] <= args.angle <= ANGLE_LIMITS_DEG[1]:
-        ap.error("--angle must be between %g and %g degrees" % ANGLE_LIMITS_DEG)
     if not DUTY_LIMITS[0] <= args.duty <= DUTY_LIMITS[1]:
         ap.error("--duty must be between %g and %g %%" % DUTY_LIMITS)
     if not 0 < args.seconds <= MAX_SECONDS:
         ap.error("--seconds must be between 0 and %g" % MAX_SECONDS)
-
-    from racing.course import line_tracing_low_mount as line
+    if mapping is None:
+        try:
+            mapping = servo_mapping()
+        except ImportError as error:
+            ap.error(f"cannot read SERVO_CENTER / STEER_RANGE / STEER_DIR from line_tracing_low_mount ({error})")
+    center, span, direction = mapping
+    limit = HardwareParams().steer_at_max if steer_at_max is None else steer_at_max
+    low, high = racing_angle_limits(center, span, direction, limit)
     if args.steer is not None:
+        if not (math.isfinite(args.steer) and abs(args.steer) <= limit + 1e-9):
+            ap.error(f"--steer must be between {-limit:g} and {limit:g} (steer_at_max)")
         steer = args.steer
-        args.angle = line.SERVO_CENTER + line.STEER_DIR * line.STEER_RANGE * steer
+        args.angle = servo_angle_for_steer(steer, center, span, direction)
     else:
-        steer = steer_for_servo_angle(args.angle, line.SERVO_CENTER, line.STEER_RANGE, line.STEER_DIR)
-    turn = expected_turn(args.angle, line.SERVO_CENTER, line.STEER_DIR)
+        if args.angle is None:
+            args.angle = servo_angle_for_steer(-limit, center, span, direction)
+        if not (math.isfinite(args.angle) and low - 1e-9 <= args.angle <= high + 1e-9):
+            ap.error(f"--angle must be between {low:g} and {high:g} degrees "
+                     f"(SERVO_CENTER {center:g} +/- STEER_RANGE {span:g} x steer_at_max {limit:g})")
+        steer = steer_for_servo_angle(args.angle, center, span, direction)
+    turn = expected_turn(args.angle, center, direction)
+    print(f"Servo mapping: SERVO_CENTER {center:g}, STEER_RANGE {span:g}, STEER_DIR {direction:+d}, "
+          f"steer_at_max {limit:g} -> racing range servo {low:g}-{high:g} deg")
     print(f"Servo {args.angle:.0f} deg -> Car.steer {steer:+.2f}, expected to turn {turn} "
           f"(if STEER_DIR in line_tracing_low_mount.py is calibrated).")
     print("Note which way the car actually turns.")
     if args.dry:
+        plan = ", ".join(f"steer {s:+.1f} = servo {servo_angle_for_steer(s, center, span, direction):g}"
+                         for s in (-limit, limit, -limit / 2, limit / 2))
+        print(f"Measurement plan: {plan}")
         print(f"Dry run: would drive at {args.duty:.0f} % for {args.seconds:.1f} s.")
         return
 
-    car = line.Car(False)
+    from racing.course import line_tracing_low_mount as line
+    car = line.Car(False, center, span)       # same mapping as the plan printed above
     try:
         input("Clear at least 1.5 m around the car, then press Enter to start (Ctrl+C to stop) ")
         drive_circle(car, steer, args.duty, args.seconds)

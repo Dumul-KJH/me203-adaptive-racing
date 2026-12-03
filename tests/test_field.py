@@ -161,12 +161,15 @@ def fake_modules():
     line = types.ModuleType("fake_line")
     line.SERVO_MIN_DUTY, line.SERVO_MAX_DUTY = 3, 12
 
-    class Car:
-        def __init__(self, dry):
+    line.STEER_DIR = 1
+
+    class Car:                                   # signatures as in B's line code since 12/03
+        def __init__(self, dry, center=94, steer_range=45):
             self.dry, self.speed = dry, 0.0
+            self.center, self.steer_range = center, steer_range
 
         def steer(self, s):
-            return 90 + 45 * s
+            return self.center + self.steer_range * s
 
         def drive(self, s):
             self.speed = s
@@ -175,14 +178,236 @@ def fake_modules():
             pass
     line.Car = Car
     line.PiCam = type("PiCam", (), {"read": lambda self: None, "close": lambda self: None})
-    line.detect_line = lambda small, view, mask=None: {"found": False}
+    line.calls = []
+
+    def detect_line(small, view, color_mask=None, min_contrast=None):
+        line.calls.append(("detect_line", color_mask, min_contrast))
+        return {"found": False, "threshold": 256.0, "median": 80.0, "why": "low contrast"}
+    line.detect_line = detect_line
     line.detect_light = lambda small: {"red": 0, "green": 0, "red_bot": -1, "green_bot": -1}
-    line.FinishAlignment = type("FinishAlignment", (), {"update": lambda self, *a: None, "state": "FOLLOW"})
+
+    class FinishAlignment:
+        def __init__(self, args=None, view=None):
+            self.state, self.centre_rear, self.psi, self.tries = "FOLLOW", None, 0.0, 0
+
+        def update(self, now, light, line_, sides=None):
+            line.calls.append(("update", sides))
+            if sides:
+                self.state, self.centre_rear = "CENTER_BACK", 1.0
+                return 0.1, -30.0
+            return None
+    line.FinishAlignment = FinishAlignment
+
+    class SideSonar:                             # reads through self.reader like B's class
+        def __init__(self):
+            self.reader = FakeSideReader()
+
+        def poll(self):
+            return self.reader.read("left")
+
+        def close(self):
+            self.reader.close()
+    line.SideSonar = SideSonar
     rc = types.ModuleType("fake_rc")
     rc.race = lambda *a, **k: None
     rc._make_sonar = lambda *a, **k: None
     rc.FusionController = type("FusionController", (), {"step": lambda self, *a: None})
     return line, rc
+
+
+class FakeSideReader:
+    pins = {"left": (17, 27), "right": (5, 6)}
+    names = ("left", "right")
+
+    def __init__(self):
+        self.closed = False
+
+    def read(self, name):
+        return RangeSample(5.0, RangeStatus.OK, 0.12)
+
+    def close(self):
+        self.closed = True
+
+
+class LineStageHookTests(unittest.TestCase):
+    """12/03 B signatures: Car(dry, center, range), detect_line(..., min_contrast), update(..., sides)."""
+
+    def test_new_arguments_pass_through_and_are_recorded(self):
+        line, rc = fake_modules()
+        run = tmpdir(self) / "run"
+        rec = RunRecorder(run, video=False)
+        with instrument(rec, line, rc, record_video=False):
+            car = line.Car(True, 94, 45)
+            self.assertEqual(car.steer(0.0), 94)
+            line.detect_line("small", "view", "mask", 42)
+            finish = line.FinishAlignment("args", "view")
+            self.assertIsNone(finish.update(1.0, {}, {"found": False}))
+            self.assertEqual(finish.update(1.1, {}, {"found": False}, {"left": 10.0, "right": 12.5}), (0.1, -30.0))
+            finish.update(1.2, {}, {"found": False}, sides={"left": None, "right": 12.0})
+            side = line.SideSonar()
+            side.poll()
+            side.close()
+            self.assertTrue(side.reader._sonar.closed)            # B's close() still releases the pins
+        rec.close()
+        self.assertEqual(line.calls, [("detect_line", "mask", 42), ("update", None),
+                                      ("update", {"left": 10.0, "right": 12.5}),
+                                      ("update", {"left": None, "right": 12.0})])
+        row = read_csv(run / "line.csv")[0]
+        self.assertEqual((row["why_not_found"], row["threshold"]), ("low contrast", "256.0"))
+        fin = read_csv(run / "finish.csv")
+        self.assertEqual([(f["state"], f["sonar_left_cm"], f["sonar_right_cm"]) for f in fin],
+                         [("CENTER_BACK", "10.0", "12.5"), ("CENTER_BACK", "", "12.0")])
+        self.assertEqual((fin[0]["steer"], fin[0]["speed"]), ("0.1", "-30.0"))
+        us = read_csv(run / "ultrasonic.csv")
+        self.assertEqual([(u["sensor"], u["phase"], u["distance_m"]) for u in us], [("left", "INIT", "0.12")])
+        events = {e["event"]: e["detail"] for e in read_csv(run / "events.csv")}
+        self.assertEqual(json.loads(events["car_open"])["servo_center_deg"], 94)
+        self.assertIn("side_sonar_close", events)
+        self.assertIn("line_state", events)
+
+    def test_old_modules_without_side_sonar_still_work(self):
+        line, rc = fake_modules()
+        del line.SideSonar
+        rec = RunRecorder(tmpdir(self) / "run", video=False)
+        with instrument(rec, line, rc, record_video=False):
+            line.detect_line("small", "view")
+        rec.close()
+        self.assertFalse(hasattr(line, "SideSonar"))
+
+
+class FakeGPIO:
+    BCM, OUT, IN, LOW, HIGH = "BCM", "out", "in", 0, 1
+
+    def __init__(self):
+        self.calls = []
+
+    def setmode(self, mode):
+        self.calls.append(("setmode", mode))
+
+    def setup(self, pin, direction, initial=None):
+        self.calls.append(("setup", pin))
+
+    def output(self, pin, value):
+        pass
+
+    def input(self, pin):
+        return 0                                  # never answers -> INVALID after echo_rise_timeout_s
+
+    def cleanup(self, pins=None):
+        self.calls.append(("cleanup", tuple(sorted(pins)) if pins is not None else None))
+
+
+@contextlib.contextmanager
+def fake_rpi(gpio):
+    import sys
+    rpi = types.ModuleType("RPi")
+    rpi.GPIO = gpio
+    saved = {k: sys.modules.get(k) for k in ("RPi", "RPi.GPIO")}
+    sys.modules["RPi"], sys.modules["RPi.GPIO"] = rpi, gpio
+    try:
+        yield
+    finally:
+        for key, module in saved.items():
+            if module is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = module
+
+
+def straight_tape_images(folder: Path, line, count=8):
+    """Synthetic upright frames of a straight 2 cm tape on the camera axis (line code geometry)."""
+    import argparse
+    import cv2
+    import numpy as np
+    folder.mkdir()
+    view = line.GroundView(argparse.Namespace(height_cm=line.CAMERA_HEIGHT_CM, tilt_deg=line.CAMERA_TILT_DEG,
+                                              vfov_deg=line.CAMERA_VFOV_DEG, camera_x_cm=0.0,
+                                              near_cm=line.NEAR_CM, far_cm=line.FAR_CM))
+    small = np.full((line.PROC_H, line.PROC_W, 3), 70, np.uint8)
+    for row in range(line.PROC_H):
+        distance = float(view.distance_at(np.float64(row)))
+        if not 0 < distance < 60:
+            continue
+        half = (line.LINE_WIDTH_CM / 2) * view.focal / view.depth_at(distance)
+        small[row, max(0, int(view.cx - half)):int(view.cx + half) + 1] = 235
+    # Noise like a real image (a perfectly two-valued image makes Otsu return the floor value itself).
+    noise = np.random.default_rng(3).integers(-12, 13, small.shape)
+    small = np.clip(small.astype(int) + noise, 0, 255).astype(np.uint8)
+    frame = cv2.resize(small, (640, 480), interpolation=cv2.INTER_NEAREST)
+    for i in range(count):
+        cv2.imwrite(str(folder / f"{i:03d}.png"), frame)
+    return folder
+
+
+@unittest.skipUnless(HAVE_CV, "OpenCV / numpy are not installed")
+class RealLineModuleTests(unittest.TestCase):
+    """instrument() around B's real line_tracing_low_mount (offline images, fake GPIO only)."""
+
+    def setUp(self):
+        from racing.course import line_tracing_low_mount as line
+        from racing.fusion import run_course as rc
+        self.line, self.rc = line, rc
+
+    def test_offline_line_run_is_recorded(self):
+        from racing.field.hooks import patched
+        base = tmpdir(self)
+        images = straight_tape_images(base / "img", self.line)
+        run = base / "run"
+        rec = RunRecorder(run, video=False)
+        # line.main writes its own log next to __file__; keep it in the temp folder.
+        with instrument(rec, self.line, self.rc, record_video=False), \
+                patched(self.line, __file__=str(base / "line.py")):
+            quiet(self.line.main, ["--images", str(images)])
+        rec.close()
+        rows = read_csv(run / "line.csv")
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(r["found"] == "1" for r in rows), rows[0])
+        # "state" is the FinishAlignment state before this frame's update ("" before the first one).
+        self.assertEqual({r["state"] for r in rows[1:]}, {"FOLLOW"})
+        # Tape on the lens axis: the line code reports the lens offset itself, x + = RIGHT
+        # (CAMERA_X_CM; racing lens_y_m uses + = LEFT, see measurements.camera_check).
+        self.assertAlmostEqual(float(rows[0]["lateral_cm"]), self.line.CAMERA_X_CM, delta=0.3)
+        steer = [a for a in read_csv(run / "actuator.csv") if a["call"] == "steer"]
+        self.assertTrue(steer and all(a["dry"] == "1" for a in steer))
+        self.assertAlmostEqual(float(steer[0]["servo_angle_deg"]), self.line.SERVO_CENTER, delta=10)
+        car_open = json.loads(next(e["detail"] for e in read_csv(run / "events.csv") if e["event"] == "car_open"))
+        self.assertEqual(car_open["servo_center_deg"], self.line.SERVO_CENTER)
+        self.assertEqual(car_open["dry"], True)
+        self.assertTrue((base / "logs").is_dir())
+
+    def test_side_sonar_is_recorded_and_releases_only_its_pins(self):
+        from racing.fusion.params import FusionParams, HardwareParams
+        gpio = FakeGPIO()
+        run = tmpdir(self) / "run"
+        rec = RunRecorder(run, video=False)
+        rec.set_phase("LINE")
+        hw = HardwareParams()
+        with fake_rpi(gpio), instrument(rec, self.line, self.rc, record_video=False):
+            side = self.line.SideSonar()
+            side.poll()
+            side.poll()
+            self.assertEqual(set(side.fresh()), {"left", "right"})
+            side.close()
+            # Racing hand-off (run_course.on_green): the racing reader sets the pins up again.
+            racing = self.rc._make_sonar(gpio, hw, FusionParams(), True)
+            racing.read("front")
+        rec.close()
+        side_pins = tuple(sorted(hw.left_pins + hw.right_pins))
+        cleanup = gpio.calls.index(("cleanup", side_pins))
+        later_setups = {c[1] for c in gpio.calls[cleanup:] if c[0] == "setup"}
+        self.assertTrue(set(side_pins) <= later_setups)
+        self.assertNotIn(("cleanup", None), gpio.calls)         # no full cleanup: motor/servo pins untouched
+        us = read_csv(run / "ultrasonic.csv")
+        self.assertEqual([(u["sensor"], u["phase"]) for u in us], [("left", "LINE"), ("right", "LINE"),
+                                                                   ("front", "LINE")])
+        events = [e["event"] for e in read_csv(run / "events.csv")]
+        self.assertLess(events.index("side_sonar_open"), events.index("side_sonar_close"))
+
+    def test_recording_wrappers_match_b_signatures(self):
+        import inspect
+        self.assertIn("min_contrast", inspect.signature(self.line.detect_line).parameters)
+        self.assertIn("sides", inspect.signature(self.line.FinishAlignment.update).parameters)
+        self.assertIn("center", inspect.signature(self.line.Car.__init__).parameters)
 
 
 class HardwareCloseTests(unittest.TestCase):
@@ -346,9 +571,42 @@ class MeasurementTests(unittest.TestCase):
         data = measurements.load(FAKE)
         s = measurements.steering_summary(data)
         self.assertAlmostEqual(s["max_steering_rad"], math.atan(0.18 / 0.42))
-        servo54 = next(t for t in s["tests"] if t["servo_deg"] == 54)
-        self.assertAlmostEqual(servo54["car_steer"], -0.8)
-        self.assertEqual(servo54["expected_turn"], "left")         # same as fusion.steering_circle
+        servo58 = next(t for t in s["tests"] if t["servo_deg"] == 58)
+        self.assertAlmostEqual(servo58["car_steer"], -0.8)            # SERVO_CENTER 94 since 12/03
+        self.assertEqual(servo58["expected_turn"], "left")         # same as fusion.steering_circle
+
+    def test_circle_tests_follow_code_servo_mapping(self):
+        code = measurements.line_constants()
+        for path in (TEMPLATE, FAKE):
+            data = measurements.load(path)
+            with self.subTest(file=path.name):
+                self.assertEqual(data["steering"]["servo_center_deg"], code["SERVO_CENTER"])
+                tests = measurements.steering_summary(data)["tests"]
+                self.assertEqual(sorted(abs(t["car_steer"]) for t in tests), [0.4, 0.4, 0.8, 0.8])
+                for t in tests:
+                    self.assertAlmostEqual(t["car_steer"], t["car_steer_cmd"])
+        self.assertEqual(measurements.circle_test_angles(measurements.load(TEMPLATE)),
+                         {"-0.80": 58, "+0.80": 130, "-0.40": 76, "+0.40": 112})
+
+    def test_stale_circle_angle_blocks(self):
+        data = self.ready()
+        data["steering"]["circle_tests"][0]["servo_deg"] = 54          # 90-based angle left in the file
+        self.assertTrue(any("car_steer_cmd" in b for b in measurements.check(data)["blocking"]))
+        self.assertFalse(measurements.drive_allowed(data)[0])
+
+    def test_camera_lateral_sign_line_vs_racing(self):
+        self.assertAlmostEqual(measurements.lens_y_from_line_x_cm(-0.75), 0.0075)   # 7.5 mm left
+        self.assertAlmostEqual(measurements.lens_y_from_line_x_cm(0.45), -0.0045)   # 4.5 mm right
+        self.assertEqual(measurements.camera_check(measurements.load(FAKE))["issues"], [])
+        data = measurements.load(FAKE)
+        data["camera"]["lens_y_m"] = -0.0075                          # line sign copied without flipping
+        issues = measurements.camera_check(data)["issues"]
+        self.assertTrue(any("lens_y_m" in i and "sign" in i for i in issues), issues)
+        line_45_right = {"CAMERA_X_CM": 0.45, "LENS_TO_REAR_AXLE_CM": 21.0}
+        self.assertEqual(measurements.camera_check(
+            {"camera": {"lens_x_m": 0.21, "lens_y_m": -0.0045}}, line_45_right)["issues"], [])
+        template = measurements.check(measurements.load(TEMPLATE))["camera"]["issues"]
+        self.assertTrue(any("lens_y_m is not confirmed" in i for i in template))
 
     def ready(self):
         data = measurements.load(FAKE)
@@ -443,6 +701,17 @@ class RunLoggedGateTests(unittest.TestCase):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):
                 with contextlib.redirect_stderr(io.StringIO()):
                     run_logged.main(argv, open_modules=fake_modules())
+        self.assertEqual(list(base.iterdir()), [])
+
+
+class CameraParamsGateTests(unittest.TestCase):
+    def test_camera_params_need_a_confirmed_lens_offset(self):
+        base = tmpdir(self)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            run_logged.main(["--measurements", str(TEMPLATE), "--camera-params", "--out-base", str(base),
+                             "--", "--dry"], open_modules=fake_modules())
+        self.assertIn("lens_y_m", err.getvalue())
         self.assertEqual(list(base.iterdir()), [])
 
 

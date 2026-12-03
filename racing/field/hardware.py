@@ -131,17 +131,25 @@ class FakeWorld:
         self.front_m -= self.speed * dt
 
 
+def line_servo_mapping():
+    """(SERVO_CENTER, STEER_RANGE, STEER_DIR) parsed from B's line code (no cv2 import)."""
+    from racing.field.measurements import line_constants
+    code = line_constants()
+    return code.get("SERVO_CENTER", 90), code.get("STEER_RANGE", 45), code.get("STEER_DIR", 1)
+
+
 class FakeCar:
-    """Same calls as line_tracing_low_mount.Car (steer returns the servo angle)."""
+    """Same calls as line_tracing_low_mount.Car (steer returns the servo angle, same mapping)."""
 
     def __init__(self, world: FakeWorld, dry: bool = False):
         self.world, self.dry = world, dry
+        self.center, self.steer_range, self.steer_dir = line_servo_mapping()
         self.angle = None
         self.speed = 0.0
 
     def steer(self, steer):
         self.world.advance()
-        self.angle = max(45.0, min(135.0, 90 + 45 * steer))
+        self.angle = max(45.0, min(135.0, self.center + self.steer_dir * self.steer_range * steer))
         return self.angle
 
     def drive(self, speed):
