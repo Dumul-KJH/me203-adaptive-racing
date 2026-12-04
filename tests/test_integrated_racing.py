@@ -23,7 +23,7 @@ class Stub:
 
 class IntegratedTests(unittest.TestCase):
     def setUp(self):
-        self.c=IntegratedFusion(field_hypothesis())
+        self.c=IntegratedFusion(field_hypothesis(),StrategyConfig(scope="all_corners"))
         self.c.base=Stub()
         self.c.reset()
 
@@ -80,6 +80,37 @@ class IntegratedTests(unittest.TestCase):
             StrategyConfig(right_bias_m=.20)
         with self.assertRaises(ValueError):
             IntegratedFusion(field_hypothesis(),execution="live")
+
+    def test_default_preserves_normal_and_s_turns(self):
+        self.c.cfg=StrategyConfig()
+        for i,angle in enumerate((.20,.20,.20,-.20,-.20,-.20,0.)):
+            cmd=self.tick(i*.1,angle=angle)
+            self.assertEqual(cmd,ControlCommand(.25,angle))
+            self.assertEqual(self.c.direction,0)
+
+    def test_default_intervenes_only_after_landmark(self):
+        self.c.cfg=StrategyConfig()
+        # Inject a hypothesis for policy-only test; no physical S confirmation.
+        self.c.landmark.state="post_s_candidate"
+        self.c.landmark.candidate_at=0.
+        for i in range(6):
+            self.tick(i*.1,front=.8,angle=0.)
+        for i in range(6,10):
+            self.tick(i*.1,front=.5,angle=.18)
+        self.assertEqual(self.c.direction,1)
+        self.assertEqual(self.c.used_landmark,0.)
+
+    def test_stops_reset_pending_confirmation(self):
+        self.tick(0.)
+        self.tick(.1,camera=False)
+        self.tick(.2)
+        self.assertEqual(self.c.direction,0)
+        self.tick(.3)
+        self.assertEqual(self.c.direction,1)
+
+    def test_invalid_scope(self):
+        with self.assertRaises(ValueError):
+            StrategyConfig(scope="unknown")
 
     def test_simulation_comparison_reports_outcomes(self):
         # No false assertion of completion: print the actual measured result.
