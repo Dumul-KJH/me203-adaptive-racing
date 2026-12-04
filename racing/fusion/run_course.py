@@ -306,12 +306,14 @@ def _make_sonar(gpio, hw: HardwareParams, fusion: FusionParams, require_front: b
     return UltrasonicReader(gpio, hw.ultrasonic_pins(require_front), hw, fusion.ultrasonic.max_range_m)
 
 
-def run_from_line(line_main, dry: bool, show: bool, on_green, save_every: int = 0) -> None:
+def run_from_line(line_main, dry: bool, show: bool, on_green, save_every: int = 0,
+                  extra=()) -> None:
     argv = ["--dry"] if dry else []
     if show:
         argv.append("--show")
     if save_every > 0:
         argv += ["--save-every", str(save_every)]
+    argv += list(extra)          # line-stage options passed through (e.g. --curve-outside-cm 2.0)
     line_main(argv=argv, on_green=on_green)
 
 
@@ -327,7 +329,12 @@ def main(argv=None, fusion: Optional[FusionParams] = None, hw: Optional[Hardware
                          "with --no-camera the camera is only recorded, not used)")
     ap.add_argument("--line-save-every", type=int, default=5,
                     help="line stage: save an annotated image every N frames (0 = off)")
-    args = ap.parse_args(argv)
+    # Any other option goes to the line stage (--from-line only), which checks it,
+    # e.g. --curve-outside-cm 2.0 or --k-psi 1.3.
+    args, line_args = ap.parse_known_args(argv)
+    if line_args and not args.from_line:
+        ap.error(f"unrecognized arguments: {' '.join(line_args)} "
+                 "(line-stage options need --from-line)")
     fusion = fusion or FusionParams()
     hw = hw or HardwareParams()
     issues = fusion.problems() + hw.problems(require_front=not args.dry)
@@ -344,7 +351,8 @@ def main(argv=None, fusion: Optional[FusionParams] = None, hw: Optional[Hardware
                              use_camera=not args.no_camera, record_every=args.record_every)
     try:
         if args.from_line:
-            run_from_line(line.main, args.dry, args.show, on_green, save_every=args.line_save_every)
+            run_from_line(line.main, args.dry, args.show, on_green, save_every=args.line_save_every,
+                          extra=line_args)
             return
         if not args.dry:
             input("Press Enter to start racing (Ctrl+C to stop) ")

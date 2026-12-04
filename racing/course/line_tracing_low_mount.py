@@ -33,7 +33,7 @@ STEER_DIR = +1                   # [CALIB] set to -1 if the car steers the wrong
 SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo jitter)
 
 # ---- Control gains ----
-K_Y = 1.0                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24; -> 1.6, 12/03 real course; -> 1.0, 12/03: weaved on the long straight)
+K_Y = 0.85                       # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24; -> 1.6, 12/03 real course; -> 1.0, 12/03: weaved on the long straight; -> 0.85, log 61f79c37: weave grew to +-1.6 cm on the straight and the bend began mid-swing)
 K_PSI = 1.5                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered; -> 1.8, 12/02: turned too early in corners; -> 1.5, 12/03: ran inside the bend, 1.5 tracked within 0.8 cm)
 K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation remains
 # [CALIB] The camera sees the line ahead of the car body, so a corner seen now
@@ -60,7 +60,17 @@ MAX_STEER_RATE = 4.5
 # +/-3.5 cm, so keep this below about 3. 0 = off (old behaviour).
 # 2.0 -> 0.0, 12/03: on the test mat's sharp 90 deg bend the car under-steered
 # and lost the line; keep it off unless a gentler course needs it.
-CURVE_OUTSIDE_CM = 0.0
+# 0.0 -> 2.0, 12/04 (log e7261176, video b03af429): after the near-level
+# remount (near look-ahead 6 cm) the car cut the inside of the left bend: the
+# line stayed +1 to +1.9 cm to the right of the camera at -30 to -47 deg
+# heading and steering -0.5 to -1.0, and the rear ran further inside. With
+# steering ~-0.65 a 2.0 cm setting moves the aim ~1.3 cm outwards, so the
+# camera runs just outside the line. The near row now sees about +/-3.1 cm.
+# If the car loses the line in the sharpest bend, try --curve-outside-cm 1.0.
+# 2.0 -> 2.5, 12/04: right rear wheel stayed in but only just; a little wider.
+# At full lock the aim (2.5 cm) is close to the edge of the near row (~3.1 cm).
+# 2.5 -> 2.85, 12/04 field runs: chosen on the car (3.0 turned too little).
+CURVE_OUTSIDE_CM = 2.85
 # [CALIB] Lost line in a corner. The camera only sees about 6-15 cm ahead, so
 # in a sharp bend the line can leave the image before the car has turned
 # enough (12/03 video). Instead of stopping at once, keep turning at full
@@ -69,6 +79,11 @@ CURVE_OUTSIDE_CM = 0.0
 # It only searches if the line was clearly turning away (LOST_MIN_*), so at
 # the end of a straight tape the car still stops at once. 0 = off (stop at once).
 LOST_TURN_S = 1.0                # 0.6 -> 1.0, 12/03 field runs
+# Keep searching past LOST_TURN_S while the line is already back in the image
+# but still cut by the image side (not usable yet), up to this total time.
+# Log 61f79c37: the line came back at the side 1.0 s after it was lost and
+# the search gave up 0.3 s later, so the car stopped in the bend.
+LOST_MAX_S = 2.5
 # Short detection dropouts: keep the last steering for this long before the
 # full-lock search (log 7c4c5206: on the straight the line was missed for 1-7
 # frames at a time; each miss gave full lock, which made the car weave, or a
@@ -88,7 +103,8 @@ SPEED_GO = 40                    # speed when leaving on green
 # ---- Camera geometry and line detection ----
 PROC_W, PROC_H = 320, 240
 # 12/03 (later): camera moved back onto the body front (it was 3 cm ahead of it).
-CAMERA_HEIGHT_CM = 2.4           # floor to centre of lens (1.9 -> 2.4, camera remounted 12/03)
+# 12/04 final hardware: lens 4.2 cm below the deck, deck 6.7 cm above the floor.
+CAMERA_HEIGHT_CM = 2.5           # floor to centre of lens (1.9 -> 2.4 12/03 -> 2.5 12/04 measured)
 # Down from horizontal. 13.7 deg came from the closest visible point (3.5 cm
 # ahead of the body front at 2.4 cm height). 12/03 dry-run images on a
 # straight tape gave a different answer: the tape width in the image at
@@ -98,13 +114,26 @@ CAMERA_HEIGHT_CM = 2.4           # floor to centre of lens (1.9 -> 2.4, camera r
 # 2.1 cm ahead of the lens, so either the camera tilted further or the lens
 # sits ~1.4 cm ahead of the body front. With 13.7 the "4.5 / 15 cm" rows
 # were really ~2.6 / 5.6 cm ahead.
-CAMERA_TILT_DEG = 28.0
+# 12/04 final hardware (camera bracket), upright 640x480 preview of a straight
+# 2 cm strip with a cross strip, plus tape measurements:
+# - vanishing point of the strip edges at row 107-113 of 480 -> 11.3-11.8 deg
+#   (with the official VFOV 41.4 deg);
+# - cross strip near edge measured 8.9 cm ahead of the body, seen at row 279.4
+#   -> 12.1 deg (the vanishing-point tilt gives 9.2 cm instead);
+# - its near edge, measured 5.8 cm long, spans ~409 px -> 6.1 cm at 9.2 cm (ok);
+# - strip width over (row - horizon) = 0.82-0.84 = width / height -> 2.4 cm
+#   height with the 2.0 cm tape (2.5 cm measured);
+# - closest visible ground measured ~3.3 cm ahead of the lens (model: 4.0 cm).
+# 11.8 = between the two tilt estimates. (Earlier 12/04 mount: 3.5 deg.)
+# Cross strip near edge slope -1.2 deg: roll ~-1 deg or the strip not square,
+# not used by the line tracer.
+CAMERA_TILT_DEG = 11.8
 # Official camera VFOV (HFOV 53.5 deg). Assumes the 640x480 stream uses the
 # full sensor; was a 48 deg estimate before 12/03.
 CAMERA_VFOV_DEG = 41.4
 # Lens offset from the vehicle centre, positive to the right (12/03 measured:
-# 7.5 mm left of centre).
-CAMERA_X_CM = -0.75
+# 7.5 mm left of centre; 12/04 final hardware: 5 mm left of centre).
+CAMERA_X_CM = -0.5
 # [CALIB] Camera yaw: how many degrees the camera points to the RIGHT of the
 # car's straight-ahead direction (negative = to the left). Measure with the car
 # placed straight on a straight line and --dry --show: if "heading" is not 0
@@ -122,7 +151,11 @@ CAMERA_YAW_DEG = 0.0
 # Look-ahead distances from the lens. NEAR must stay beyond the closest visible
 # ground point (12/03 remounted: visible from 3.5 cm ahead of the lens).
 # 6.0 -> 4.5, 12/03: see the line closer to the car so it stays in view in sharp bends.
-NEAR_CM, FAR_CM = 4.5, 15.0
+# 4.5 -> 6.0, 12/04: with the 3.5 deg remount the closest visible ground point
+# is ~5.4 cm ahead of the lens, so 4.5 cm is outside the image.
+# 12/04 final mount (11.8 deg): ground visible from ~4.0 cm; 6 cm kept so the
+# bend tuning (CURVE_OUTSIDE_CM, near row sees about +/-3.2 cm) still applies.
+NEAR_CM, FAR_CM = 6.0, 15.0
 ERROR_SCALE_CM = 5.0             # controller's lateral error unit
 SAT_MAX = 90
 # Tape/floor split: Otsu threshold, accepted only if the mean of the bright
@@ -145,7 +178,7 @@ STOP_ROW = 0.95                 # backup stop: bottom edge of a red/green area i
 # (12/03). Stop when the visible end of the line is this close to the lens.
 # 12/03 run: floor reflections of the light were taken as the line and made
 # red_bot reach the bottom of the image only right at the light.
-# [CALIB] Must be more than NEAR_CM + PARTIAL_MIN_CM (6.5 cm) and at most FAR_CM.
+# [CALIB] Must be more than NEAR_CM + PARTIAL_MIN_CM (8 cm) and at most FAR_CM.
 # The car coasts a little after stopping (not measured yet); the body front
 # is at the lens since the 12/03 remount, so check where it really stops.
 # 12/03: 10 -> 11 cm, stop about 1 cm earlier for safety (light region).
@@ -210,6 +243,21 @@ SONAR_MAX_AGE_S = 0.15
 LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
 LIGHT_CONFIRM = 2
 STOP_SETTLE_S = 0.30
+# Safer GO (12/04). Since the near-level remount the camera sees the whole
+# room, and any green thing in it (chair, shirt, door sign) used to count as
+# the green light. Now, at the final stop, green only starts the car if
+#   1. red is not seen in the same frame (as before),
+#   2. it is new: not where green was already seen while the light was red
+#      (that is background), and
+#   3. it is where red was seen (red pixels grown by GREEN_NEAR_PX) for
+#      GO_CONFIRM frames in a row, or, anywhere else, without a break for
+#      GREEN_ELSEWHERE_S (in case the green lamp sits further from the red one).
+GO_CONFIRM = 4                   # [CALIB] frames (~0.13 s at 30 fps)
+GREEN_NEAR_PX = 25               # [CALIB] processed-image px (320x240) around red pixels
+GREEN_ELSEWHERE_S = 1.0          # [CALIB] new green away from the red light: GO after this long
+GREEN_BG_OVERLAP = 0.5           # region counted as background above this overlap share
+_NEAR_KERNEL = np.ones((2 * GREEN_NEAR_PX + 1, 2 * GREEN_NEAR_PX + 1), np.uint8)
+_BG_KERNEL = np.ones((5, 5), np.uint8)
 TRACK_WIDTH_CM = 35.0
 
 # Measure horizontally with the car on level ground. Replace None with cm values.
@@ -248,21 +296,25 @@ def detect_light(small):
     green = (h >= 40) & (h <= 90) & bright
 
     def largest_region(mask):
-        count, _, stats, _ = cv2.connectedComponentsWithStats(
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
             mask.astype(np.uint8), connectivity=8)
         if count < 2:
-            return 0.0, -1.0
-        _, y, width, height, area = stats[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])]
+            return 0.0, -1.0, None
+        index = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+        _, y, width, height, area = stats[index]
         if width < 3 or height < 2:
-            return 0.0, -1.0
-        return area / mask.size, (y + height - 1) / (mask.shape[0] - 1)
+            return 0.0, -1.0, None
+        return area / mask.size, (y + height - 1) / (mask.shape[0] - 1), labels == index
 
-    red_area, red_bottom = largest_region(red)
-    green_area, green_bottom = largest_region(green)
+    red_area, red_bottom, _ = largest_region(red)
+    green_area, green_bottom, green_region = largest_region(green)
     return {
         "red": red_area, "green": green_area,
         "red_bot": red_bottom, "green_bot": green_bottom,
         "color_mask": (red | green).astype(np.uint8),
+        "red_mask": red.astype(np.uint8),        # all red pixels
+        "green_mask": green.astype(np.uint8),    # all green pixels
+        "green_region": green_region,            # largest green region (bool) or None
     }
 
 
@@ -463,11 +515,16 @@ class LostLineSearch:
             self.direction = 0.0
         self.lost_at = None
 
-    def steer(self, now):
-        """Steering to search with, or None to stop."""
+    def steer(self, now, line_near=False):
+        """Steering to search with, or None to stop.
+
+        line_near: the line is visible again but not usable yet (cut by the
+        image side); the search then continues up to LOST_MAX_S.
+        """
         if self.lost_at is None:
             self.lost_at = now
-        if self.direction == 0.0 or now - self.lost_at >= self.turn_s:
+        limit = max(self.turn_s, LOST_MAX_S) if line_near else self.turn_s
+        if self.direction == 0.0 or now - self.lost_at >= limit:
             self.direction = 0.0         # give up until the line is seen again
             return None
         return self.direction
@@ -674,6 +731,14 @@ class FinishAlignment:
         self.since = 0.0
         self.red_ready = self.green_ready = self.green_seen = self.aligned = 0
         self.end_ready = self.bad = 0
+        # Safer GO (see GO_CONFIRM): where red was seen, and where green was
+        # already seen while red was on (background), both in processed px.
+        self.red_zone = self.green_bg = None
+        self.zone_stopped = False
+        self.zone_reset = False
+        self.go_frames = 0
+        self.green_far_since = None
+        self.go_why = ""
         self.rear_error = self.clearance = None
         self.tries = self.no_wall = 0
         self.back_s = 0.0
@@ -726,6 +791,47 @@ class FinishAlignment:
         # Reversing: steer towards the side the rear axle should move to.
         return CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
 
+    def _light_zones(self, now, light, red_seen, green_seen):
+        """Remember where the red light is and which green is background; count GO frames."""
+        stopped = self.state == "WAIT_GREEN"
+        if stopped != self.zone_stopped:
+            # Entered (or left) the final stop: the next red starts a new zone
+            # (until then the zone from the approach is kept).
+            self.zone_stopped, self.zone_reset = stopped, True
+            self.green_bg = None
+        red_mask = light.get("red_mask")
+        if red_seen and red_mask is not None:
+            grown = cv2.dilate(red_mask, _NEAR_KERNEL) > 0
+            if stopped and not self.zone_reset and self.red_zone is not None:
+                self.red_zone |= grown          # car stands still: collect every red frame
+            else:
+                self.red_zone = grown           # moving: only the latest position counts
+            self.zone_reset = False
+            green_mask = light.get("green_mask")
+            if stopped and green_mask is not None and green_mask.any():
+                seen = cv2.dilate(green_mask, _BG_KERNEL) > 0
+                self.green_bg = seen if self.green_bg is None else (self.green_bg | seen)
+
+        region = light.get("green_region")
+        new = near = False
+        if stopped and green_seen and region is not None:
+            size = int(region.sum())
+            new = size > 0 and (self.green_bg is None
+                                or (region & self.green_bg).sum() <= GREEN_BG_OVERLAP * size)
+            near = new and self.red_zone is not None and bool((region & self.red_zone).any())
+            if not new and self.go_why != "background":
+                print(f"[{now:5.2f}s] green ignored: it was there while the light was red")
+                self.go_why = "background"
+        self.go_frames = self.go_frames + 1 if near else 0
+        if new and not near:
+            self.green_far_since = self.green_far_since if self.green_far_since is not None else now
+        else:
+            self.green_far_since = None
+        if near:
+            self.go_why = f"new green where the red light was, {self.go_frames} frames"
+        elif new:
+            self.go_why = f"new green away from the red light for {now - self.green_far_since:.2f} s"
+
     def _final(self, now):
         """Final stop decided: drive the extra distance first, then settle."""
         if FINAL_ADVANCE_S > 0:
@@ -743,6 +849,7 @@ class FinishAlignment:
         self.red_ready = self.red_ready + 1 if red_seen and light["red_bot"] >= args.stop_row else 0
         self.green_ready = self.green_ready + 1 if green_seen and light["green_bot"] >= args.stop_row else 0
         self.green_seen = self.green_seen + 1 if green_seen else 0
+        self._light_zones(now, light, red_seen, green_seen)
         end = line.get("end_cm") if line["found"] else None
         self.end_ready = self.end_ready + 1 if end is not None and end <= args.stop_end_cm else 0
 
@@ -889,7 +996,10 @@ class FinishAlignment:
             return float(np.clip(steer, -REVERSE_STEER_LIMIT, REVERSE_STEER_LIMIT)), -args.reverse_pwm
 
         if self.state == "WAIT_GREEN":
-            if self.green_seen >= LIGHT_CONFIRM and now - self.since >= STOP_SETTLE_S:
+            go = self.go_frames >= GO_CONFIRM or (
+                self.green_far_since is not None and now - self.green_far_since >= GREEN_ELSEWHERE_S)
+            if go and now - self.since >= STOP_SETTLE_S:
+                print(f"[{now:5.2f}s] GO: {self.go_why}")
                 self.state, self.since = "GO", now
             else:
                 return 0.0, 0.0
@@ -911,6 +1021,8 @@ def main(argv=None, on_green=None):
     ap.add_argument("--images", help="offline test on an image folder instead of the camera (implies --dry)")
     ap.add_argument("--show", action="store_true", help="show a debug window (slows the loop)")
     ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
+    ap.add_argument("--save-raw", action="store_true",
+                    help="with --save-every, also save the unannotated frame as <frame>_raw.jpg")
     light_mode = ap.add_mutually_exclusive_group()
     light_mode.add_argument("--light", dest="light", action="store_true",
                             help="enable the traffic-light stop and finish alignment (default)")
@@ -1148,7 +1260,8 @@ def main(argv=None, on_green=None):
                 steer, speed = hold_steer, SPEED_CURVE   # brief dropout: keep going
             else:
                 ctrl.reset()
-                search_steer = search.steer(now)
+                search_steer = search.steer(
+                    now, line_near=line.get("why", "").startswith("cut by image side"))
                 if search_steer is None:
                     steer, speed = 0.0, 0.0
                 else:
@@ -1207,6 +1320,8 @@ def main(argv=None, on_green=None):
                 vis = annotate(small, line, light, view, state, steer, angle, speed)
                 name = Path(src.name).stem if offline else f"{frame_i:05d}"
                 cv2.imwrite(str(run_dir / f"{name}.jpg"), vis)
+                if args.save_raw:
+                    cv2.imwrite(str(run_dir / f"{name}_raw.jpg"), small)
             if args.show:
                 cv2.imshow("line_tracing", annotate(small, line, light, view, state, steer, angle, speed))
                 if cv2.waitKey(1) & 0xFF == ord("q"):
