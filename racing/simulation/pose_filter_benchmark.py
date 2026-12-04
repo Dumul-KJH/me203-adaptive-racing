@@ -16,11 +16,13 @@ from racing.simulation.pose_filter import PoseFilter, Mount, wrap
 from racing.simulation.geometry import world, ray_hit
 
 
-def benchmark(case="nominal", seed=42, count=64):
-    if case not in ("nominal","dropout","reassembled"):
+def benchmark(case="nominal", seed=42, count=64, ensemble=False):
+    if case not in ("nominal","dropout","reassembled","unmodeled_lengths"):
         raise ValueError("unknown synthetic case")
     dims=Dimensions()
     truth_dims=replace(dims,radius=.40,width=.42) if case=="reassembled" else dims
+    if case=="unmodeled_lengths":
+        truth_dims=replace(dims,top=.819,bottom=1.50,long_side=3.21,width=.435)
     track=simulator_track(dims)
     truth_track=simulator_track(truth_dims)
     # Mount positions from repository field measurements; not independently
@@ -30,7 +32,11 @@ def benchmark(case="nominal", seed=42, count=64):
             "right":Mount(.18,-.075,-math.pi/2)}
     truth=(dims.top,-.03,0.)
     start=(truth[0]-.025,truth[1]+.015,.03)
-    pf=PoseFilter(track,mounts,start,count=count,seed=seed)
+    if ensemble:
+        from racing.simulation.map_ensemble import MapEnsemble
+        pf=MapEnsemble(mounts,start,count=count,seed=seed,dimensions=dims)
+    else:
+        pf=PoseFilter(track,mounts,start,count=count,seed=seed)
     rng=random.Random(seed+101)
     dead=start
     speed=.30
@@ -67,7 +73,7 @@ def benchmark(case="nominal", seed=42, count=64):
             nominal_errors.append(error)
         if case=="dropout" and .84<=now<=1.40:
             assert not report["nominal_hypothesis"]
-    return dict(case=case,seed=seed,count=count,ticks=steps+1,
+    return dict(case=case,seed=seed,count=count,ensemble=ensemble,ticks=steps+1,
                 rmse_m=math.sqrt(sum(e*e for e in errors)/len(errors)),
                 dead_reckoning_rmse_m=math.sqrt(sum(e*e for e in dead_errors)/len(errors)),
                 final_error_m=errors[-1],max_error_m=max(errors),
@@ -82,9 +88,10 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--particles",type=int,default=64)
     ap.add_argument("--seed",type=int,default=42)
+    ap.add_argument("--ensemble",action="store_true")
     args=ap.parse_args()
-    for case in ("nominal","dropout","reassembled"):
-        print(json.dumps(benchmark(case,args.seed,args.particles),allow_nan=False),flush=True)
+    for case in ("nominal","dropout","reassembled","unmodeled_lengths"):
+        print(json.dumps(benchmark(case,args.seed,args.particles,ensemble=args.ensemble),allow_nan=False),flush=True)
 
 
 if __name__=="__main__":
