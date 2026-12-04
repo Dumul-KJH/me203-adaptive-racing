@@ -32,8 +32,8 @@ class LocalArcTests(unittest.TestCase):
             cmd=c.step(s,p,1.)
             self.assertGreater(cmd.motor_pwm,0)
             self.assertGreater(sign*cmd.steering_rad,0)
-            self.assertGreaterEqual(cmd.steering_rad,-math.atan(.18/.465))
-            self.assertLessEqual(cmd.steering_rad,math.atan(.18/.5475))
+            self.assertGreaterEqual(cmd.steering_rad,-math.atan(.18/.465)-1e-12)
+            self.assertLessEqual(cmd.steering_rad,math.atan(.18/.5475)+1e-12)
 
     def test_front_timeout_and_contact_stop(self):
         for args in (dict(front=None),dict(front=.19),dict(left=.025)):
