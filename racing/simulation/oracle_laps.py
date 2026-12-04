@@ -45,6 +45,32 @@ def speed_envelope(curvatures, distances, vmax, lateral_accel, accel, decel):
     return [math.sqrt(v) for v in v2]
 
 
+def guarded_step(speed, steer, request, target, dt, lateral_accel, accel, decel, steer_rate):
+    """Limit curvature at current speed, then choose a reachable next speed.
+
+    Applies to a kinematic model with piecewise constant steering and linear
+    speed. No instantaneous braking; infeasible prior state raises ValueError.
+    """
+    if not all(math.isfinite(v) for v in (speed,steer,request,target,dt,lateral_accel,accel,decel,steer_rate)) or min(speed,target)<0 or min(dt,lateral_accel,accel,decel,steer_rate)<=0 or max(abs(steer),abs(request))>=math.pi/2:
+        raise ValueError('invalid guarded step')
+    slew=steer_rate*dt
+    reachable_speed=max(0.,speed-decel*dt)
+    # Prior speed is the peak if slowing. A newly requested turn cannot rely
+    # on braking which has not yet happened.
+    angle_cap=math.atan(.18*lateral_accel/max(speed**2,1e-12))
+    low=max(steer-slew,-angle_cap)
+    high=min(steer+slew,angle_cap)
+    if low>high+1e-10:
+        raise ValueError('prior steering and speed infeasible')
+    applied=max(low,min(high,request))
+    curvature=abs(math.tan(applied)/.18)
+    cap=math.sqrt(lateral_accel/max(curvature,1e-12))
+    speed_next=min(speed+accel*dt,max(reachable_speed,min(target,cap)))
+    if max(speed,speed_next)**2*curvature>lateral_accel+1e-9:
+        raise ValueError('infeasible lateral limit')
+    return applied,speed_next
+
+
 def reference(d, offsets, step=.01):
     import numpy as np
     from scipy.interpolate import CubicSpline
@@ -62,7 +88,7 @@ def reference(d, offsets, step=.01):
 
 
 def simulate(d, offsets, vmax=.317, lateral_accel=.6, accel=.6, decel=.6,
-             steer_rate=1.5, laps=3, dt=.02, initial_lateral=0., initial_yaw=0., truth=None):
+             steer_rate=1.5, laps=3, dt=.02, initial_lateral=0., initial_yaw=0., truth=None, guarded=False, reserve=.80):
     """Oracle feedback, finite acceleration and servo slew, ideal constant-width corridor.
 
     Five disks cover the rectangular footprint. Nearest sampled centre distance
@@ -74,11 +100,13 @@ def simulate(d, offsets, vmax=.317, lateral_accel=.6, accel=.6, decel=.6,
     if not 1<=laps<=3 or not .005<=dt<=.04 or not all(math.isfinite(v) and v>0 for v in
             (vmax,lateral_accel,accel,decel,steer_rate)) or vmax>2.5:
         raise ValueError('invalid simulation settings')
+    if not math.isfinite(reserve) or not 0<reserve<=1:
+        raise ValueError('invalid lateral reserve')
     truth=d if truth is None else truth
     path,yaws,k=reference(d,offsets)
     n=len(path); ds=np.linalg.norm(np.roll(path,-1,axis=0)-path,axis=1)
     cumulative=np.r_[0.,np.cumsum(ds)]; total=float(cumulative[-1])
-    speeds=speed_envelope(k.tolist(),ds.tolist(),vmax,lateral_accel,accel,decel)
+    speeds=speed_envelope(k.tolist(),ds.tolist(),vmax,lateral_accel*(reserve if guarded else 1.),accel,decel)
     tree=cKDTree(np.array([p[:2] for p in samples(truth,.005)]))
     disks=-.04+(np.arange(5)+.5)*.31/5
     disk_radius=math.hypot(.031,.075)
@@ -102,6 +130,7 @@ def simulate(d, offsets, vmax=.317, lateral_accel=.6, accel=.6, decel=.6,
           float(path[0,1]+math.cos(yaws[0])*initial_lateral),float(yaws[0]+initial_yaw))
     speed=0.; steer=0.; idx=0; time=0.; lap_times=[]; progress=0.
     minimum=gap(pose); previous_gap=minimum; max_error=0.; max_speed=0.; max_lat_accel=0.; reason='time_limit'
+    lateral_guard_ticks=0
     limit=math.ceil((laps*total/max(.05,min(speeds))*2+10)/dt)
     if minimum<=0:reason='initial_margin_violation'; limit=0
     for _ in range(limit):
@@ -113,9 +142,17 @@ def simulate(d, offsets, vmax=.317, lateral_accel=.6, accel=.6, decel=.6,
             lap_times.append(time)
         if len(lap_times)==laps:reason='completed';break
         request=steering_request(float(k[i]),lateral,h-pose[2])
-        steer+=max(-steer_rate*dt,min(steer_rate*dt,request-steer))
         target=speeds[i]
-        speed_next=speed+max(-decel*dt,min(accel*dt,target-speed))
+        nominal_steer=steer+max(-steer_rate*dt,min(steer_rate*dt,request-steer))
+        nominal_speed=speed+max(-decel*dt,min(accel*dt,target-speed))
+        if guarded:
+            try:
+                steer,speed_next=guarded_step(speed,steer,request,target,dt,lateral_accel,accel,decel,steer_rate)
+            except ValueError:
+                reason='dynamic_limit_infeasible';break
+            lateral_guard_ticks+=int(abs(steer-nominal_steer)>1e-9 or abs(speed_next-nominal_speed)>1e-9)
+        else:
+            steer,speed_next=nominal_steer,nominal_speed
         travel=(speed+speed_next)*dt/2; curvature=math.tan(steer)/.18
         next_pose=advance(pose,travel,curvature)
         next_gap=gap(next_pose)
@@ -131,6 +168,9 @@ def simulate(d, offsets, vmax=.317, lateral_accel=.6, accel=.6, decel=.6,
                 speed_cap_mps=vmax,lateral_accel_assumed=lateral_accel,accel_assumed=accel,
                 decel_assumed=decel,steer_rate_assumed=steer_rate,initial_lateral_m=initial_lateral,
                 initial_yaw_rad=initial_yaw,truth_dimensions=asdict(truth),
+                guarded=guarded,planning_reserve=reserve if guarded else 1.,
+                lateral_guard_ticks=lateral_guard_ticks,
+                lateral_limit_met=max_lat_accel<=lateral_accel+1e-9,
                 exact_pose=True,usable_for_control=False)
 
 
