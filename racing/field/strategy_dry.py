@@ -9,6 +9,8 @@ import argparse
 from dataclasses import asdict
 import hashlib
 import json
+import math
+from collections import Counter
 from pathlib import Path
 
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -30,9 +32,28 @@ class DryEvaluator:
         self.baseline=SupervisedController(CameraRequired(fusion),safety)
         self.terminals={}
         self.steps=0
+        self.compute_ms=[]
+        self.intervals=[]
+        self.last_at=None
+        self.usable=0
+        self.mode_counts=Counter()
+        self.different=0
+        self.dropped=0
+
+    def summary(self):
+        def p95(values):
+            if not values:return None
+            return sorted(values)[math.ceil(.95*len(values))-1]
+        return dict(steps=self.steps, camera_usable_rate=self.usable/max(1,self.steps),
+                    compute_ms_p95=p95(self.compute_ms), loop_ms_p95=p95(self.intervals),
+                    steering_difference_ticks=self.different, rows_dropped=self.dropped,
+                    modes=dict(self.mode_counts), terminals=dict(self.terminals))
 
     def step(self,sensors,track,now):
         self.steps+=1
+        if self.last_at is not None:self.intervals.append((now-self.last_at)*1000)
+        self.last_at=now
+        if track.fresh(now,self.inner.p.camera.max_age_s) and track.confidence>=self.inner.p.camera.min_confidence:self.usable+=1
         self.inner.observe_raw(sensors,now)
         result={}
         for name,controller in (("baseline",self.baseline),("integrated",self.strategy)):
@@ -47,6 +68,9 @@ class DryEvaluator:
             else:
                 result[name]=dict(motor_pwm=proposal.motor_pwm,steering_rad=proposal.steering_rad,
                                   mode=controller.debug.mode)
+        self.mode_counts[result["integrated"].get("mode","SHADOW_TERMINAL")]+=1
+        a,b=result["baseline"]["steering_rad"],result["integrated"]["steering_rad"]
+        self.different+=int(a is not None and b is not None and abs(a-b)>.05)
         # Never feed proposed PWM back as motion in a stationary run.
         self.inner.record_applied(now,0.,0.)
         return dict(step=self.steps,now_s=now,**result,strategy=self.inner.report(),
@@ -68,13 +92,27 @@ def collect(hw,rec,evaluator,guidance,seconds):
         track=guidance(clock(),sensors)
         now=clock()
         result=evaluator.step(sensors,track,now)
+        compute_ms=(clock()-now)*1000
+        evaluator.compute_ms.append(compute_ms)
         r=result["integrated"]
-        rec.log("control",controller="strategy_shadow",step=i+1,now_s=repr(now),
+        logged=rec.log("control",controller="strategy_shadow",step=i+1,now_s=repr(now),
                 mode=r.get("mode","SHADOW_TERMINAL"),stop_reason=r.get("terminal",""),
                 motor_pwm=repr(r["motor_pwm"]),steering_rad="" if r["steering_rad"] is None else repr(r["steering_rad"]),
-                detail=json.dumps(result,allow_nan=False),**sensor_columns(sensors),**track_columns(track))
+                compute_ms=round(compute_ms,4),detail=json.dumps(result,allow_nan=False),**sensor_columns(sensors),**track_columns(track))
+        if logged is False:evaluator.dropped+=1
         i+=1
     return i
+
+
+def dry_pass(end):
+    # A sensor/compute health gate, never permission to move.
+    d=end.get("diagnostics",{})
+    return (end.get("reason")=="completed" and d.get("steps",0)>=10
+            and d.get("camera_usable_rate",0)>=.9 and d.get("compute_ms_p95") is not None
+            and d.get("compute_ms_p95")<=50 and d.get("loop_ms_p95") is not None
+            and d.get("loop_ms_p95")<=250 and d.get("rows_dropped") == 0
+            and d.get("steering_difference_ticks")==0 and not end.get("terminals")
+            and end.get("camera",{}).get("thread_finished") and not end.get("camera",{}).get("error"))
 
 
 def main(argv=None):
@@ -126,7 +164,7 @@ def main(argv=None):
         if not worker.ready.wait(timeout=5.) or worker.error:
             raise RuntimeError("camera worker not ready")
         end.update(reason="completed",steps=collect(hw,rec,evaluator,guidance,args.seconds),
-                   terminals=evaluator.terminals,guidance=guidance.summary())
+                   terminals=evaluator.terminals,guidance=guidance.summary(),diagnostics=evaluator.summary())
     except KeyboardInterrupt:
         end["reason"]="ctrl-c"
     except Exception as exc:
@@ -145,7 +183,7 @@ def main(argv=None):
                         print("log:",run)
                         print(json.dumps(end,allow_nan=False))
                 finally:lock.release()
-    return 0 if end["reason"]=="completed" and end.get("steps",0)>0 and not end.get("terminals") and end.get("camera",{}).get("thread_finished") and not end.get("camera",{}).get("error") else 2
+    return 0 if dry_pass(end) else 2
 
 
 if __name__=="__main__":
