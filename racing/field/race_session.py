@@ -22,9 +22,10 @@ from racing.field.supervisor import SupervisedController, SupervisorStop
 class CommandAdapter:
     """ControlCommand -> (Car.steer, duty %) like run_course.to_car_command, per side, logged."""
 
-    def __init__(self, steering_map, hw, recorder, full_lock_at_max: bool = True):
+    def __init__(self, steering_map, hw, recorder, full_lock_at_max: bool = True, mapped_observer=None):
         self.map, self.hw, self.rec, self.full_lock = steering_map, hw, recorder, full_lock_at_max
         self.calls = 0
+        self.mapped_observer = mapped_observer
 
     def __call__(self, cmd, max_steering_rad, hw=None):
         hw = hw or self.hw
@@ -47,6 +48,8 @@ class CommandAdapter:
                      duty_requested=round(requested, 2), duty_applied=round(duty, 2),
                      duty_floor_raised=int(0 < requested < hw.min_moving_duty),
                      duty_capped=int(requested > hw.max_duty))
+        if self.mapped_observer is not None:
+            self.mapped_observer(self.rec.clock(), duty, wheel)
         return car_steer, duty
 
 
@@ -150,11 +153,17 @@ class CameraGuidance:
 
 def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float,
              camera_factory: Optional[Callable] = None, echo=print, full_lock_at_max: bool = True,
-             perception=None) -> dict:
+             perception=None, strategy_shadow=False) -> dict:
     """Run B's race() once with the supervisor; returns how it ended. Motor 0 on every exit."""
     from racing.fusion import run_course as rc
     from racing.fusion.controller import FusionController
     clock = hardware.clock
+    shadow = None
+    if strategy_shadow:
+        if perception is None or resolved.profile.name != "slow-08" or resolved.hw.max_duty > 30:
+            raise ValueError("strategy shadow requires camera guidance and measured slow-08 <=30%")
+        from racing.field.strategy_shadow import StrategyShadow
+        shadow = StrategyShadow(resolved.fusion, resolved.supervisor, rec, dry)
     controller_cls = recording_controller_class(SupervisedController, rec, "supervised", clock)
     if perception is not None and not dry:
         class RequiredCameraController(controller_cls):
@@ -164,8 +173,20 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     raise SupervisorStop("CAMERA_GUIDANCE_UNUSABLE")
                 return command
         controller_cls = RequiredCameraController
+    if shadow is not None:
+        class ObservedController(controller_cls):
+            def reset(self):
+                super().reset()
+                shadow.reset()
+
+            def step(self, sensors, track, now_s):
+                baseline = super().step(sensors, track, now_s)
+                shadow.compare(sensors, track, now_s, baseline)
+                return baseline
+        controller_cls = ObservedController
     controller = controller_cls(FusionController(resolved.fusion), resolved.supervisor)
-    adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max)
+    adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max,
+                             mapped_observer=shadow.mapped if shadow is not None else None)
     sonar = hardware.sonar if isinstance(hardware.sonar, RecordingSonar) else RecordingSonar(hardware.sonar, rec)
     camera = CameraLogger(camera_factory, rec, clock) if camera_factory is not None else None
     if perception is not None and camera is None:
@@ -208,5 +229,7 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                 echo("Camera guidance: " + str(end["camera_guidance"]))
             end["supervisor_counts"] = dict(controller.counts)
             end["commands"] = adapter.calls
+            if shadow is not None:
+                end["strategy_shadow"] = shadow.summary()
             rec.event("race_end", end)
     return end
