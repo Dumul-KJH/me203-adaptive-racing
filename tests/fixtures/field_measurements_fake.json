@@ -108,9 +108,9 @@
   },
   "camera": {
     "lens_x_m": 0.21,
-    "lens_y_m": 0.0075,
-    "height_m": 0.024,
-    "tilt_deg": 28.0,
+    "lens_y_m": 0.005,
+    "height_m": 0.025,
+    "tilt_deg": 11.8,
     "vfov_deg": 41.4,
     "fps": null,
     "capture_ms_p95": null
