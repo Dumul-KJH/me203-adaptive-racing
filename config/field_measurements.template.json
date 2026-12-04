@@ -66,9 +66,9 @@
 
   "camera": {
     "lens_x_m": 0.21,
-    "lens_y_m": null,
-    "height_m": 0.024,
-    "tilt_deg": 28.0,
+    "lens_y_m": 0.005,
+    "height_m": 0.025,
+    "tilt_deg": 11.8,
     "vfov_deg": 41.4,
     "fps": null,
     "capture_ms_p95": null
@@ -99,11 +99,11 @@
     "ultrasonic.right": "derived: same as left, mirrored; VERIFY",
     "ultrasonic.front": "derived: body front + 51 mm (fusion params front_sensor_ahead_of_front_m); VERIFY face position from rear axle",
     "ultrasonic.min_range_m": "code default HardwareParams.min_range_m",
-    "camera.lens_x_m": "derived: line code 12/03 LENS_TO_REAR_AXLE_CM 21 = 12/02 tape 24 cm - 3 cm (camera moved back onto the body front); VERIFY with tape",
-    "camera.lens_y_m": "UNCONFIRMED. Racing sign: + = LEFT (m). Line code CAMERA_X_CM uses + = RIGHT (cm): lens_y_m = -CAMERA_X_CM / 100. Line code 12/03 says 7.5 mm left (CAMERA_X_CM -0.75 -> +0.0075); user reported 4.5 mm off-centre, side not confirmed. Measure the side and value, B updates CAMERA_X_CM, then set this",
-    "camera.height_m": "line code 12/03 CAMERA_HEIGHT_CM 2.4 after the remount (floor to lens centre); VERIFY",
-    "camera.tilt_deg": "estimate: line code 12/03 CAMERA_TILT_DEG 28 fitted from the tape width in dry-run images (not a direct angle measurement); VERIFY",
-    "camera.vfov_deg": "spec: line code CAMERA_VFOV_DEG 41.4 (official camera VFOV, assumes the 640x480 stream uses the full sensor); VERIFY with floor marks",
+    "camera.lens_x_m": "derived: B final-bracket line code dd45316 LENS_TO_REAR_AXLE_CM=21 (retained 12/03 datum); verify final lens horizontal position if bracket geometry changed",
+    "camera.lens_y_m": "measured 12/04 final hardware in B dd45316 CAMERA_X_CM=-0.5 cm (left 5 mm); racing +y left, therefore +0.005 m",
+    "camera.height_m": "measured 12/04 final hardware B dd45316: deck 67 mm above floor, lens 42 mm below deck; CAMERA_HEIGHT_CM=2.5",
+    "camera.tilt_deg": "calibrated estimate 12/04 B dd45316: 11.8 deg down from vanishing-point and cross-strip distance fits, not direct angle measurement",
+    "camera.vfov_deg": "spec: B dd45316 CAMERA_VFOV_DEG=41.4; assumes full sensor 4:3 stream; verify effective FOV in actual images",
     "track.width_m": "preliminary 0.45 m; re-measure",
     "track.width_min_m": "expected range; re-measure",
     "track.width_max_m": "expected range; re-measure"
