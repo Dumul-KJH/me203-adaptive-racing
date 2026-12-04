@@ -1,7 +1,7 @@
 {
   "schema": "me203-field-measurements/1",
-  "measured_on": "2026-12-03 (steering only; everything else still to measure)",
-  "measured_by": "team (B: circle tests 12/03)",
+  "measured_on": "2026-12-03 steering; 2026-12-04 final camera calibration",
+  "measured_by": "team (B: 12/03 circle tests; 12/04 final camera bracket calibration)",
   "track_id": null,
   "battery_v_start": null,
   "notes": "Field measurement file used by racing.field.experiment (it backs this file up before every update). Units: m, s, deg, duty %. null = not measured. checks are set only after the operator confirms them in the experiment session. Circle tests: rear_axle_radius_m = measured diameter / 2.",
@@ -153,14 +153,14 @@
     }
   },
   "camera": {
-    "lens_x_m": null,
-    "lens_y_m": null,
-    "height_m": null,
-    "tilt_deg": null,
+    "lens_x_m": 0.21,
+    "lens_y_m": 0.005,
+    "height_m": 0.025,
+    "tilt_deg": 11.8,
     "vfov_deg": 41.4,
     "fps": null,
     "capture_ms_p95": null,
-    "mount": "new bracket being fitted 12/03: position, height, tilt and offset NOT final; racing does not use the camera"
+    "mount": "12/04 final bracket per B dd45316. Yaw 0 assumed; roll not validated. Actual FPS and latency unknown. Experiment runner remains ultrasonic-only; validate perception before camera control."
   },
   "track": {
     "width_m": 0.45,
@@ -186,11 +186,11 @@
     "ultrasonic.right": "derived: same as left, mirrored; VERIFY",
     "ultrasonic.front": "derived: body front + 51 mm (fusion params front_sensor_ahead_of_front_m); VERIFY face position from rear axle",
     "ultrasonic.min_range_m": "code default HardwareParams.min_range_m",
-    "camera.lens_x_m": "pending: camera remounted on a new bracket (12/03), measure after mounting",
-    "camera.lens_y_m": "pending: camera remounted on a new bracket (12/03), measure after mounting",
-    "camera.height_m": "pending: camera remounted on a new bracket (12/03), measure after mounting",
-    "camera.tilt_deg": "pending: camera remounted on a new bracket (12/03), measure after mounting",
-    "camera.vfov_deg": "spec: line code CAMERA_VFOV_DEG 41.4 (official camera VFOV, assumes the 640x480 stream uses the full sensor); VERIFY with floor marks",
+    "camera.lens_x_m": "derived: B final-bracket line code dd45316 LENS_TO_REAR_AXLE_CM=21 (retained 12/03 datum); verify final lens horizontal position if bracket geometry changed",
+    "camera.lens_y_m": "measured 12/04 final hardware in B dd45316 CAMERA_X_CM=-0.5 cm (left 5 mm); racing +y left, therefore +0.005 m",
+    "camera.height_m": "measured 12/04 final hardware B dd45316: deck 67 mm above floor, lens 42 mm below deck; CAMERA_HEIGHT_CM=2.5",
+    "camera.tilt_deg": "calibrated estimate 12/04 B dd45316: 11.8 deg down from vanishing-point and cross-strip distance fits, not direct angle measurement",
+    "camera.vfov_deg": "spec: B dd45316 CAMERA_VFOV_DEG=41.4; assumes full sensor 4:3 stream; verify effective FOV in actual images",
     "track.width_m": "preliminary 0.45 m; re-measure",
     "track.width_min_m": "expected range; re-measure",
     "track.width_max_m": "expected range; re-measure",
