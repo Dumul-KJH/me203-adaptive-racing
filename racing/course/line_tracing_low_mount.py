@@ -259,6 +259,24 @@ CENTER_PAUSE_S = 0.25
 # and the heading jumped from -15 to +10 deg (same log), which reversed the
 # reverse steering.
 CENTER_PSI_MIN_END_CM = 12.0
+# Re-approach (12/04, log 78ff40da + video + ruler). The heading-first
+# reverse straightened the car (~25 deg -> ~5 deg), but the left side touched
+# the short wall (right gap 16.5 cm): a car that is straightened in place ends
+# up where its rear axle was, and the rear axle arrives ~21*sin(25 deg) = 9 cm
+# inside (left of) the line after the left bend. The forward move then could
+# not see the line (camera ~7 cm off, near row only ~+-3.3 cm wide).
+# So after the heading-first reverse, keep reversing straight, then follow the
+# line again (normal line controller) over the straight so the rear axle
+# trails in behind the camera, and arrive again. Space behind the stop is free
+# (user, 12/04).
+REAPPROACH = True
+REAPPROACH_BACK_S = 0.30          # [CALIB] straight reverse after the heading-first reverse (estimate: ~10-15 cm more)
+REAPPROACH_KICK_S = 0.30          # first part of the re-approach at CENTER_PWM (30 % may not start from rest)
+REAPPROACH_SEEK_STEER = 0.3       # [CALIB] line not visible yet: turn this much towards where it was
+REAPPROACH_LOST_MAX_S = 0.6       # line not found this long in the re-approach: stop (final)
+REAPPROACH_TRIES = 2              # [CALIB] re-approaches at most
+REAPPROACH_TOL_CM = 2.0           # [CALIB] good enough: rear axle within this of the line ...
+REAPPROACH_HEADING_TOL_DEG = 6.0  # ... and the heading within this
 # [CALIB] Extra forward drive after the final stop decision (the car is still
 # moving then). 12/03: the car stopped a little short of the light; 3-5 cm
 # more was wanted. 0.12 s at ~33 cm/s is about 4 cm. 0 turns it off.
@@ -774,6 +792,8 @@ class FinishAlignment:
         self.psi = 0.0                   # last camera heading (rad)
         self.centre_rear = None          # corridor (or line) centre at the rear axle, cm, + = right
         self.has_sonar = False
+        self.seek_dir = 0.0              # re-approach: side the line is on (+1 = right)
+        self.reap_lost = None            # re-approach: time the line was lost
 
     def wants_sonar(self, line):
         return self.state.startswith("CENTER") or (
@@ -800,9 +820,27 @@ class FinishAlignment:
         return (self.centre_rear is not None and abs(self.centre_rear) <= CENTER_TOL_CM
                 and abs(math.degrees(self.psi)) <= CENTER_HEADING_TOL_DEG)
 
+    def _good_enough(self):
+        return (self.centre_rear is not None and abs(self.centre_rear) <= REAPPROACH_TOL_CM
+                and abs(math.degrees(self.psi)) <= REAPPROACH_HEADING_TOL_DEG)
+
     def _arrive(self, now):
         """At the line end: centre with another move, or stop for good."""
         self.end_ready = 0
+        if self.args.center and self.has_sonar and self.args.reapproach:
+            if not self._good_enough() and self.tries < REAPPROACH_TRIES:
+                self.tries += 1
+                self.state, self.since, self.no_wall = "CENTER_BACK", now, 0
+                # The line is on this side of the rear axle (+ = right): look
+                # for it there if it is out of view after reversing.
+                self.seek_dir = (math.copysign(1.0, self.centre_rear)
+                                 if self.centre_rear else 0.0)
+                print(f"[{now:5.2f}s] re-approach {self.tries}: rear offset "
+                      f"{self.centre_rear if self.centre_rear is not None else float('nan'):+.1f} cm, "
+                      f"heading {math.degrees(self.psi):+.1f} deg")
+            else:
+                self._final(now)
+            return
         if self.args.center and self.has_sonar and not self._centred() and self.tries < CENTER_TRIES:
             self.tries += 1
             self.state, self.since, self.no_wall = "CENTER_BACK", now, 0
@@ -909,10 +947,51 @@ class FinishAlignment:
                 self.back_s = elapsed
                 self.seen_fwd = False
                 self.last_end = self.creep_s = None
-                self.state, self.since, self.end_ready = "CENTER_FWD", now, 0
+                nxt = "CENTER_STRAIGHT" if args.reapproach else "CENTER_FWD"
+                self.state, self.since, self.end_ready = nxt, now, 0
+                if too_close:
+                    self.state = "CENTER_REST" if args.reapproach else nxt
             else:
                 steer = self._back_steer()
                 return float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), -args.reverse_pwm
+
+        if self.state == "CENTER_STRAIGHT":
+            # Keep reversing with straight wheels to get room for the re-approach.
+            too_close = sides is not None and any(
+                d is not None and d < CENTER_SIDE_MIN_CM for d in sides.values())
+            if now - self.since < args.reapproach_back_s and not too_close:
+                return 0.0, -args.reverse_pwm
+            print(f"[{now:5.2f}s] straight reverse done after {now - self.since:.2f} s"
+                  f"{' (wall too close)' if too_close else ''}")
+            self.state, self.since = "CENTER_REST", now
+
+        if self.state == "CENTER_REST":
+            if now - self.since < CENTER_PAUSE_S:
+                return 0.0, 0.0          # still rolling backwards: wheels straight
+            self.state, self.since, self.end_ready = "CENTER_REAPPROACH", now, 0
+            self.reap_lost = None
+
+        if self.state == "CENTER_REAPPROACH":
+            if self.end_ready >= LIGHT_CONFIRM:
+                self._arrive(now)
+            elif max(self.red_ready, self.green_ready) >= LIGHT_CONFIRM:
+                self._final(now)         # backup, as in FOLLOW
+            elif line["found"]:
+                self.reap_lost = None
+                # Normal line following (main loop); more power right after the start.
+                speed = CENTER_PWM if now - self.since < REAPPROACH_KICK_S else SPEED_CURVE
+                return None, speed
+            else:
+                if self.reap_lost is None:
+                    self.reap_lost = now
+                if now - self.reap_lost >= REAPPROACH_LOST_MAX_S:
+                    print(f"[{now:5.2f}s] re-approach: line not found for "
+                          f"{REAPPROACH_LOST_MAX_S:.1f} s, final stop here")
+                    self._final(now)
+                else:
+                    return self.seek_dir * REAPPROACH_SEEK_STEER, CENTER_PWM
+            if self.state == "CENTER_BACK":
+                return 0.0, 0.0          # another re-approach: starts with the pause
 
         if self.state == "CENTER_FWD":
             elapsed = now - self.since - CENTER_PAUSE_S
@@ -1090,6 +1169,15 @@ def main(argv=None, on_green=None):
     sonar_log.add_argument("--no-log-sonar", dest="log_sonar", action="store_false",
                            help="read the side ultrasonics only near the light, for centring")
     ap.set_defaults(log_sonar=LOG_SONAR)
+    reap = ap.add_mutually_exclusive_group()
+    reap.add_argument("--reapproach", dest="reapproach", action="store_true",
+                      help="centring: reverse (heading first, then straight) and follow the line "
+                           "to the end again (default)")
+    reap.add_argument("--no-reapproach", dest="reapproach", action="store_false",
+                      help="centring: the older short back-and-forth moves")
+    ap.set_defaults(reapproach=REAPPROACH)
+    ap.add_argument("--reapproach-back-s", type=float, default=REAPPROACH_BACK_S,
+                    help="straight reverse (s) after the heading-first reverse")
     ap.add_argument("--center-back-end-cm", type=float, default=CENTER_BACK_END_CM,
                     help="in a centring move, reverse until the line end is this far ahead of the lens")
     ap.add_argument("--track-width-cm", type=float, default=TRACK_WIDTH_CM)
@@ -1152,6 +1240,7 @@ def main(argv=None, on_green=None):
             or not 0 < args.light_min_frac < 1 or args.track_width_cm <= 0
             or args.lens_to_front_bumper_cm < 0 or not 0 < args.reverse_pwm <= 35
             or not 0 < args.reverse_max_s <= 2
+            or not (math.isfinite(args.reapproach_back_s) and 0 <= args.reapproach_back_s <= 1.0)
             or not (math.isfinite(args.center_back_end_cm)
                     and args.stop_end_cm < args.center_back_end_cm <= args.far_cm)
             or not (math.isfinite(args.stop_end_cm)
@@ -1274,6 +1363,10 @@ def main(argv=None, on_green=None):
                 log_f.flush()
                 on_green(car, dry)
                 break
+            follow_speed = None
+            if command is not None and command[0] is None:
+                # Finish logic asks for normal line following at this speed (re-approach).
+                follow_speed, command = command[1], None
             following = command is None and line["found"]
             if command is None and not line["found"] and lost_since is None:
                 lost_since, hold_steer = now, steer
@@ -1286,6 +1379,8 @@ def main(argv=None, on_green=None):
                 speed = speed_for(steer)
                 if line.get("end_cm") is not None:
                     speed = min(speed, SPEED_CURVE)     # line end in sight: approach slowly
+                if follow_speed is not None:
+                    speed = follow_speed
                 search.seen(line)
             elif lost_since is not None and now - lost_since < args.lost_hold_s:
                 steer, speed = hold_steer, SPEED_CURVE   # brief dropout: keep going
