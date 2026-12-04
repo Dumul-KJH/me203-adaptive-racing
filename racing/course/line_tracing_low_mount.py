@@ -103,7 +103,16 @@ CAMERA_HEIGHT_CM = 2.4           # floor to centre of lens (1.9 -> 2.4, camera r
 # 2.1 cm ahead of the lens, so either the camera tilted further or the lens
 # sits ~1.4 cm ahead of the body front. With 13.7 the "4.5 / 15 cm" rows
 # were really ~2.6 / 5.6 cm ahead.
-CAMERA_TILT_DEG = 28.0
+# 12/04 camera remounted, much closer to level: two upright 640x480 preview
+# images of a straight white strip (2.0 cm) with a cross strip. Vanishing
+# point of the strip edges at row ~195-207 (of 480) -> 2.9-4.1 deg, best fit
+# 3.65; the floor/wall edge (row ~206) is just below it. Strip width over
+# (row - horizon) = 0.81-0.88 = width / height, i.e. height 2.3-2.5 cm with
+# 2.0 cm tape, so CAMERA_HEIGHT_CM 2.4 still fits. Estimate; re-check with a
+# measured lens-to-cross-strip distance D: tilt = atan(2.4 / D) - angle of
+# that row below the image centre.
+# Roll (12/04, cross strip): -0.1 deg (within +/-0.5) -> treated as 0.
+CAMERA_TILT_DEG = 3.5
 # Official camera VFOV (HFOV 53.5 deg). Assumes the 640x480 stream uses the
 # full sensor; was a 48 deg estimate before 12/03.
 CAMERA_VFOV_DEG = 41.4
@@ -127,7 +136,9 @@ CAMERA_YAW_DEG = 0.0
 # Look-ahead distances from the lens. NEAR must stay beyond the closest visible
 # ground point (12/03 remounted: visible from 3.5 cm ahead of the lens).
 # 6.0 -> 4.5, 12/03: see the line closer to the car so it stays in view in sharp bends.
-NEAR_CM, FAR_CM = 4.5, 15.0
+# 4.5 -> 6.0, 12/04: with the 3.5 deg remount the closest visible ground point
+# is ~5.4 cm ahead of the lens, so 4.5 cm is outside the image.
+NEAR_CM, FAR_CM = 6.0, 15.0
 ERROR_SCALE_CM = 5.0             # controller's lateral error unit
 SAT_MAX = 90
 # Tape/floor split: Otsu threshold, accepted only if the mean of the bright
@@ -150,7 +161,7 @@ STOP_ROW = 0.95                 # backup stop: bottom edge of a red/green area i
 # (12/03). Stop when the visible end of the line is this close to the lens.
 # 12/03 run: floor reflections of the light were taken as the line and made
 # red_bot reach the bottom of the image only right at the light.
-# [CALIB] Must be more than NEAR_CM + PARTIAL_MIN_CM (6.5 cm) and at most FAR_CM.
+# [CALIB] Must be more than NEAR_CM + PARTIAL_MIN_CM (8 cm) and at most FAR_CM.
 # The car coasts a little after stopping (not measured yet); the body front
 # is at the lens since the 12/03 remount, so check where it really stops.
 # 12/03: 10 -> 11 cm, stop about 1 cm earlier for safety (light region).
