@@ -8,7 +8,7 @@ calls controller.step(), maps the command with ``to_car_command`` and drives
     * ``run_course.to_car_command`` is replaced by CommandAdapter: the per-side
       steering map and the profile's duty cap (logged in command.csv),
     * the camera (if wanted) is recorded by ONE background thread into the run's
-      video; it is never used for control and its failure never stops the race.
+      video; optional camera guidance uses the same single background owner.
 """
 import threading
 import time
@@ -59,6 +59,10 @@ class CameraLogger:
         self._thread: Optional[threading.Thread] = None
         self.frames = 0
         self.error: Optional[str] = None
+        self.perception = None
+        self.fusion = None
+        self.latest = None  # immutable (TrackState, debug fields) snapshot
+        self.ready = threading.Event()
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="camera-logger", daemon=True)
@@ -69,6 +73,13 @@ class CameraLogger:
         try:
             cam = self.open_camera()
             self.rec.event("camera_open", {"class": type(cam).__name__})
+            if self.perception is not None:
+                from racing.fusion.run_course import RacingCamera, _prepare_for
+                from racing.fusion.perception import WallPerception
+                from racing.fusion.params import BoundaryParams
+                pipeline = RacingCamera(lambda: frame, _prepare_for(self.perception),
+                                        WallPerception(self.perception, self.fusion), BoundaryParams(),
+                                        clock=lambda: captured)
             while not self._stop.is_set():
                 start = self.clock()
                 frame = cam.read()
@@ -77,10 +88,15 @@ class CameraLogger:
                     continue
                 self.frames += 1
                 self.rec.frame(frame, self.frames, start, captured)
+                if self.perception is not None:
+                    track = pipeline(captured, None)
+                    self.latest = (track, tuple(pipeline.log_fields()))
+                    self.ready.set()
         except Exception as error:                     # recording must never stop the race
             self.error = f"{type(error).__name__}: {error}"
             self.rec.event("camera_error", self.error)
         finally:
+            self.ready.set()
             if cam is not None:
                 try:
                     cam.close()
@@ -97,8 +113,38 @@ class CameraLogger:
         return out
 
 
+class CameraGuidance:
+    """Nonblocking latest perception result; loss of camera guidance stops live practice."""
+
+    def __init__(self, worker, params, dry):
+        self.worker, self.params, self.dry = worker, params, dry
+        self.steps = self.usable = 0
+        self.fields = ("",) * 6
+
+    def __call__(self, now, sensors):
+        from racing.interfaces import TrackState
+        self.steps += 1
+        latest = self.worker.latest
+        if latest is not None and not self.worker.error:
+            track, self.fields = latest
+            if track.fresh(now, self.params.max_age_s) and track.confidence >= self.params.min_confidence:
+                self.usable += 1
+                return track
+        if not self.dry:
+            raise SupervisorStop("CAMERA_GUIDANCE_LOST")
+        return TrackState(now)
+
+    def log_fields(self):
+        return self.fields
+
+    def summary(self):
+        return {"steps": self.steps, "usable": self.usable,
+                "usable_rate": self.usable / max(1, self.steps)}
+
+
 def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float,
-             camera_factory: Optional[Callable] = None, echo=print, full_lock_at_max: bool = True) -> dict:
+             camera_factory: Optional[Callable] = None, echo=print, full_lock_at_max: bool = True,
+             perception=None) -> dict:
     """Run B's race() once with the supervisor; returns how it ended. Motor 0 on every exit."""
     from racing.fusion import run_course as rc
     from racing.fusion.controller import FusionController
@@ -108,14 +154,24 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
     adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max)
     sonar = hardware.sonar if isinstance(hardware.sonar, RecordingSonar) else RecordingSonar(hardware.sonar, rec)
     camera = CameraLogger(camera_factory, rec, clock) if camera_factory is not None else None
+    if perception is not None and camera is None:
+        raise ValueError("camera guidance requires a camera factory")
+    guidance = None
+    if perception is not None:
+        camera.perception, camera.fusion = perception, resolved.fusion
+        guidance = CameraGuidance(camera, resolved.fusion.camera, dry)
     end = {"end_reason": "max_run_s", "dry": dry}
     rec.set_phase("RACE")
     rec.event("race_start", {"dry": dry, "max_run_s": max_run_s, "profile": resolved.profile.name})
-    if camera is not None:
-        camera.start()
     try:
+        if camera is not None:
+            camera.start()
+        if guidance is not None:
+            hardware.car.drive(0)
+            camera.ready.wait(timeout=5.0)
+            echo("Camera guidance enabled (background perception; live loss stops the run).")
         with patched(rc, to_car_command=adapter):
-            rc.race(hardware.car, dry, sonar, controller, resolved.hw, max_run_s, clock=clock, camera=None,
+            rc.race(hardware.car, dry, sonar, controller, resolved.hw, max_run_s, clock=clock, camera=guidance,
                     log_path=Path(run_dir) / "b" / "race.csv", echo=echo, recorder=None)
     except SupervisorStop as stop:
         end["end_reason"] = "supervisor: " + stop.reason
@@ -133,6 +189,9 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
         finally:
             if camera is not None:
                 end["camera"] = camera.stop()
+            if guidance is not None:
+                end["camera_guidance"] = guidance.summary()
+                echo("Camera guidance: " + str(end["camera_guidance"]))
             end["supervisor_counts"] = dict(controller.counts)
             end["commands"] = adapter.calls
             rec.event("race_end", end)
