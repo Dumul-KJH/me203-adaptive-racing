@@ -56,6 +56,7 @@ class IntegratedFusion:
         self.pending_dir=0
         self.conflicts=0
         self.exit_frames=0
+        self.exit_range_times=None
         self.post=False
         self.used_landmark=None
         self.hint={}
@@ -85,8 +86,10 @@ class IntegratedFusion:
             self.hint=self.cue.feed(now,name,s.captured_at_s,s.status.value,s.distance_m,post)
 
     def record_applied(self, now, duty_pct, wheel_rad):
-        if self.last_raw!=now:
-            raise ValueError("applied command must follow observation")
+        if self.last_raw!=now or (self.applied is not None and now<=self.applied[0]):
+            raise ValueError("one applied command must follow each observation")
+        if not all(math.isfinite(v) for v in (duty_pct,wheel_rad)) or not 0<=duty_pct<=30 or abs(wheel_rad)>.38:
+            raise ValueError("outside offline low-speed applied command range")
         self.landmark.command(now,duty_pct,wheel_rad)
         self.applied=(now,duty_pct,wheel_rad)
 
@@ -140,7 +143,13 @@ class IntegratedFusion:
                 exit_ok=(self.turn_yaw>=.50 and f is not None and f>=self.cfg.exit_front_m
                          and l is not None and r is not None and abs(l-r)<.12
                          and abs(angle)<.08 and not b.camera_corner)
-                self.exit_frames=self.exit_frames+1 if exit_ok else 0
+                stamps=tuple(getattr(sensors,n).captured_at_s for n in ("left","front","right"))
+                if not exit_ok:
+                    self.exit_frames=0
+                    self.exit_range_times=None
+                elif self.exit_range_times is None or all(a>b for a,b in zip(stamps,self.exit_range_times)):
+                    self.exit_frames+=1
+                    self.exit_range_times=stamps
             if self.conflicts>=self.cfg.confirm_frames+1:
                 return stop("direction_conflict")
             if self.exit_frames>=self.cfg.confirm_frames:
@@ -167,6 +176,7 @@ class IntegratedFusion:
             self.started=now
             self.turn_yaw=0.
             self.conflicts=self.exit_frames=0
+            self.exit_range_times=None
             if self.post:self.used_landmark=self.landmark.candidate_at
             self.reason="turn_commit"
             return ControlCommand(min(cmd.motor_pwm,.30),proposed*min(self.p.vehicle.max_steering_rad,
