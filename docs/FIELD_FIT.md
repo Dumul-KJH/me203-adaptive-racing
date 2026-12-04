@@ -39,6 +39,7 @@ config.json이 필요하다. 원래 적용된 명령의 시각을 사용하며 �
 
 ```json
 {
+  "scope": "post_s",
   "right_bias_m": 0.03,
   "approach_m": 0.65,
   "turn_angle_rad": 0.16,
@@ -84,3 +85,44 @@ integrated, strategy), 영상 및 센서 로그와 summary.json에 남는다.
 이 도구의 control.csv에는 실제 command.csv 행이 없으므로 integrated_replay에
 입력하지 않는다. 기존 자율주행 로그에 대해서만 integrated_replay를 사용한다.
 통합 제어기의 모터 연결은 아직 HOLD.
+
+### 6. 최종 사전 준비: S자 이후 전용 전략 및 기존 주행 shadow
+
+통합 전략 기본값은 `scope=post_s`이다. 일반 코너와 S자에서는 기존 명령을
+유지한다. `all_corners`는 이전 연구 비교 전용이며 현장 shadow에는 허용하지 않는다.
+
+기존 4개 실제 주행 기록 1,596 tick의 로컬 비교 결과: baseline 재구성본은
+원래 PWM/조향 명령 1,596/1,596 일치(1e-10 허용오차).
+기존 all-corner 통합은 1,173 tick 평가 후 두 기록에서 중도 정지.
+post-S 전용은 1,596 tick 평가, 새 정지/기존 정지 해제 각각 0,
+조향 차이 >0.05 rad 17 tick (S자 통과 7, 전체 주행 10).
+이는 원래 적용 명령을 입력한 기록 재생이며 실제 새 궤적은 검증하지 않는다.
+핵심 전략 파일은 GitHub blob SHA 일치; 로컬 기반 제어기/감독기 재구성본 사용.
+전체 저장소 동일 HEAD의 재생 실행으로 주장하지 않는다.
+
+조건부 마지막 코너 비교 (위치 가설을 시험 시작 시 부여):
+```sh
+python3 -m racing.simulation.integrated_benchmark --post-s-trial --mounted-camera --field-timeout-assumption --duration 12
+```
+기준 및 재조립 트랙 모두 camera unavailable로 중단, 충돌 0, 통과 0.
+기존/통합 이동거리 각각 0.788/0.951m 및 0.861/0.965m.
+실차 완주/구동 승인 아님.
+
+내일 순서:
+1. 검증된 SHA로 fast-forward만 하고 기존 측정 파일 및 로그 유지.
+2. 다른 주행/카메라 프로그램 종료, 모터 전원 분리 가능 시 분리, 차량 정지.
+   `python3 -m racing.field.strategy_dry --seconds 10`
+   sensor_gate_pass=true 여부 확인. 이는 구동 승인 아님.
+3. 센서 정상 후, 기존 연습 주행을 다시 수행하는 경우에만(기존 GO/안전 gate 유지)
+   다음 opt-in으로 후보 전략 판단도 한 번에 기록할 수 있다.
+
+```sh
+python3 -m racing.field.experiment --resume --profile slow-08 --camera-control --camera-fixed-pitch --camera-lookahead-m 0.55 --camera-side-near-m 0.10 --record-video --video-every 2 --max-run-s 30 --strategy-shadow
+```
+
+실제 주행은 기존 baseline 제어기만 출력한다. 새 전략은 events.csv의
+strategy_shadow_tick 및 summary의 strategy_shadow에 비교 결과만 기록한다.
+S자 이후 전체 구간을 관찰하려면 기존 정해진 출발 위치/방향을 사용한다.
+실패 시 Ctrl+C, 전원 차단 등 기존 연습 안전 절차를 따른다. 공식 평가용이 아니다.
+shadow 진단의 추가 계산은 지연을 유발할 수 있으므로 Pi timing 확인 필수.
+새 전략을 모터에 직접 연결하는 것은 여전히 HOLD. CI 미확인 SHA 실행 금지.
