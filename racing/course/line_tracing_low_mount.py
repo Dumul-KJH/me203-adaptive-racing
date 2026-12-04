@@ -10,8 +10,15 @@ Offline images are upright by default. Use --images-raw for upside-down captures
 import argparse
 import csv
 import math
+import sys
 import time
 from pathlib import Path
+
+# Run as a plain script (python line_tracing_low_mount.py inside racing/course),
+# the repository root is not on the import path and the ultrasonics (which use
+# racing.fusion) failed with "No module named 'racing'" (12/04). Add it.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import cv2
 import numpy as np
