@@ -937,6 +937,10 @@ def phase_race(ctx: Ctx) -> int:
             problems.append("camera worker failed: " + str(camera))
         if guidance.get("usable_rate", 0) < 0.9 or guidance.get("usable", 0) < 10:
             problems.append("camera guidance usable in fewer than 90% of control steps or fewer than 10 steps")
+        modes = a.get("modes", {})
+        fused = sum(n for mode, n in modes.items() if mode.startswith(("FUSION", "CAMERA_ONLY")))
+        if fused < 10 or fused / max(1, sum(modes.values())) < 0.8:
+            problems.append("camera-guided controller modes in fewer than 80% of dry steps or fewer than 10 steps")
     for p in problems:
         ctx.echo(f"  DRY PROBLEM: {p}")
     ctx.session.mark("dry", "done" if not problems else "failed", {"run_dir": str(run_dir), "problems": problems})
