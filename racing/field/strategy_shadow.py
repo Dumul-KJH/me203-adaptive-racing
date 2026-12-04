@@ -35,7 +35,10 @@ class StrategyShadow:
     def disable(self,reason):
         if self.disabled is None:
             self.disabled=reason
-            self.rec.event("strategy_shadow_disabled",{"reason":reason})
+            try:
+                self.rec.event("strategy_shadow_disabled",{"reason":reason})
+            except Exception:
+                pass  # diagnostic logging cannot propagate into baseline control
 
     def mapped(self,at,duty,wheel):
         # The adapter supplies a mapped command before hardware calls.
