@@ -2,7 +2,7 @@ import json
 import unittest
 from types import SimpleNamespace
 from racing.interfaces import RangeSample,RangeStatus,SensorData,TrackState
-from racing.field.strategy_dry import DryEvaluator,collect
+from racing.field.strategy_dry import DryEvaluator,collect,dry_pass
 from racing.field.supervisor import SupervisorParams
 from racing.simulation.integrated_benchmark import field_hypothesis
 
@@ -30,6 +30,16 @@ class ShadowTests(unittest.TestCase):
         r=ev.step(s,p,1.)
         self.assertEqual(r["integrated"]["motor_pwm"],0.)
         self.assertEqual(r["baseline"]["motor_pwm"],0.)
+
+    def test_dry_result_checks_quality_and_never_implies_drive(self):
+        end=dict(reason="completed",terminals={},camera=dict(thread_finished=True,error=None),
+                 diagnostics=dict(steps=100,camera_usable_rate=.98,compute_ms_p95=3.,
+                                  loop_ms_p95=35.,rows_dropped=0,steering_difference_ticks=0))
+        self.assertTrue(dry_pass(end))
+        for key,value in (("camera_usable_rate",.5),("compute_ms_p95",51),("loop_ms_p95",251),
+                          ("rows_dropped",1),("steering_difference_ticks",1),("steps",0)):
+            d=dict(end["diagnostics"]);d[key]=value
+            self.assertFalse(dry_pass(dict(end,diagnostics=d)))
 
     def test_reject_any_motor_object(self):
         with self.assertRaises(ValueError):
