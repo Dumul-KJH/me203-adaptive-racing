@@ -623,8 +623,10 @@ class MeasurementTests(unittest.TestCase):
         line_45_right = {"CAMERA_X_CM": 0.45, "LENS_TO_REAR_AXLE_CM": 21.0}
         self.assertEqual(measurements.camera_check(
             {"camera": {"lens_x_m": 0.21, "lens_y_m": -0.0045}}, line_45_right)["issues"], [])
-        template = measurements.check(measurements.load(TEMPLATE))["camera"]["issues"]
-        self.assertTrue(any("lens_y_m is not confirmed" in i for i in template))
+        template = measurements.load(TEMPLATE)
+        self.assertEqual(measurements.camera_check(template)["issues"], [])
+        template["camera"]["lens_y_m"] = None
+        self.assertTrue(any("lens_y_m is not confirmed" in i for i in measurements.camera_check(template)["issues"]))
 
     def ready(self):
         data = measurements.load(FAKE)
@@ -725,9 +727,13 @@ class RunLoggedGateTests(unittest.TestCase):
 class CameraParamsGateTests(unittest.TestCase):
     def test_camera_params_need_a_confirmed_lens_offset(self):
         base = tmpdir(self)
+        data = measurements.load(TEMPLATE)
+        data["camera"]["lens_y_m"] = None
+        unconfirmed = tmpdir(self) / "unconfirmed.json"
+        unconfirmed.write_text(json.dumps(data))
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
-            run_logged.main(["--measurements", str(TEMPLATE), "--camera-params", "--out-base", str(base),
+            run_logged.main(["--measurements", str(unconfirmed), "--camera-params", "--out-base", str(base),
                              "--", "--dry"], open_modules=fake_modules())
         self.assertIn("lens_y_m", err.getvalue())
         self.assertEqual(list(base.iterdir()), [])
