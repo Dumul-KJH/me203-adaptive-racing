@@ -179,6 +179,8 @@ def main(argv=None):
             finally:
                 try:
                     if rec is not None:
+                        end["sensor_gate_pass"]=bool(dry_pass(end))
+                        end["live_strategy_authorized"]=False
                         rec.close({"end":end})
                         print("log:",run)
                         print(json.dumps(end,allow_nan=False))
