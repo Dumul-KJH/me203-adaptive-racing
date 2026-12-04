@@ -8,6 +8,7 @@ before anything moves):
     python3 -m racing.field.experiment --dry                 # sensors + dry race only, motor/servo never driven
     python3 -m racing.field.experiment --resume              # continue the latest session
     python3 -m racing.field.experiment --record-video        # also record the camera (not used for control)
+    python3 -m racing.field.experiment --dry --camera-control --record-video  # evaluate camera fusion without outputs
     python3 -m racing.field.experiment status                # measurements, checks, profiles
     python3 -m racing.field.experiment analyze <run folder>  # analysis.json / run_report.md / merged.csv
     python3 -m racing.field.experiment observe <run folder> --laps 2 --collisions 0 --note "..."
@@ -783,8 +784,26 @@ def dry_params(res):
     return res
 
 
+def camera_perception(data):
+    """Build B's perception from local calibration; do not trust sonar for camera pose."""
+    import math
+    from racing.fusion.params import PerceptionParams, BoundaryParams
+    c = data.get("camera", {})
+    keys = ("height_m", "tilt_deg", "vfov_deg", "lens_x_m", "lens_y_m")
+    if any(c.get(k) is None for k in keys):
+        raise Failed("camera-control needs camera geometry: " + ", ".join(keys))
+    p = PerceptionParams(height_m=float(c["height_m"]), tilt_rad=math.radians(c["tilt_deg"]),
+                         vfov_rad=math.radians(c["vfov_deg"]), lens_x_m=float(c["lens_x_m"]),
+                         lens_y_m=float(c["lens_y_m"]), estimate_roll_height=False,
+                         estimate_pitch_from_front=False)
+    issues = p.problems() + BoundaryParams().problems()
+    if issues:
+        raise Failed("camera-control: " + "; ".join(issues))
+    return p
+
+
 def camera_factory(ctx: Ctx, clock):
-    if not ctx.args.record_video:
+    if not (ctx.args.record_video or getattr(ctx.args, "camera_control", False)):
         return None
     if ctx.pc_fake:
         from racing.field.hardware import FakeCamera, RealClock
@@ -801,12 +820,15 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     store_path = ctx.store.path
     prev = ctx.session.state["runs"][-1] if ctx.session.state["runs"] else None
     diff = P.param_diff(res.fusion, res.hw)
+    perception = camera_perception(ctx.data) if getattr(ctx.args, "camera_control", False) else None
     meta = {"tool": "experiment", "mode": "practice", "session": ctx.session.state["id"], "dry": dry,
             "pc_fake": ctx.pc_fake, "profile": res.summary(), "battery_v": ctx.session.state.get("battery_v"),
             "track_id": ctx.session.state.get("track_id"), "operator": ctx.session.state.get("operator"),
             "measurements_file": str(store_path), "measurements_sha256": sha256(store_path),
             "measurements": ctx.data, "fusion_params": asdict(res.fusion), "hardware_params": asdict(res.hw),
             "supervisor_params": asdict(res.supervisor), "param_diff_from_b_defaults": diff,
+            "camera_control": perception is not None,
+            "perception_params": asdict(perception) if perception is not None else None,
             "changed_since_previous_run": _changes(prev, diff, sha256(store_path)),
             "frame_orientation": "as captured by PiCam (pipelines rotate by 180 deg)"}
     run_dir = ctx.session.run_dir(label)
@@ -819,7 +841,7 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     try:
         hw.car = RecordingCarProxy(hw.car, rec, servo_duty_fn(ctx.pc_fake))
         end = race_session.run_race(hw, res, rec, run_dir, dry, max_run_s, camera_factory(ctx, hw.clock),
-                                    echo=ctx.echo)
+                                    echo=ctx.echo, **({"perception": perception} if perception is not None else {}))
     except Exception as error:             # motor already 0 (run_race finally); report and keep the session
         end = {"end_reason": f"exception: {type(error).__name__}: {error}"}
         ctx.echo(traceback.format_exc(limit=6))
@@ -906,6 +928,15 @@ def phase_race(ctx: Ctx) -> int:
     run_dir, end, a = race_once(ctx, res, True, args.dry_seconds, "dry")
     print_summary(ctx, a, end)
     problems = dry_problems(a)
+    if getattr(args, "camera_control", False):
+        guidance = end.get("camera_guidance", {})
+        camera = end.get("camera", {})
+        if end.get("end_reason") != "max_run_s":
+            problems.append("camera-control dry run did not finish normally: " + str(end.get("end_reason")))
+        if not camera.get("thread_finished") or camera.get("error"):
+            problems.append("camera worker failed: " + str(camera))
+        if guidance.get("usable_rate", 0) < 0.9 or guidance.get("usable", 0) < 10:
+            problems.append("camera guidance usable in fewer than 90% of control steps or fewer than 10 steps")
     for p in problems:
         ctx.echo(f"  DRY PROBLEM: {p}")
     ctx.session.mark("dry", "done" if not problems else "failed", {"run_dir": str(run_dir), "problems": problems})
@@ -956,7 +987,7 @@ def run_flow(ctx: Ctx) -> int:
     ctx.echo(f"session {st['id']} ({ctx.session.root}), profile {st['profile']}, "
              f"{'PC-FAKE ' if ctx.pc_fake else ''}{'DRY ' if args.dry else ''}measurements {ctx.store.path}")
     ctx.echo("\n== Phase 0: preflight ==")
-    env = env_checks(ctx.pc_fake, args.record_video, ctx.session.root)
+    env = env_checks(ctx.pc_fake, args.record_video or getattr(args, "camera_control", False), ctx.session.root)
     st["env"] = env["info"]
     for line in env["warnings"]:
         ctx.echo(f"  warning: {line}")
@@ -1020,7 +1051,8 @@ def build_parser():
     ap.add_argument("--pc-fake", action="store_true", help="PC rehearsal: fake hardware, automatic answers")
     video = ap.add_mutually_exclusive_group()
     video.add_argument("--record-video", action="store_true", help="record the camera in the background")
-    video.add_argument("--no-video", action="store_true", help="no camera (default)")
+    video.add_argument("--no-video", action="store_true", help="do not record video (default)")
+    ap.add_argument("--camera-control", action="store_true", help="experimental B camera fusion; live stops on guidance loss")
     ap.add_argument("--video-every", type=int, default=1)
     ap.add_argument("--max-run-s", type=float, default=30.0)
     ap.add_argument("--dry-seconds", type=float, default=15.0)
@@ -1052,6 +1084,8 @@ def main(argv=None, input_fn: Callable = input, echo: Callable = print, script=N
         return status(a.measurements, a.out_base, echo)
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.camera_control and args.pc_fake:
+        ap.error("--camera-control needs a real camera; use unit tests for the guidance adapter")
     if args.analyze:
         return analysis.main([str(p) for p in args.analyze])
     if not 0 < args.max_run_s <= MAX_RUN_S_LIMIT or not 0 < args.dry_seconds <= MAX_RUN_S_LIMIT:
