@@ -17,6 +17,8 @@ from racing.simulation.vehicle import Vehicle
 from racing.simulation.geometry import clearance
 from racing.simulation.sensors import SensorRig
 from racing.simulation.local_arc_control import LocalArcController,MOUNTS
+from racing.simulation.temporal_arc_control import TemporalArcController
+from racing.interfaces import STOP_REQUEST
 
 
 def environment(case):
@@ -55,7 +57,9 @@ def benchmark(case="nominal",mode="arc",seed=42,duration=120.):
     car=Vehicle(x,y,math.atan2(b-y,a-x))
     cfg,plant=environment(case)
     rig=SensorRig(cfg,seed)
-    controller=LocalArcController(mode)
+    temporal=mode in ('adaptive','temporal')
+    controller=TemporalArcController(memory=mode=='temporal') if temporal else LocalArcController(mode)
+    previous_cmd=STOP_REQUEST
     previous=start; progress=0.; elapsed=0.; blocked=0.; min_gap=clearance(car.footprint(plant),track.walls)
     reasons=Counter(); outcome="time_limit"; moving_ticks=0; dt=.04
     if min_gap<=0 or not all(track.contains(p) for p in car.footprint(plant)):
@@ -64,7 +68,12 @@ def benchmark(case="nominal",mode="arc",seed=42,duration=120.):
         for i in range(math.ceil(duration/dt)):
             now=i*dt
             sonar,camera=rig.sample(now,car,track)
-            cmd=controller.step(sonar,camera,now)
+            if temporal:
+                cmd=controller.step(sonar,camera,now,nominal_speed=.317*previous_cmd.motor_pwm/.30,
+                                    applied_steer=previous_cmd.steering_rad)
+            else:
+                cmd=controller.step(sonar,camera,now)
+            previous_cmd=cmd
             reasons[controller.last_reason]+=1
             moving_ticks+=int(cmd.motor_pwm>0)
             hit,gap,used=car.advance(cmd,dt,plant,track.walls)
@@ -84,7 +93,8 @@ def benchmark(case="nominal",mode="arc",seed=42,duration=120.):
                 elapsed_s=elapsed,progress_m=progress,track_length_m=track.length,
                 laps_completed=max(0,min(3,int(progress/track.length))),
                 minimum_model_wall_clearance_m=min_gap,moving_ticks=moving_ticks,
-                reasons=dict(reasons),geometry_camera_surrogate=True,
+                reasons=dict(reasons),path_sources=controller.source_counts if temporal else {},
+                geometry_camera_surrogate=True,
                 actual_camera_verified=False,usable_for_control=False)
 
 
@@ -93,7 +103,7 @@ def main():
     ap.add_argument("--duration",type=float,default=120.)
     args=ap.parse_args()
     for case in ("nominal","delayed","dropout","reassembled"):
-        for mode in ("pursuit","arc"):
+        for mode in ("pursuit","arc","adaptive","temporal"):
             print(json.dumps(benchmark(case,mode,duration=args.duration),allow_nan=False),flush=True)
 
 
