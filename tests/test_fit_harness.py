@@ -33,6 +33,17 @@ class FitHarnessTests(unittest.TestCase):
             (run/"command.csv").write_text("t\n.99\n1.11\n")
             with self.assertRaises(ValueError):list(aligned(run))
 
+    def test_post_s_corner_comparison(self):
+        for case in ("nominal","reassembled"):
+            for mode in ("baseline","integrated"):
+                r=benchmark(case,mode,duration=12.,mounted_camera=True,
+                            post_s_trial=True,strict_front=False)
+                print("POST_S_BENCHMARK "+json.dumps(r,allow_nan=False),flush=True)
+                self.assertTrue(r["post_s_trial"])
+                self.assertEqual(r["assumed_post_s"],mode=="integrated")
+                self.assertEqual(r["laps_completed"],0)
+                self.assertFalse(r["usable_for_control"])
+
     def test_mounted_camera_comparison(self):
         for case in ("nominal","reassembled"):
             for mode in ("baseline","integrated"):
