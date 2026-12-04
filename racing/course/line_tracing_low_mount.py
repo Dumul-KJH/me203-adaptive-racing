@@ -78,6 +78,17 @@ MAX_STEER_RATE = 4.5
 # At full lock the aim (2.5 cm) is close to the edge of the near row (~3.1 cm).
 # 2.5 -> 2.85, 12/04 field runs: chosen on the car (3.0 turned too little).
 CURVE_OUTSIDE_CM = 2.85
+# [CALIB] Approach right of the line (12/04, user idea after log a02e0d72).
+# The rear axle cuts inside the last left bend and arrives 5-9 cm left of
+# the line at the light, which the centring moves only partly undo. So keep
+# the camera this many cm to the RIGHT of the line everywhere (wanted line
+# position = CURVE_OUTSIDE_CM * steering - APPROACH_RIGHT_CM), so the car
+# enters the bend from further right. The sum is limited to TARGET_MAX_CM
+# because the near row only sees about +-3.1 cm (log a02e0d72: the line was
+# still found at -2.7 cm). Note: in a RIGHT bend this reduces the outside
+# offset. 0 = off.
+APPROACH_RIGHT_CM = 2.0
+TARGET_MAX_CM = 2.7
 # [CALIB] Lost line in a corner. The camera only sees about 6-15 cm ahead, so
 # in a sharp bend the line can leave the image before the car has turned
 # enough (12/03 video). Instead of stopping at once, keep turning at full
@@ -207,6 +218,10 @@ CENTER_ALIGN = True
 # Read and log all ultrasonics (left, right, front) every frame, not only near
 # the light (12/03: wanted in the log). Costs a few ms per frame.
 LOG_SONAR = True
+# Corridor at the light: left wall to tape left edge 12.5 cm, right wall to
+# tape right edge 14.5 cm (user, ruler, 12/04): the corridor centre is 1 cm
+# right of the tape centre. Line-based centring aims there.
+CORRIDOR_RIGHT_OF_LINE_CM = 1.0
 SIDE_SENSOR_BEHIND_LENS_CM = 3.0  # side sensors 30 mm behind the body front (params.py); lens on the body front (12/03)
 # [CALIB] Side sensor bias, cm: (right - left)/2 read with the car placed
 # exactly at the corridor centre (measure with a ruler, not on the line: the
@@ -495,8 +510,10 @@ def detect_line(small, view, color_mask=None, min_contrast=None):
 
 class LineController:
     def __init__(self, k_y=K_Y, k_psi=K_PSI, k_d=K_D, heading_delay_s=HEADING_DELAY_S,
-                 max_steer_rate=MAX_STEER_RATE, curve_outside_cm=CURVE_OUTSIDE_CM):
+                 max_steer_rate=MAX_STEER_RATE, curve_outside_cm=CURVE_OUTSIDE_CM,
+                 approach_right_cm=0.0):
         self.k_y, self.k_psi, self.k_d = k_y, k_psi, k_d
+        self.approach_right_cm = approach_right_cm
         self.heading_delay_s = heading_delay_s
         self.max_steer_rate = max_steer_rate
         self.curve_outside_cm = curve_outside_cm
@@ -523,7 +540,8 @@ class LineController:
         # While turning right (steer > 0) the outside of the corner is on the left,
         # so the camera should be left of the line: the line appears to the RIGHT
         # (positive lateral). Same the other way round.
-        self.target_cm = self.curve_outside_cm * self.prev_steer
+        self.target_cm = float(np.clip(self.curve_outside_cm * self.prev_steer - self.approach_right_cm,
+                                       -TARGET_MAX_CM, TARGET_MAX_CM))
         e_y = float(np.clip(e_y - self.target_cm / ERROR_SCALE_CM, -1.5, 1.5))
         d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
         self.prev_e_y = e_y
@@ -546,15 +564,16 @@ class LostLineSearch:
         self.direction = 0.0             # +1 = right, -1 = left, 0 = do not search
         self.lost_at = None
 
-    def seen(self, line):
+    def seen(self, line, target_cm=0.0):
+        """target_cm: where the controller wants the line (an intended offset is not a drift)."""
         heading, lateral = line["e_psi"], line["lateral_cm"]
         if self.edge_cm is not None and abs(lateral) >= self.edge_cm:
             # The line left the image through this side (e.g. after cutting a corner).
             self.direction = math.copysign(1.0, lateral)
         elif abs(heading) >= math.radians(LOST_MIN_HEADING_DEG):
             self.direction = math.copysign(1.0, heading)
-        elif abs(lateral) >= LOST_MIN_LATERAL_CM:
-            self.direction = math.copysign(1.0, lateral)
+        elif abs(lateral - target_cm) >= LOST_MIN_LATERAL_CM:
+            self.direction = math.copysign(1.0, lateral - target_cm)
         else:
             self.direction = 0.0
         self.lost_at = None
@@ -812,7 +831,8 @@ class FinishAlignment:
             return self.centre_rear, "wall"
         if line["found"]:
             at_lens = line["lateral_cm"] - slope * self.view.near
-            self.centre_rear = at_lens - slope * self.args.lens_to_rear_axle_cm
+            self.centre_rear = (at_lens - slope * self.args.lens_to_rear_axle_cm
+                                + CORRIDOR_RIGHT_OF_LINE_CM)
             return self.centre_rear, "line"
         return None, None
 
@@ -970,6 +990,8 @@ class FinishAlignment:
                 return 0.0, 0.0          # still rolling backwards: wheels straight
             self.state, self.since, self.end_ready = "CENTER_REAPPROACH", now, 0
             self.reap_lost = None
+            self.seen_fwd = False
+            self.last_end = None
 
         if self.state == "CENTER_REAPPROACH":
             if self.end_ready >= LIGHT_CONFIRM:
@@ -978,9 +1000,18 @@ class FinishAlignment:
                 self._final(now)         # backup, as in FOLLOW
             elif line["found"]:
                 self.reap_lost = None
+                self.seen_fwd = True
+                self.last_end = line.get("end_cm")
+                self.seek_dir = math.copysign(1.0, line["lateral_cm"]) if line["lateral_cm"] else self.seek_dir
                 # Normal line following (main loop); more power right after the start.
                 speed = CENTER_PWM if now - self.since < REAPPROACH_KICK_S else SPEED_CURVE
                 return None, speed
+            elif self.seen_fwd and self.last_end is not None and self.last_end <= args.stop_end_cm + 3.0:
+                # Log a02e0d72: line end at 9.5 cm, then lost sideways; the seek
+                # drove on onto the LED panel. The end is here: arrive.
+                print(f"[{now:5.2f}s] re-approach: line lost with the end at "
+                      f"{self.last_end:.1f} cm: line end reached")
+                self._arrive(now)
             else:
                 if self.reap_lost is None:
                     self.reap_lost = now
@@ -1193,6 +1224,8 @@ def main(argv=None, on_green=None):
                     help="delay of the heading term in seconds (0 = off)")
     ap.add_argument("--max-steer-rate", type=float, default=MAX_STEER_RATE,
                     help="largest steering change per second while following the line (0 = no limit)")
+    ap.add_argument("--approach-right-cm", type=float, default=APPROACH_RIGHT_CM,
+                    help="keep the camera this many cm right of the line (0 = off)")
     ap.add_argument("--curve-outside-cm", type=float, default=CURVE_OUTSIDE_CM,
                     help="keep the camera this many cm outside the line at full steering (0 = off)")
     ap.add_argument("--servo-center", type=float, default=SERVO_CENTER,
@@ -1276,7 +1309,7 @@ def main(argv=None, on_green=None):
 
     src = car = sonar = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
-                          args.curve_outside_cm)
+                          args.curve_outside_cm, args.approach_right_cm)
     near_half_cm = (view.lateral_at(PROC_W - 1, view.near) - view.lateral_at(0, view.near)) / 2
     search = LostLineSearch(args.lost_turn_s, edge_cm=LOST_EDGE_FRACTION * near_half_cm)
     if use_light:
@@ -1381,7 +1414,7 @@ def main(argv=None, on_green=None):
                     speed = min(speed, SPEED_CURVE)     # line end in sight: approach slowly
                 if follow_speed is not None:
                     speed = follow_speed
-                search.seen(line)
+                search.seen(line, ctrl.target_cm)
             elif lost_since is not None and now - lost_since < args.lost_hold_s:
                 steer, speed = hold_steer, SPEED_CURVE   # brief dropout: keep going
             else:
