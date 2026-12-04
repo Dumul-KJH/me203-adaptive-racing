@@ -80,6 +80,10 @@ class CameraLogger:
                 pipeline = RacingCamera(lambda: frame, _prepare_for(self.perception),
                                         WallPerception(self.perception, self.fusion), BoundaryParams(),
                                         clock=lambda: captured)
+                # Field-only experimental boundary; leave B's official runner unchanged.
+                from racing.field.camera_boundary import extract_boundary
+                pipeline._extract = extract_boundary
+                self.rec.event("camera_boundary", {"mode": "coherent_edge_v1", "experimental": True})
             while not self._stop.is_set():
                 start = self.clock()
                 frame = cam.read()
