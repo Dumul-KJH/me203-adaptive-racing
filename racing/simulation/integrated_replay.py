@@ -15,6 +15,7 @@ from racing.interfaces import RangeSample,RangeStatus,SensorData,TrackState
 from racing.fusion.params import FusionParams
 from racing.field.supervisor import SupervisedController,SupervisorParams,SupervisorStop
 from racing.simulation.integrated_racing import IntegratedFusion,StrategyConfig
+from racing.simulation.integrated_benchmark import CameraRequired
 
 
 def rows(path):
@@ -24,6 +25,8 @@ def rows(path):
 
 def load_params(run):
     raw=json.loads((run/"config.json").read_text())
+    if raw.get("dry") is not False or raw.get("pc_fake") is not False or raw.get("camera_control") is not True:
+        raise ValueError("real camera-guided moving-run metadata required; no dry or mock command motion")
     p=FusionParams()
     if set(raw["fusion_params"])!=set(asdict(p)):
         raise ValueError("fusion configuration mismatch")
@@ -73,11 +76,26 @@ def observation(row):
 def replay(run,config=StrategyConfig(),trace=None):
     p,safety=load_params(run)
     inner=IntegratedFusion(p,config);sup=SupervisedController(inner,safety)
+    baseline=SupervisedController(CameraRequired(p),safety)
     pairs=list(aligned(run));counts=Counter();transitions=[];previous=None;t0=None
     terminal=None;processed=0;changed=0
+    baseline_matches=baseline_ticks=0
+    new_stops=removed_stops=0
+    baseline_terminal=None
     for row,applied in pairs:
         now,sensors,camera=observation(row)
         if t0 is None:t0=now
+        recorded_pwm=float(row["motor_pwm"])
+        recorded_steer=float(row["steering_rad"])
+        if baseline_terminal is None:
+            try:
+                reference=baseline.step(sensors,camera,now)
+            except SupervisorStop as exc:
+                baseline_terminal=dict(at_s=now-t0,reason=exc.reason)
+            else:
+                baseline_ticks+=1
+                baseline_matches+=int(abs(reference.motor_pwm-recorded_pwm)<=1e-9
+                                      and abs(reference.steering_rad-recorded_steer)<=1e-9)
         inner.observe_raw(sensors,now)
         try:
             proposal=sup.step(sensors,camera,now)
@@ -89,7 +107,9 @@ def replay(run,config=StrategyConfig(),trace=None):
         state=(report["state"],report["direction"],report["post_s_candidate"])
         if state!=previous:
             transitions.append(dict(at_s=now-t0,**report));previous=state
-        changed+=int(abs(proposal.steering_rad-float(row["steering_rad"]))>.05)
+        changed+=int(abs(proposal.steering_rad-recorded_steer)>.05)
+        new_stops+=int(recorded_pwm>0 and proposal.motor_pwm<=0)
+        removed_stops+=int(recorded_pwm<=0 and proposal.motor_pwm>0)
         if trace is not None:
             trace(dict(at_s=now-t0,recorded_pwm=float(row["motor_pwm"]),
                        recorded_steer_rad=float(row["steering_rad"]),proposed_pwm=proposal.motor_pwm,
@@ -100,6 +120,9 @@ def replay(run,config=StrategyConfig(),trace=None):
     return dict(run=run.name,recorded_ticks=len(pairs),evaluated_ticks=processed,
                 different_steering_ticks=changed,reasons=dict(counts),transitions=transitions,
                 supervisor_terminal=terminal,recorded_motion_only=True,
+                scope=config.scope,baseline_evaluated_ticks=baseline_ticks,baseline_matching_ticks=baseline_matches,
+                baseline_reference_verified=baseline_terminal is None and baseline_matches==len(pairs),
+                baseline_terminal=baseline_terminal,new_stop_ticks=new_stops,removed_stop_ticks=removed_stops,
                 closed_loop_verified=False,usable_for_control=False)
 
 
