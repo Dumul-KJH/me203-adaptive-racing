@@ -784,7 +784,7 @@ def dry_params(res):
     return res
 
 
-def camera_perception(data):
+def camera_perception(data, fixed_pitch=False):
     """Build B's perception from local calibration; do not trust sonar for camera pose."""
     import math
     from racing.fusion.params import PerceptionParams, BoundaryParams
@@ -795,7 +795,7 @@ def camera_perception(data):
     p = PerceptionParams(height_m=float(c["height_m"]), tilt_rad=math.radians(c["tilt_deg"]),
                          vfov_rad=math.radians(c["vfov_deg"]), lens_x_m=float(c["lens_x_m"]),
                          lens_y_m=float(c["lens_y_m"]), estimate_roll_height=False,
-                         estimate_pitch_from_front=False)
+                         estimate_pitch_from_front=False, estimate_pitch=not fixed_pitch)
     issues = p.problems() + BoundaryParams().problems()
     if issues:
         raise Failed("camera-control: " + "; ".join(issues))
@@ -819,7 +819,10 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     from racing.field import race_session
     store_path = ctx.store.path
     prev = ctx.session.state["runs"][-1] if ctx.session.state["runs"] else None
-    perception = camera_perception(ctx.data) if getattr(ctx.args, "camera_control", False) else None
+    fixed_pitch = getattr(ctx.args, "camera_fixed_pitch", False)
+    perception = camera_perception(ctx.data, fixed_pitch=fixed_pitch) if getattr(ctx.args, "camera_control", False) else None
+    if perception is not None and fixed_pitch:
+        ctx.echo("  experimental camera pitch: fixed at measured resting calibration (racing only)")
     lookahead = getattr(ctx.args, "camera_lookahead_m", None)
     if perception is not None and lookahead is not None:
         res.fusion.steering = replace(res.fusion.steering, lookahead_m=lookahead)
@@ -1078,6 +1081,7 @@ def build_parser():
     video.add_argument("--record-video", action="store_true", help="record the camera in the background")
     video.add_argument("--no-video", action="store_true", help="do not record video (default)")
     ap.add_argument("--camera-control", action="store_true", help="experimental B camera fusion; live stops on guidance loss")
+    ap.add_argument("--camera-fixed-pitch", action="store_true", help="field-only: disable dynamic pitch estimation and use stored resting tilt; default unchanged")
     ap.add_argument("--camera-lookahead-m", type=float, help="optional field-only pure pursuit lookahead (0.35-0.60 m); default unchanged")
     ap.add_argument("--camera-side-near-m", type=float, help="field-only earlier near-wall steering (0.08-0.12 m); does not change safety stop distances")
     ap.add_argument("--video-every", type=int, default=1)
@@ -1115,6 +1119,8 @@ def main(argv=None, input_fn: Callable = input, echo: Callable = print, script=N
         ap.error("--camera-lookahead-m requires --camera-control and a value in [0.35, 0.60]")
     if args.camera_side_near_m is not None and (not args.camera_control or not 0.08 <= args.camera_side_near_m <= 0.12):
         ap.error("--camera-side-near-m requires --camera-control and a value in [0.08, 0.12]")
+    if args.camera_fixed_pitch and not args.camera_control:
+        ap.error("--camera-fixed-pitch requires --camera-control")
     if args.camera_control and args.pc_fake:
         ap.error("--camera-control needs a real camera; use unit tests for the guidance adapter")
     if args.analyze:
