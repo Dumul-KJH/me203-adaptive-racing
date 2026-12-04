@@ -33,6 +33,12 @@ class LocalArcController:
         self.last_candidate=None
         return STOP_REQUEST
 
+    def path_options(self,track,now):
+        path=track.centerline
+        if len(path)<3 or any(x<=0 for x,y in path):
+            raise ValueError("short_path")
+        return path,lookahead_point(path,.16),lookahead_point(path,.35),.16,.35,now-track.captured_at_s,(),0.
+
     def step(self,sensors,track,now):
         if not math.isfinite(now) or (self.last_time is not None and
                 not 0<now-self.last_time<=.25):
@@ -54,12 +60,8 @@ class LocalArcController:
         if not any(n in good for n in ("left","right")):
             return self.stop("side_unknown")
 
-        path=track.centerline
-        if len(path)<3 or any(x<=0 for x,y in path):
-            return self.stop("short_path")
         try:
-            target=lookahead_point(path,.35)
-            near=lookahead_point(path,.16)
+            path,near,target,near_r,target_r,source_age,extra_hits,extra_margin=self.path_options(track,now)
         except ValueError:
             return self.stop("short_path")
         hits=[]
@@ -68,10 +70,11 @@ class LocalArcController:
             hits.append((x+s.distance_m*math.cos(yaw),y+s.distance_m*math.sin(yaw)))
         hits.extend(track.left_boundary)
         hits.extend(track.right_boundary)
+        hits.extend(extra_hits)
         # Keep original capture age. Extra allowance is a heuristic, not an
         # echo/pose uncertainty bound. No TIMEOUT is interpreted as free space.
-        margin=.015+.4*max([now-track.captured_at_s]+[now-s.captured_at_s for s in good.values()])
-        pp=max(-RIGHT_K,min(LEFT_K,2*target[1]/(.35**2)))
+        margin=.015+extra_margin+.4*max([source_age,now-track.captured_at_s]+[now-s.captured_at_s for s in good.values()])
+        pp=max(-RIGHT_K,min(LEFT_K,2*target[1]/(target_r**2)))
         if self.mode=="pursuit":
             candidates=[pp]
         else:
@@ -83,8 +86,8 @@ class LocalArcController:
             r=evaluate(BODY,k,hits,path,horizon=.25,step=.025)
             if r["observed_clearance_m"]<margin:
                 continue
-            a=pose_on_arc(.16,k)
-            b=pose_on_arc(.35,k)
+            a=pose_on_arc(near_r,k)
+            b=pose_on_arc(target_r,k)
             # Compare to actual observed segments; never extend them.
             cross_error=min(point_segment(b[:2],u,v)[0] for u,v in edges)
             score=math.dist(a[:2],near)+math.dist(b[:2],target)+cross_error
