@@ -50,6 +50,7 @@ class IntegratedFusion:
         self.started=None
         self.turn_yaw=0.
         self.applied=None
+        self.applied_observation=None
         self.last_raw=None
         self.last_frame=None
         self.confirm=0
@@ -69,8 +70,9 @@ class IntegratedFusion:
         if self.applied is not None and self.direction:
             t,duty,steer=self.applied
             if 0<=now-t<=.25:
+                elapsed=now-max(t,self.last_raw)
                 self.turn_yaw=max(0.,self.turn_yaw+self.direction*.317*duty/30*
-                                  (now-t)*math.tan(steer)/.18)
+                                  elapsed*math.tan(steer)/.18)
         self.last_raw=now
         self.landmark.advance(now)
         for name in ("left","front","right"):
@@ -86,12 +88,14 @@ class IntegratedFusion:
             self.hint=self.cue.feed(now,name,s.captured_at_s,s.status.value,s.distance_m,post)
 
     def record_applied(self, now, duty_pct, wheel_rad):
-        if self.last_raw!=now or (self.applied is not None and now<=self.applied[0]):
+        if (self.last_raw is None or now<self.last_raw or now-self.last_raw>.25
+                or self.applied_observation==self.last_raw):
             raise ValueError("one applied command must follow each observation")
         if not all(math.isfinite(v) for v in (duty_pct,wheel_rad)) or not 0<=duty_pct<=30 or abs(wheel_rad)>.38:
             raise ValueError("outside offline low-speed applied command range")
         self.landmark.command(now,duty_pct,wheel_rad)
         self.applied=(now,duty_pct,wheel_rad)
+        self.applied_observation=self.last_raw
 
     def report(self):
         return dict(state=self.state,direction=self.direction,reason=self.reason,
