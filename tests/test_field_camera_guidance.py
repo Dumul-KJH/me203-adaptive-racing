@@ -47,3 +47,34 @@ class CameraGuidanceTest(unittest.TestCase):
         self.assertFalse(p.problems())
         with self.assertRaises(Failed):
             camera_perception({})
+
+
+class CoherentBoundaryTest(unittest.TestCase):
+    def test_wall_base_not_bottom_floor_gradient(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("OpenCV and numpy not installed")
+        from racing.field.camera_boundary import extract_boundary
+        from racing.fusion.params import BoundaryParams
+        im = np.full((240, 320, 3), 170, dtype=np.uint8)
+        im[57:60] = 45
+        for y in range(60, 240):
+            im[y] = 165 - (y - 60) // 2
+        # Vertical floor seam, not a coherent wall across columns.
+        im[75:, 153:158] = 50
+        rows = [v for _, v in extract_boundary(im, BoundaryParams()) if v is not None]
+        self.assertGreaterEqual(len(rows), 40)
+        self.assertTrue(all(54 <= y <= 64 for y in rows))
+
+    def test_blank_image_is_not_wall(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("OpenCV and numpy not installed")
+        from racing.field.camera_boundary import extract_boundary
+        from racing.fusion.params import BoundaryParams
+        im = np.full((240, 320, 3), 100, dtype=np.uint8)
+        self.assertTrue(all(v is None for _, v in extract_boundary(im, BoundaryParams())))
