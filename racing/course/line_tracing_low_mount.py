@@ -221,12 +221,20 @@ CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
 # Reverse until the line end is this far ahead of the lens again (stop point
 # is ~7-10 cm), i.e. about 4-6 cm back. Log 7c4c5206: reversing at 30 % ran
 # at ~60 cm/s and lost the side walls after ~0.45 s, so use distance, not time.
-CENTER_BACK_END_CM = 13.0         # [CALIB]
-CENTER_BACK_MAX_S = 0.35          # safety limit per reverse
+# 12/04 log 70011f27 + video: the car arrives from the left bend with its nose
+# ~15 deg to the right of the line and the three moves did not change that:
+# each reverse was ~5 cm at steering 0.45 (~3 deg of turn) and the forward
+# move steered right again towards the line. Now heading first: a longer
+# reverse at up to 0.8 steering against the heading error (rear swings away
+# from the near left wall), then a forward move that mainly keeps the heading.
+CENTER_BACK_END_CM = 15.0         # [CALIB] 13 -> 15, 12/04
+CENTER_BACK_MAX_S = 0.45          # safety limit per reverse (0.35 -> 0.45, 12/04; the car coasts after it)
+CENTER_HEADING_FIRST_DEG = 5.0    # reverse corrects only the heading while it is off by more than this
+CENTER_FWD_K_Y = 0.3              # forward move: lateral gain (line following uses K_Y 0.85)
 CENTER_PWM = 34                   # [CALIB] motor % forward in a centring move (34 starts the car from rest at the start line)
 CENTER_K_Y = 0.13                 # reverse steering per cm of rear-axle offset (as REVERSE)
-CENTER_K_PSI = 2.2                # reverse steering per rad of heading (as REVERSE)
-CENTER_STEER_LIMIT = 0.45        # 0.6 -> 0.45, 12/03: swung from +2.6 to -6.9 cm in one reverse
+CENTER_K_PSI = 4.0                # reverse steering per rad of heading (2.2 -> 4.0, 12/04: 15 deg -> 1.0)
+CENTER_STEER_LIMIT = 0.8         # 0.6 -> 0.45 (12/03: swung +2.6 -> -6.9 cm) -> 0.8 (12/04, heading first)
 # Forward part of a centring move. 12/03 log 727ea107: full lock (-1.0) swung
 # the camera off the line sideways within 0.2 s; it was taken as "passed the
 # line end" and the car stopped about 11 cm before the end, still at -12 deg.
@@ -805,7 +813,9 @@ class FinishAlignment:
             self._final(now)
 
     def _back_steer(self):
-        if self.centre_rear is None:
+        if self.centre_rear is None or abs(math.degrees(self.psi)) > CENTER_HEADING_FIRST_DEG:
+            # Heading first. Reversing with the wheels to the right turns the
+            # nose to the left (psi < 0: nose right of the line -> steer right).
             return -CENTER_K_PSI * self.psi
         # Reversing: steer towards the side the rear axle should move to.
         return CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
@@ -955,7 +965,7 @@ class FinishAlignment:
                     target = wall + slope * (self.view.near + SIDE_SENSOR_BEHIND_LENS_CM)
                 else:
                     target = line["lateral_cm"]
-                steer = args.k_y * target / ERROR_SCALE_CM + args.k_psi * self.psi
+                steer = CENTER_FWD_K_Y * target / ERROR_SCALE_CM + args.k_psi * self.psi
                 return (float(np.clip(steer, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT)),
                         CENTER_PWM)
             if self.state == "CENTER_BACK":
