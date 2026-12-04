@@ -51,7 +51,7 @@ class CommandAdapter:
 
 
 class CameraLogger:
-    """Background camera recording (not used for control). Errors end only this thread."""
+    """Single background camera owner; optionally publishes perception snapshots."""
 
     def __init__(self, open_camera: Callable, recorder, clock: Callable[[], float] = time.monotonic):
         self.open_camera, self.rec, self.clock = open_camera, recorder, clock
@@ -92,7 +92,7 @@ class CameraLogger:
                     track = pipeline(captured, None)
                     self.latest = (track, tuple(pipeline.log_fields()))
                     self.ready.set()
-        except Exception as error:                     # recording must never stop the race
+        except Exception as error:                     # guidance consumer detects worker failure
             self.error = f"{type(error).__name__}: {error}"
             self.rec.event("camera_error", self.error)
         finally:
@@ -101,7 +101,8 @@ class CameraLogger:
                 try:
                     cam.close()
                 except Exception as error:
-                    self.rec.event("camera_error", f"close: {error}")
+                    self.error = self.error or f"close: {error}"
+                    self.rec.event("camera_error", self.error)
 
     def stop(self) -> dict:
         self._stop.set()
@@ -127,7 +128,8 @@ class CameraGuidance:
         latest = self.worker.latest
         if latest is not None and not self.worker.error:
             track, self.fields = latest
-            if track.fresh(now, self.params.max_age_s) and track.confidence >= self.params.min_confidence:
+            if (track.fresh(max(now, self.worker.clock()), self.params.max_age_s)
+                    and track.confidence >= self.params.min_confidence):
                 self.usable += 1
                 return track
         if not self.dry:
@@ -150,6 +152,14 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
     from racing.fusion.controller import FusionController
     clock = hardware.clock
     controller_cls = recording_controller_class(SupervisedController, rec, "supervised", clock)
+    if perception is not None and not dry:
+        class RequiredCameraController(controller_cls):
+            def step(self, sensors, track, now_s):
+                command = super().step(sensors, track, now_s)
+                if not self.inner.debug.camera_ok:
+                    raise SupervisorStop("CAMERA_GUIDANCE_UNUSABLE")
+                return command
+        controller_cls = RequiredCameraController
     controller = controller_cls(FusionController(resolved.fusion), resolved.supervisor)
     adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max)
     sonar = hardware.sonar if isinstance(hardware.sonar, RecordingSonar) else RecordingSonar(hardware.sonar, rec)
