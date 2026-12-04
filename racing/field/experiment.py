@@ -43,7 +43,7 @@ import shutil
 import sys
 import time
 import traceback
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -819,8 +819,12 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     from racing.field import race_session
     store_path = ctx.store.path
     prev = ctx.session.state["runs"][-1] if ctx.session.state["runs"] else None
-    diff = P.param_diff(res.fusion, res.hw)
     perception = camera_perception(ctx.data) if getattr(ctx.args, "camera_control", False) else None
+    lookahead = getattr(ctx.args, "camera_lookahead_m", None)
+    if perception is not None and lookahead is not None:
+        res.fusion.steering = replace(res.fusion.steering, lookahead_m=lookahead)
+        ctx.echo(f"  experimental camera lookahead: {lookahead:.2f} m")
+    diff = P.param_diff(res.fusion, res.hw)
     meta = {"tool": "experiment", "mode": "practice", "session": ctx.session.state["id"], "dry": dry,
             "pc_fake": ctx.pc_fake, "profile": res.summary(), "battery_v": ctx.session.state.get("battery_v"),
             "track_id": ctx.session.state.get("track_id"), "operator": ctx.session.state.get("operator"),
@@ -1070,6 +1074,7 @@ def build_parser():
     video.add_argument("--record-video", action="store_true", help="record the camera in the background")
     video.add_argument("--no-video", action="store_true", help="do not record video (default)")
     ap.add_argument("--camera-control", action="store_true", help="experimental B camera fusion; live stops on guidance loss")
+    ap.add_argument("--camera-lookahead-m", type=float, help="optional field-only pure pursuit lookahead (0.35-0.60 m); default unchanged")
     ap.add_argument("--video-every", type=int, default=1)
     ap.add_argument("--max-run-s", type=float, default=30.0)
     ap.add_argument("--dry-seconds", type=float, default=15.0)
@@ -1101,6 +1106,8 @@ def main(argv=None, input_fn: Callable = input, echo: Callable = print, script=N
         return status(a.measurements, a.out_base, echo)
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.camera_lookahead_m is not None and (not args.camera_control or not 0.35 <= args.camera_lookahead_m <= 0.60):
+        ap.error("--camera-lookahead-m requires --camera-control and a value in [0.35, 0.60]")
     if args.camera_control and args.pc_fake:
         ap.error("--camera-control needs a real camera; use unit tests for the guidance adapter")
     if args.analyze:
