@@ -16,6 +16,7 @@ from racing.simulation.track_topology import ApproachCue
 @dataclass(frozen=True)
 class StrategyConfig:
     # Initial engineering hypotheses, to fit on real runs, not simulator optimum.
+    scope: str = "post_s"
     right_bias_m: float = .03
     approach_m: float = .65
     turn_angle_rad: float = .16
@@ -24,7 +25,7 @@ class StrategyConfig:
     exit_front_m: float = .65
 
     def __post_init__(self):
-        if not (0 <= self.right_bias_m <= .05 and .45 <= self.approach_m <= .85
+        if not (self.scope in ("post_s", "all_corners") and 0 <= self.right_bias_m <= .05 and .45 <= self.approach_m <= .85
                 and .08 <= self.turn_angle_rad <= .25 and 2 <= self.turn_hold_s <= 6
                 and type(self.confirm_frames) is int and 2 <= self.confirm_frames <= 4
                 and .6 <= self.exit_front_m <= .95):
@@ -121,8 +122,10 @@ class IntegratedFusion:
             b.mode="STRATEGY_"+reason.upper()
             return ControlCommand(0.,cmd.steering_rad)
         if not b.camera_ok:
+            self.confirm=self.pending_dir=0
             return stop("camera_unavailable")
         if cmd.motor_pwm<=0:
+            self.confirm=self.pending_dir=0
             self.reason="baseline_stop"
             return cmd
         if self.direction and now-self.started>self.cfg.turn_hold_s:
@@ -166,6 +169,11 @@ class IntegratedFusion:
             return ControlCommand(min(cmd.motor_pwm,.30),d*min(self.p.vehicle.max_steering_rad,
                         max(self.cfg.turn_angle_rad,d*cmd.steering_rad)))
 
+        if self.cfg.scope=="post_s" and not self.post:
+            self.state="straight"
+            self.confirm=self.pending_dir=0
+            return cmd
+
         # A known next direction is a prior, not evidence of open space.
         close=f is not None and self.p.speed.front_stop_m < f <= self.cfg.approach_m
         proposed=cam_dir if close and cam_dir and side_dir in (0,cam_dir) else 0
@@ -174,7 +182,7 @@ class IntegratedFusion:
         if fresh_frame:
             self.confirm=self.confirm+1 if proposed and proposed==self.pending_dir else int(bool(proposed))
             self.pending_dir=proposed
-        if proposed and self.confirm>=self.cfg.confirm_frames and b.near_wall!=proposed:
+        if fresh_frame and proposed and self.confirm>=self.cfg.confirm_frames and b.near_wall!=proposed:
             self.direction=proposed
             self.state="turn"
             self.started=now
@@ -193,8 +201,9 @@ class IntegratedFusion:
                 and r>self.p.corner.side_near_m+.03 and not b.near_wall):
             self.state="prepare_left"
             self.reason="right_bias"
-            correction=self.p.steering.k_center*self.cfg.right_bias_m
-            steer=max(-self.p.vehicle.max_steering_rad,cmd.steering_rad-min(.08,correction))
+            offset=(l-r)/2
+            correction=min(.08,max(0.,self.p.steering.k_center*(self.cfg.right_bias_m-offset)))
+            steer=max(-self.p.vehicle.max_steering_rad,cmd.steering_rad-correction)
             return ControlCommand(min(cmd.motor_pwm,.30),steer)
         self.state="prepare_left" if self.post else "straight"
         return cmd
