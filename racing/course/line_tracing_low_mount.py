@@ -103,7 +103,8 @@ SPEED_GO = 40                    # speed when leaving on green
 # ---- Camera geometry and line detection ----
 PROC_W, PROC_H = 320, 240
 # 12/03 (later): camera moved back onto the body front (it was 3 cm ahead of it).
-CAMERA_HEIGHT_CM = 2.4           # floor to centre of lens (1.9 -> 2.4, camera remounted 12/03)
+# 12/04 final hardware: lens 4.2 cm below the deck, deck 6.7 cm above the floor.
+CAMERA_HEIGHT_CM = 2.5           # floor to centre of lens (1.9 -> 2.4 12/03 -> 2.5 12/04 measured)
 # Down from horizontal. 13.7 deg came from the closest visible point (3.5 cm
 # ahead of the body front at 2.4 cm height). 12/03 dry-run images on a
 # straight tape gave a different answer: the tape width in the image at
@@ -127,8 +128,8 @@ CAMERA_TILT_DEG = 3.5
 # full sensor; was a 48 deg estimate before 12/03.
 CAMERA_VFOV_DEG = 41.4
 # Lens offset from the vehicle centre, positive to the right (12/03 measured:
-# 7.5 mm left of centre).
-CAMERA_X_CM = -0.75
+# 7.5 mm left of centre; 12/04 final hardware: 5 mm left of centre).
+CAMERA_X_CM = -0.5
 # [CALIB] Camera yaw: how many degrees the camera points to the RIGHT of the
 # car's straight-ahead direction (negative = to the left). Measure with the car
 # placed straight on a straight line and --dry --show: if "heading" is not 0
