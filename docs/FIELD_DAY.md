@@ -1,5 +1,7 @@
 # 현장 5시간 가이드 (A1 실측 · Line/신호등 · Racing · 데이터 확보)
 
+> **12/04 최종 하드웨어 갱신 (B `dd45316`)**: 카메라 높이 25 mm, 좌측 편심 5 mm, 하향각 11.8°(영상 보정 추정), VFOV 41.4°(사양), 후륜→렌즈 210 mm(기존 기준 유도). 측정 JSON과 템플릿 반영 완료. 아래 12/03 카메라 수치·편심 미확정 설명은 과거 이력이며 현재 값을 대체하지 않는다. Yaw·Roll·실제 FPS·지연 및 Racing Perception은 검증 필요. 연습은 `docs/EXPERIMENT.md`의 통합 실행기를 우선 사용한다. 기존 ±0.8 원 주행 데이터 재사용, ±1.0·최소 duty·속도·정지거리·초음파 주기와 유효 거리는 미측정이다.
+
 브랜치 `feat/field-day-kit` = B `feat/b-fusion-racing`(`f1075aa`, 12/03 라인·신호등 실차 반영) + A2 `feat/a2-v2`(`10dfb6c`) + 현장 도구 `racing/field/`.
 B의 라인트레이싱 튜닝값·하드웨어·Fusion 코드는 **수정하지 않았다**. 예외는 `racing/fusion/steering_circle.py`의 측정 범위 계산뿐이다(아래). 도구는 B의 `Car` / `PiCam` / `SideSonar` / `UltrasonicReader` / `run_course.main`을 import하거나 감싸서 쓴다.
 
