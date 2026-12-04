@@ -240,6 +240,17 @@ CENTER_CREEP_CM_S = 35.0
 # 8.4 -> 11.4 cm while "driving forward"), so most of each move went the
 # wrong way and the steering made the heading worse (-11 -> -20 deg).
 CENTER_PAUSE_S = 0.25
+# 12/04 log d7d87796: the car keeps rolling for most of a pause (reverse
+# command 0.35 s, then the line end went 10 -> 14 cm during the following
+# pause), so the wheels must keep the steering of the move the car is still
+# coasting in: the reverse steering in the pause after reversing, straight in
+# the pause before reversing (was: already the reverse steering while the car
+# still rolled forward, which turned it the wrong way).
+# Heading is only taken from frames whose visible line reaches at least this
+# far (cm ahead of the lens). Closer to the line end the line is a few cm long
+# and the heading jumped from -15 to +10 deg (same log), which reversed the
+# reverse steering.
+CENTER_PSI_MIN_END_CM = 12.0
 # [CALIB] Extra forward drive after the final stop decision (the car is still
 # moving then). 12/03: the car stopped a little short of the light; 3-5 cm
 # more was wanted. 0.12 s at ~33 cm/s is about 4 cm. 0 turns it off.
@@ -762,7 +773,8 @@ class FinishAlignment:
 
     def _centre(self, line, sides):
         """Update heading and the centre offset at the rear axle; return (centre_rear, source)."""
-        if line["found"]:
+        end = line.get("end_cm")
+        if line["found"] and (end is None or end >= CENTER_PSI_MIN_END_CM):
             self.psi = line["e_psi"]
         slope = math.tan(self.psi)
         wall = wall_centre_cm(sides)
@@ -868,8 +880,9 @@ class FinishAlignment:
         if self.state == "CENTER_BACK":
             elapsed = now - self.since - CENTER_PAUSE_S
             if elapsed < 0:
-                # Let the car come to rest first; turn the wheels already.
-                return float(np.clip(self._back_steer(), -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), 0.0
+                # Let the car come to rest first. It still rolls forward here,
+                # so keep the wheels straight (see CENTER_PSI_MIN_END_CM).
+                return 0.0, 0.0
             wall = wall_centre_cm(sides)
             self.no_wall = 0 if wall is not None else self.no_wall + 1
             too_close = sides is not None and any(
@@ -895,7 +908,8 @@ class FinishAlignment:
             elapsed = now - self.since - CENTER_PAUSE_S
             if elapsed < 0:
                 self.end_ready = 0
-                return 0.0, 0.0            # come to rest after reversing
+                # The car is still rolling backwards: keep the reverse steering.
+                return float(np.clip(self._back_steer(), -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), 0.0
             if line["found"]:
                 self.seen_fwd = True
                 self.last_end = line.get("end_cm")
@@ -935,13 +949,13 @@ class FinishAlignment:
                     return 0.0, CENTER_PWM
             else:
                 wall = wall_centre_cm(sides)
-                slope = math.tan(line["e_psi"])
+                slope = math.tan(self.psi)       # heading from a long enough line only
                 if wall is not None:
                     # Corridor centre at the near look-ahead point.
                     target = wall + slope * (self.view.near + SIDE_SENSOR_BEHIND_LENS_CM)
                 else:
                     target = line["lateral_cm"]
-                steer = args.k_y * target / ERROR_SCALE_CM + args.k_psi * line["e_psi"]
+                steer = args.k_y * target / ERROR_SCALE_CM + args.k_psi * self.psi
                 return (float(np.clip(steer, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT)),
                         CENTER_PWM)
             if self.state == "CENTER_BACK":
