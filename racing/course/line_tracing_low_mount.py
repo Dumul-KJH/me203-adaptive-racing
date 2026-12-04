@@ -69,7 +69,8 @@ MAX_STEER_RATE = 4.5
 # If the car loses the line in the sharpest bend, try --curve-outside-cm 1.0.
 # 2.0 -> 2.5, 12/04: right rear wheel stayed in but only just; a little wider.
 # At full lock the aim (2.5 cm) is close to the edge of the near row (~3.1 cm).
-CURVE_OUTSIDE_CM = 2.5
+# 2.5 -> 2.85, 12/04 field runs: chosen on the car (3.0 turned too little).
+CURVE_OUTSIDE_CM = 2.85
 # [CALIB] Lost line in a corner. The camera only sees about 6-15 cm ahead, so
 # in a sharp bend the line can leave the image before the car has turned
 # enough (12/03 video). Instead of stopping at once, keep turning at full
