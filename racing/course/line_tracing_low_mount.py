@@ -226,6 +226,21 @@ SONAR_MAX_AGE_S = 0.15
 LIGHT_MIN_FRAC = 0.001          # area of one connected colour region
 LIGHT_CONFIRM = 2
 STOP_SETTLE_S = 0.30
+# Safer GO (12/04). Since the near-level remount the camera sees the whole
+# room, and any green thing in it (chair, shirt, door sign) used to count as
+# the green light. Now, at the final stop, green only starts the car if
+#   1. red is not seen in the same frame (as before),
+#   2. it is new: not where green was already seen while the light was red
+#      (that is background), and
+#   3. it is where red was seen (red pixels grown by GREEN_NEAR_PX) for
+#      GO_CONFIRM frames in a row, or, anywhere else, without a break for
+#      GREEN_ELSEWHERE_S (in case the green lamp sits further from the red one).
+GO_CONFIRM = 4                   # [CALIB] frames (~0.13 s at 30 fps)
+GREEN_NEAR_PX = 25               # [CALIB] processed-image px (320x240) around red pixels
+GREEN_ELSEWHERE_S = 1.0          # [CALIB] new green away from the red light: GO after this long
+GREEN_BG_OVERLAP = 0.5           # region counted as background above this overlap share
+_NEAR_KERNEL = np.ones((2 * GREEN_NEAR_PX + 1, 2 * GREEN_NEAR_PX + 1), np.uint8)
+_BG_KERNEL = np.ones((5, 5), np.uint8)
 TRACK_WIDTH_CM = 35.0
 
 # Measure horizontally with the car on level ground. Replace None with cm values.
@@ -264,21 +279,25 @@ def detect_light(small):
     green = (h >= 40) & (h <= 90) & bright
 
     def largest_region(mask):
-        count, _, stats, _ = cv2.connectedComponentsWithStats(
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
             mask.astype(np.uint8), connectivity=8)
         if count < 2:
-            return 0.0, -1.0
-        _, y, width, height, area = stats[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])]
+            return 0.0, -1.0, None
+        index = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+        _, y, width, height, area = stats[index]
         if width < 3 or height < 2:
-            return 0.0, -1.0
-        return area / mask.size, (y + height - 1) / (mask.shape[0] - 1)
+            return 0.0, -1.0, None
+        return area / mask.size, (y + height - 1) / (mask.shape[0] - 1), labels == index
 
-    red_area, red_bottom = largest_region(red)
-    green_area, green_bottom = largest_region(green)
+    red_area, red_bottom, _ = largest_region(red)
+    green_area, green_bottom, green_region = largest_region(green)
     return {
         "red": red_area, "green": green_area,
         "red_bot": red_bottom, "green_bot": green_bottom,
         "color_mask": (red | green).astype(np.uint8),
+        "red_mask": red.astype(np.uint8),        # all red pixels
+        "green_mask": green.astype(np.uint8),    # all green pixels
+        "green_region": green_region,            # largest green region (bool) or None
     }
 
 
@@ -695,6 +714,14 @@ class FinishAlignment:
         self.since = 0.0
         self.red_ready = self.green_ready = self.green_seen = self.aligned = 0
         self.end_ready = self.bad = 0
+        # Safer GO (see GO_CONFIRM): where red was seen, and where green was
+        # already seen while red was on (background), both in processed px.
+        self.red_zone = self.green_bg = None
+        self.zone_stopped = False
+        self.zone_reset = False
+        self.go_frames = 0
+        self.green_far_since = None
+        self.go_why = ""
         self.rear_error = self.clearance = None
         self.tries = self.no_wall = 0
         self.back_s = 0.0
@@ -747,6 +774,47 @@ class FinishAlignment:
         # Reversing: steer towards the side the rear axle should move to.
         return CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
 
+    def _light_zones(self, now, light, red_seen, green_seen):
+        """Remember where the red light is and which green is background; count GO frames."""
+        stopped = self.state == "WAIT_GREEN"
+        if stopped != self.zone_stopped:
+            # Entered (or left) the final stop: the next red starts a new zone
+            # (until then the zone from the approach is kept).
+            self.zone_stopped, self.zone_reset = stopped, True
+            self.green_bg = None
+        red_mask = light.get("red_mask")
+        if red_seen and red_mask is not None:
+            grown = cv2.dilate(red_mask, _NEAR_KERNEL) > 0
+            if stopped and not self.zone_reset and self.red_zone is not None:
+                self.red_zone |= grown          # car stands still: collect every red frame
+            else:
+                self.red_zone = grown           # moving: only the latest position counts
+            self.zone_reset = False
+            green_mask = light.get("green_mask")
+            if stopped and green_mask is not None and green_mask.any():
+                seen = cv2.dilate(green_mask, _BG_KERNEL) > 0
+                self.green_bg = seen if self.green_bg is None else (self.green_bg | seen)
+
+        region = light.get("green_region")
+        new = near = False
+        if stopped and green_seen and region is not None:
+            size = int(region.sum())
+            new = size > 0 and (self.green_bg is None
+                                or (region & self.green_bg).sum() <= GREEN_BG_OVERLAP * size)
+            near = new and self.red_zone is not None and bool((region & self.red_zone).any())
+            if not new and self.go_why != "background":
+                print(f"[{now:5.2f}s] green ignored: it was there while the light was red")
+                self.go_why = "background"
+        self.go_frames = self.go_frames + 1 if near else 0
+        if new and not near:
+            self.green_far_since = self.green_far_since if self.green_far_since is not None else now
+        else:
+            self.green_far_since = None
+        if near:
+            self.go_why = f"new green where the red light was, {self.go_frames} frames"
+        elif new:
+            self.go_why = f"new green away from the red light for {now - self.green_far_since:.2f} s"
+
     def _final(self, now):
         """Final stop decided: drive the extra distance first, then settle."""
         if FINAL_ADVANCE_S > 0:
@@ -764,6 +832,7 @@ class FinishAlignment:
         self.red_ready = self.red_ready + 1 if red_seen and light["red_bot"] >= args.stop_row else 0
         self.green_ready = self.green_ready + 1 if green_seen and light["green_bot"] >= args.stop_row else 0
         self.green_seen = self.green_seen + 1 if green_seen else 0
+        self._light_zones(now, light, red_seen, green_seen)
         end = line.get("end_cm") if line["found"] else None
         self.end_ready = self.end_ready + 1 if end is not None and end <= args.stop_end_cm else 0
 
@@ -910,7 +979,10 @@ class FinishAlignment:
             return float(np.clip(steer, -REVERSE_STEER_LIMIT, REVERSE_STEER_LIMIT)), -args.reverse_pwm
 
         if self.state == "WAIT_GREEN":
-            if self.green_seen >= LIGHT_CONFIRM and now - self.since >= STOP_SETTLE_S:
+            go = self.go_frames >= GO_CONFIRM or (
+                self.green_far_since is not None and now - self.green_far_since >= GREEN_ELSEWHERE_S)
+            if go and now - self.since >= STOP_SETTLE_S:
+                print(f"[{now:5.2f}s] GO: {self.go_why}")
                 self.state, self.since = "GO", now
             else:
                 return 0.0, 0.0
