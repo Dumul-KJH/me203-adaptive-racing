@@ -60,7 +60,14 @@ MAX_STEER_RATE = 4.5
 # +/-3.5 cm, so keep this below about 3. 0 = off (old behaviour).
 # 2.0 -> 0.0, 12/03: on the test mat's sharp 90 deg bend the car under-steered
 # and lost the line; keep it off unless a gentler course needs it.
-CURVE_OUTSIDE_CM = 0.0
+# 0.0 -> 2.0, 12/04 (log e7261176, video b03af429): after the near-level
+# remount (near look-ahead 6 cm) the car cut the inside of the left bend: the
+# line stayed +1 to +1.9 cm to the right of the camera at -30 to -47 deg
+# heading and steering -0.5 to -1.0, and the rear ran further inside. With
+# steering ~-0.65 a 2.0 cm setting moves the aim ~1.3 cm outwards, so the
+# camera runs just outside the line. The near row now sees about +/-3.1 cm.
+# If the car loses the line in the sharpest bend, try --curve-outside-cm 1.0.
+CURVE_OUTSIDE_CM = 2.0
 # [CALIB] Lost line in a corner. The camera only sees about 6-15 cm ahead, so
 # in a sharp bend the line can leave the image before the car has turned
 # enough (12/03 video). Instead of stopping at once, keep turning at full
