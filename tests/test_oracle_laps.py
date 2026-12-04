@@ -1,9 +1,10 @@
 """Oracle-only geometry and tracking regression, never hardware approval."""
 import importlib.util
 import math
+import random
 import unittest
 
-from racing.simulation.oracle_laps import steering_request, speed_envelope, simulate
+from racing.simulation.oracle_laps import steering_request, speed_envelope, simulate, guarded_step
 from racing.simulation.measured_track import Dimensions
 from racing.simulation.min_curvature import optimize
 
@@ -23,6 +24,22 @@ class OracleMathTests(unittest.TestCase):
             self.assertLessEqual(v[i]**2*abs(k[i]),.8+1e-9)
             self.assertLessEqual(v[j]**2-v[i]**2,2*1.2*ds[i]+1e-9)
             self.assertLessEqual(v[i]**2-v[j]**2,2*1.5*ds[i]+1e-9)
+
+    def test_guarded_reachable_sequence(self):
+        rng=random.Random(6)
+        v=steer=0.
+        for _ in range(10000):
+            ns,nv=guarded_step(v,steer,rng.uniform(-.31,.31),rng.uniform(0.,2.),
+                               .02,1.2,1.8,2.,1.5)
+            self.assertLessEqual(abs(ns-steer),.03+1e-9)
+            self.assertGreaterEqual(nv-v,-.04-1e-9)
+            self.assertLessEqual(nv-v,.036+1e-9)
+            self.assertLessEqual(max(v,nv)**2*abs(math.tan(ns)/.18),1.2+1e-9)
+            steer,v=ns,nv
+
+    def test_infeasible_prior_state(self):
+        with self.assertRaises(ValueError):
+            guarded_step(2.,.3,.3,0.,.02,1.2,1.8,2.,1.5)
 
     def test_invalid_envelope(self):
         with self.assertRaises(ValueError):
