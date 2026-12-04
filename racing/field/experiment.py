@@ -831,6 +831,9 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     if perception is not None and side_near is not None:
         res.fusion.corner = replace(res.fusion.corner, side_near_m=side_near)
         ctx.echo(f"  experimental side-wall steering threshold: {side_near:.2f} m")
+    strategy_shadow = getattr(ctx.args, "strategy_shadow", False)
+    if strategy_shadow and (perception is None or res.profile.name != "slow-08" or res.hw.max_duty > 30):
+        raise Failed("strategy shadow requires camera and measured slow-08 <=30%")
     diff = P.param_diff(res.fusion, res.hw)
     meta = {"tool": "experiment", "mode": "practice", "session": ctx.session.state["id"], "dry": dry,
             "pc_fake": ctx.pc_fake, "profile": res.summary(), "battery_v": ctx.session.state.get("battery_v"),
@@ -839,6 +842,7 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
             "measurements": ctx.data, "fusion_params": asdict(res.fusion), "hardware_params": asdict(res.hw),
             "supervisor_params": asdict(res.supervisor), "param_diff_from_b_defaults": diff,
             "camera_control": perception is not None,
+            "strategy_shadow": strategy_shadow,
             "perception_params": asdict(perception) if perception is not None else None,
             "changed_since_previous_run": _changes(prev, diff, sha256(store_path)),
             "frame_orientation": "as captured by PiCam (pipelines rotate by 180 deg)"}
@@ -852,7 +856,8 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     try:
         hw.car = RecordingCarProxy(hw.car, rec, servo_duty_fn(ctx.pc_fake))
         end = race_session.run_race(hw, res, rec, run_dir, dry, max_run_s, camera_factory(ctx, hw.clock),
-                                    echo=ctx.echo, **({"perception": perception} if perception is not None else {}))
+                                    echo=ctx.echo, **({"perception": perception} if perception is not None else {}),
+                                    **({"strategy_shadow": True} if strategy_shadow else {}))
     except Exception as error:             # motor already 0 (run_race finally); report and keep the session
         end = {"end_reason": f"exception: {type(error).__name__}: {error}"}
         ctx.echo(traceback.format_exc(limit=6))
@@ -1081,6 +1086,7 @@ def build_parser():
     video.add_argument("--record-video", action="store_true", help="record the camera in the background")
     video.add_argument("--no-video", action="store_true", help="do not record video (default)")
     ap.add_argument("--camera-control", action="store_true", help="experimental B camera fusion; live stops on guidance loss")
+    ap.add_argument("--strategy-shadow", action="store_true", help="compare post-S proposals in logs only; actual policy unchanged")
     ap.add_argument("--camera-fixed-pitch", action="store_true", help="field-only: disable dynamic pitch estimation and use stored resting tilt; default unchanged")
     ap.add_argument("--camera-lookahead-m", type=float, help="optional field-only pure pursuit lookahead (0.35-0.60 m); default unchanged")
     ap.add_argument("--camera-side-near-m", type=float, help="field-only earlier near-wall steering (0.08-0.12 m); does not change safety stop distances")
@@ -1119,6 +1125,8 @@ def main(argv=None, input_fn: Callable = input, echo: Callable = print, script=N
         ap.error("--camera-lookahead-m requires --camera-control and a value in [0.35, 0.60]")
     if args.camera_side_near_m is not None and (not args.camera_control or not 0.08 <= args.camera_side_near_m <= 0.12):
         ap.error("--camera-side-near-m requires --camera-control and a value in [0.08, 0.12]")
+    if args.strategy_shadow and (not args.camera_control or args.profile != "slow-08" or not args.resume or not args.record_video):
+        ap.error("--strategy-shadow requires --resume --profile slow-08 --camera-control --record-video")
     if args.camera_fixed_pitch and not args.camera_control:
         ap.error("--camera-fixed-pitch requires --camera-control")
     if args.camera_control and args.pc_fake:
