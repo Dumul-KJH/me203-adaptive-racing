@@ -941,6 +941,19 @@ def phase_race(ctx: Ctx) -> int:
         fused = sum(n for mode, n in modes.items() if mode.startswith(("FUSION", "CAMERA_ONLY")))
         if fused < 10 or fused / max(1, sum(modes.values())) < 0.8:
             problems.append("camera-guided controller modes in fewer than 80% of dry steps or fewer than 10 steps")
+        # A stationary camera may consistently request a turn on a bend, but
+        # opposing large commands in the same stationary run are not acceptable.
+        import csv
+        command_path = run_dir / "command.csv"
+        if command_path.exists():
+            with command_path.open(newline="") as stream:
+                steer = [float(r["car_steer"]) for r in csv.DictReader(stream) if r.get("car_steer")]
+            if steer:
+                ctx.echo(f"  stationary steer range: {min(steer):+.3f} .. {max(steer):+.3f}")
+                if min(steer) <= -0.5 and max(steer) >= 0.5:
+                    problems.append("unstable stationary camera steering: strong commands in both directions")
+        else:
+            problems.append("camera-control dry run missing command.csv")
     for p in problems:
         ctx.echo(f"  DRY PROBLEM: {p}")
     ctx.session.mark("dry", "done" if not problems else "failed", {"run_dir": str(run_dir), "problems": problems})
