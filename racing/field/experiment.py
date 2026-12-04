@@ -824,6 +824,10 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     if perception is not None and lookahead is not None:
         res.fusion.steering = replace(res.fusion.steering, lookahead_m=lookahead)
         ctx.echo(f"  experimental camera lookahead: {lookahead:.2f} m")
+    side_near = getattr(ctx.args, "camera_side_near_m", None)
+    if perception is not None and side_near is not None:
+        res.fusion.corner = replace(res.fusion.corner, side_near_m=side_near)
+        ctx.echo(f"  experimental side-wall steering threshold: {side_near:.2f} m")
     diff = P.param_diff(res.fusion, res.hw)
     meta = {"tool": "experiment", "mode": "practice", "session": ctx.session.state["id"], "dry": dry,
             "pc_fake": ctx.pc_fake, "profile": res.summary(), "battery_v": ctx.session.state.get("battery_v"),
@@ -1075,6 +1079,7 @@ def build_parser():
     video.add_argument("--no-video", action="store_true", help="do not record video (default)")
     ap.add_argument("--camera-control", action="store_true", help="experimental B camera fusion; live stops on guidance loss")
     ap.add_argument("--camera-lookahead-m", type=float, help="optional field-only pure pursuit lookahead (0.35-0.60 m); default unchanged")
+    ap.add_argument("--camera-side-near-m", type=float, help="field-only earlier near-wall steering (0.08-0.12 m); does not change safety stop distances")
     ap.add_argument("--video-every", type=int, default=1)
     ap.add_argument("--max-run-s", type=float, default=30.0)
     ap.add_argument("--dry-seconds", type=float, default=15.0)
@@ -1108,6 +1113,8 @@ def main(argv=None, input_fn: Callable = input, echo: Callable = print, script=N
     args = ap.parse_args(argv)
     if args.camera_lookahead_m is not None and (not args.camera_control or not 0.35 <= args.camera_lookahead_m <= 0.60):
         ap.error("--camera-lookahead-m requires --camera-control and a value in [0.35, 0.60]")
+    if args.camera_side_near_m is not None and (not args.camera_control or not 0.08 <= args.camera_side_near_m <= 0.12):
+        ap.error("--camera-side-near-m requires --camera-control and a value in [0.08, 0.12]")
     if args.camera_control and args.pc_fake:
         ap.error("--camera-control needs a real camera; use unit tests for the guidance adapter")
     if args.analyze:
