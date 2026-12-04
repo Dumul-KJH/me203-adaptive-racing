@@ -114,16 +114,20 @@ CAMERA_HEIGHT_CM = 2.5           # floor to centre of lens (1.9 -> 2.4 12/03 -> 
 # 2.1 cm ahead of the lens, so either the camera tilted further or the lens
 # sits ~1.4 cm ahead of the body front. With 13.7 the "4.5 / 15 cm" rows
 # were really ~2.6 / 5.6 cm ahead.
-# 12/04 camera remounted, much closer to level: two upright 640x480 preview
-# images of a straight white strip (2.0 cm) with a cross strip. Vanishing
-# point of the strip edges at row ~195-207 (of 480) -> 2.9-4.1 deg, best fit
-# 3.65; the floor/wall edge (row ~206) is just below it. Strip width over
-# (row - horizon) = 0.81-0.88 = width / height, i.e. height 2.3-2.5 cm with
-# 2.0 cm tape, so CAMERA_HEIGHT_CM 2.4 still fits. Estimate; re-check with a
-# measured lens-to-cross-strip distance D: tilt = atan(2.4 / D) - angle of
-# that row below the image centre.
-# Roll (12/04, cross strip): -0.1 deg (within +/-0.5) -> treated as 0.
-CAMERA_TILT_DEG = 3.5
+# 12/04 final hardware (camera bracket), upright 640x480 preview of a straight
+# 2 cm strip with a cross strip, plus tape measurements:
+# - vanishing point of the strip edges at row 107-113 of 480 -> 11.3-11.8 deg
+#   (with the official VFOV 41.4 deg);
+# - cross strip near edge measured 8.9 cm ahead of the body, seen at row 279.4
+#   -> 12.1 deg (the vanishing-point tilt gives 9.2 cm instead);
+# - its near edge, measured 5.8 cm long, spans ~409 px -> 6.1 cm at 9.2 cm (ok);
+# - strip width over (row - horizon) = 0.82-0.84 = width / height -> 2.4 cm
+#   height with the 2.0 cm tape (2.5 cm measured);
+# - closest visible ground measured ~3.3 cm ahead of the lens (model: 4.0 cm).
+# 11.8 = between the two tilt estimates. (Earlier 12/04 mount: 3.5 deg.)
+# Cross strip near edge slope -1.2 deg: roll ~-1 deg or the strip not square,
+# not used by the line tracer.
+CAMERA_TILT_DEG = 11.8
 # Official camera VFOV (HFOV 53.5 deg). Assumes the 640x480 stream uses the
 # full sensor; was a 48 deg estimate before 12/03.
 CAMERA_VFOV_DEG = 41.4
@@ -149,6 +153,8 @@ CAMERA_YAW_DEG = 0.0
 # 6.0 -> 4.5, 12/03: see the line closer to the car so it stays in view in sharp bends.
 # 4.5 -> 6.0, 12/04: with the 3.5 deg remount the closest visible ground point
 # is ~5.4 cm ahead of the lens, so 4.5 cm is outside the image.
+# 12/04 final mount (11.8 deg): ground visible from ~4.0 cm; 6 cm kept so the
+# bend tuning (CURVE_OUTSIDE_CM, near row sees about +/-3.2 cm) still applies.
 NEAR_CM, FAR_CM = 6.0, 15.0
 ERROR_SCALE_CM = 5.0             # controller's lateral error unit
 SAT_MAX = 90
