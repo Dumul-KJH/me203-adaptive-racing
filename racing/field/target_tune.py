@@ -54,6 +54,7 @@ class Tuning:
     predictive_corner: bool = False
     camera_sonar_fusion: bool = False
     image_corner: bool = False
+    course_prior_start: int = 0
 
     def validate(self):
         ranges = {
@@ -77,6 +78,10 @@ class Tuning:
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.course_prior_start) is not int or not 0<=self.course_prior_start<=6:
+            raise ValueError("course_prior_start must be 0 (off) or 1..6")
+        if self.course_prior_start and not self.image_corner:
+            raise ValueError("course_prior_start requires image_corner")
         if type(self.image_corner) is not bool:
             raise ValueError("image_corner must be a boolean")
         if type(self.camera_sonar_fusion) is not bool:
@@ -366,6 +371,9 @@ class TunedTargetRace(TargetRace):
         from racing.field.image_corner import ImageTurnMemory, ImageEntryHandoff
         self._image_memory=ImageTurnMemory()
         self._image_handoff=ImageEntryHandoff()
+        from racing.field.course_prior import CoursePrior
+        self.course_prior=CoursePrior(self.tune.course_prior_start) if self.tune.course_prior_start else None
+        self.course_cue_rejected=0
         self._image_entry=False
         self._image_hold=False
         self._echo_left = SideEchoCheck()
@@ -375,6 +383,7 @@ class TunedTargetRace(TargetRace):
         self._camera_lead_mode = ""
         self._image_entry=False
         self._image_hold=False
+        self.course_cue_rejected=0
         left, lp = self._echo_left.update(sensors.left, now_s)
         right, rp = self._echo_right.update(sensors.right, now_s)
         cmd = super().step(SensorData(left, sensors.front, right), track, now_s)
@@ -401,6 +410,36 @@ class TunedTargetRace(TargetRace):
         elif self._camera_lead_mode and self.debug.mode in ("US_ONLY","CAM_ASSIST"):
             self.debug.mode=self._camera_lead_mode
         return cmd
+
+    def observe_course(self,sensors,now_s,command,supervised):
+        """Called after independent supervisor; never changes its output."""
+        prior=self.course_prior
+        if prior is None:
+            return
+        moving=command.motor_pwm>0
+        direction=0
+        if (moving and supervised.turn_source=="ultrasonic"
+                and supervised.turn_dir in (-1,1)
+                and supervised.turn_dir*command.steering_rad>=.12):
+            direction=supervised.turn_dir
+        l,r,f=(sensors.left,sensors.right,sensors.front)
+        fresh=all(self._range_ok(x,now_s) for x in (l,r,f))
+        exit_ok=(fresh and not supervised.turn_dir
+                 and not self._candidate and not self._uncertain
+                 and not self._assist and self._c6_since is None
+                 and not supervised.near_wall and not self._image_entry
+                 and self._normal(l.distance_m,r.distance_m)
+                 and min(l.distance_m,r.distance_m)>=.11
+                 and abs(l.distance_m-r.distance_m)<=.10
+                 and f.distance_m>=.60
+                 and abs(l.captured_at_s-r.captured_at_s)<=.075
+                 and abs(command.steering_rad)<=.18)
+        before=prior.state()
+        prior.observe(now_s,direction,moving,exit_ok,(l.captured_at_s,r.captured_at_s))
+        if prior.state()!=before:
+            self._image_handoff.reset()
+            if not self._image_memory.exiting:
+                self._image_memory.reset()
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
         steer = super()._ultrasonic_only_steer(now_s, front, left, right, offset, opening, us_steer)
@@ -432,6 +471,20 @@ class TunedTargetRace(TargetRace):
             cue=getattr(v,"image_cue",None)
             from racing.field.image_corner import entry_clearance
             handoff=self._image_handoff
+            prior=self.course_prior
+            if prior is not None:
+                if not prior.expected or prior.active:
+                    handoff.reset()
+                    return steer
+                if (cue is not None and self._camera_ok(v,now_s)
+                        and cue.direction and not prior.allows(cue.direction)):
+                    # Do not seed either direction memory with a rejected cue.
+                    # Also do not pretend a contradictory frame supports a hold.
+                    self.course_cue_rejected=cue.direction
+                    handoff.reset()
+                    if not self._image_memory.confirmed:
+                        self._image_memory.reset()
+                    return steer
             if self._candidate or self._turn_dir or self._c6_since is not None or self._assist:
                 handoff.reset()
                 return steer

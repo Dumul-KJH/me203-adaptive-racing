@@ -280,6 +280,28 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
         rec.event("side_turn_experiment", {"enabled": True, "version": version})
     else:
         inner = trial if trial is not None else FusionController(resolved.fusion)
+    if getattr(inner,"course_prior",None) is not None:
+        rec.event("course_prior_start",{"corner":inner.course_prior.corner,
+                                        "expected":inner.course_prior.expected})
+        class CourseObservedController(controller_cls):
+            def reset(self):
+                super().reset()
+                self._course_report=None
+
+            def step(self,sensors,track,now_s):
+                command=super().step(sensors,track,now_s)
+                # Dry mode never advances the course on simulated commands.
+                if not dry:
+                    self.inner.observe_course(sensors,now_s,command,self.debug)
+                p=self.inner.course_prior
+                report=(*p.state(),self.inner.course_cue_rejected)
+                if report!=self._course_report:
+                    rec.event("course_prior",dict(now_s=now_s,corner=p.corner,
+                              expected=p.expected,active=p.active,reason=p.reason,
+                              rejected=self.inner.course_cue_rejected))
+                    self._course_report=report
+                return command
+        controller_cls=CourseObservedController
     controller = controller_cls(inner, resolved.supervisor)
     adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max,
                              mapped_observer=inner.mapped if version == "5" and not dry else
