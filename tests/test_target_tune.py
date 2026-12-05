@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from dataclasses import replace
-from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning
+from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit
 from racing.fusion.params import FusionParams
 from racing.field.supervisor import SupervisedController, SupervisorParams
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -13,6 +13,15 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_corner_flow_clearance(self):
+        self.assertAlmostEqual(corner_flow_limit(.08,60,.08),30)
+        self.assertGreater(corner_flow_limit(.11,60,.08),30)
+        self.assertLess(corner_flow_limit(.11,60,.08),60)
+        self.assertEqual(corner_flow_limit(.13,60,.08),60)
+        self.assertEqual(corner_flow_limit(.2,45,.08),45)
+        with self.assertRaises(ValueError):
+            replace(Tuning(),corner_flow_pct=56).validate()
+
     def test_invalid(self):
         for t in (replace(Tuning(),straight_pct=101),
                   replace(Tuning(),straight_pairs=1),replace(Tuning(),entry_diff_m=float("nan")),

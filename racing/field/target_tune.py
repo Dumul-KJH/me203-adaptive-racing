@@ -40,6 +40,8 @@ class Tuning:
     c6_exit_yaw: float = .9
     straight_hold_s: float = .18
     cruise_pct: float = 40
+    corner_flow_pct: float = 30
+    corner_flow_s: float = .45
 
     def validate(self):
         ranges = {
@@ -52,6 +54,7 @@ class Tuning:
             "straight_distance_m": (.40,.90), "straight_angle_rad": (.07,.20),
             "straight_pairs": (2,5), "c6_exit_yaw": (.70,1.30),
             "straight_hold_s": (0,.25), "cruise_pct": (25,55),
+            "corner_flow_pct": (25,55), "corner_flow_s": (0,.60),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
@@ -63,6 +66,8 @@ class Tuning:
             raise ValueError("require fallback <= approach <= curve <= straight")
         if not self.fallback_pct <= self.c6_pct <= self.curve_pct:
             raise ValueError("require fallback <= c6 <= curve")
+        if self.corner_flow_pct > self.curve_pct:
+            raise ValueError("corner_flow_pct must not exceed curve_pct")
         if self.cruise_pct > self.straight_pct:
             raise ValueError("cruise_pct must not exceed straight_pct")
         return self
@@ -70,6 +75,15 @@ class Tuning:
 
 def load_tuning(path=TUNE_FILE):
     return Tuning(**json.loads(Path(path).read_text())).validate()
+
+
+def corner_flow_limit(gap, desired, near):
+    """Interpolate pace with side clearance; no boost at/near the wall."""
+    lower = max(.085, near + .005)
+    if gap <= lower:
+        return min(30., desired)
+    fraction = min(1., (gap-lower)/max(.02, .13-lower))
+    return min(desired, 30. + max(0., desired-30.)*fraction)
 
 
 class TunedTargetRace(TargetRace):
@@ -93,6 +107,8 @@ class TunedTargetRace(TargetRace):
         self._fast_count = 0
         self._fast_pair = None
         self._fast_last_good = None
+        self._flow_dir = 0
+        self._flow_until = -math.inf
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
         steer = super()._ultrasonic_only_steer(now_s, front, left, right, offset, opening, us_steer)
@@ -132,6 +148,7 @@ class TunedTargetRace(TargetRace):
         baseline = super()._target_pwm(sensors, track, dbg, front, steer)
         if baseline is None or not self._armed:
             self._fast_count, self._fast_pair, self._fast_last_good = 0, None, None
+            self._flow_dir, self._flow_until = 0, -math.inf
             return baseline
         t, v = self.tune, self._vision
         now = self._prev_now
@@ -173,9 +190,44 @@ class TunedTargetRace(TargetRace):
                   and now-self._fast_last_good<=t.straight_hold_s):
             self._fast_count,self._fast_pair,self._fast_last_good=0,None,None
         self._pace_mode = ""
+        # Corner flow is explicitly enabled above 30%. Retain the existing
+        # steering policy and front stop; require fresh two-sided feedback
+        # and non-conflicting vision. Never use time alone to authorize boost.
+        flow_clear = (front is not None and front >= self.p.speed.front_stop_m+.10
+                      and l is not None and r is not None and min(l,r)>=.09
+                      and vision and v.confidence>=.6 and not dbg.near_wall
+                      and self._c6_since is None)
+        if not flow_clear or (self._flow_dir and
+                (self._flow_dir*angle<-.06 or self._flow_dir*steer<-.03 or
+                 (self._turn_dir and self._turn_dir!=self._flow_dir) or
+                 (self._candidate and self._candidate!=self._flow_dir))):
+            self._flow_dir, self._flow_until = 0, -math.inf
         if self._fast_count>=t.straight_pairs and (straight or relaxed):
+            self._flow_dir, self._flow_until = 0, -math.inf
             self._pace_mode = "TARGET_STRAIGHT"
             return pwm(t.straight_pct)
+        if t.corner_flow_pct>30 and flow_clear:
+            direction = self._turn_dir
+            delta = l-r
+            # Only a committed turn with supporting opening and steering
+            # can establish the recent direction. Neutral vision is allowed,
+            # opposing vision is not. No new steering command is created.
+            if (direction and direction*delta>=.13 and direction*steer>=.10
+                    and direction*angle>=-.03):
+                self._flow_dir, self._flow_until = direction, now+t.corner_flow_s
+                self._pace_mode = "TARGET_CURVE_FLOW"
+                return pwm(corner_flow_limit(min(l,r), t.curve_pct,
+                                             self.p.corner.side_near_m))
+            # Continue at a bounded recovery pace only while current
+            # centering feedback is still turning in the observed direction.
+            direction = self._flow_dir
+            if (direction and now<=self._flow_until
+                    and direction*delta>=.035 and direction*steer>=.06
+                    and direction*angle>=-.03 and not self._candidate
+                    and max(l,r)<=.32):
+                self._pace_mode = "TARGET_CURVE_RECOVERY"
+                return pwm(corner_flow_limit(min(l,r), t.corner_flow_pct,
+                                             self.p.corner.side_near_m))
         if clear and sides and vision and not dbg.near_wall:
             if self._c6_since is not None and self._turn_dir==1 and angle>.10 and v.confidence>=.6:
                 self._pace_mode = "TARGET_C6"

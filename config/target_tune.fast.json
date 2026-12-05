@@ -1,0 +1,23 @@
+{
+  "straight_pct": 100,
+  "curve_pct": 60,
+  "approach_pct": 50,
+  "c6_pct": 35,
+  "fallback_pct": 30,
+  "center_kp": 3,
+  "center_kd": 0.25,
+  "lookahead_m": 0.35,
+  "steer_rate": 8,
+  "accel_pwm_s": 3,
+  "entry_m": 0.85,
+  "entry_diff_m": 0.045,
+  "entry_fraction": 0.65,
+  "straight_distance_m": 0.55,
+  "straight_angle_rad": 0.14,
+  "straight_pairs": 2,
+  "c6_exit_yaw": 0.9,
+  "straight_hold_s": 0.18,
+  "cruise_pct": 45,
+  "corner_flow_pct": 45,
+  "corner_flow_s": 0.45
+}
