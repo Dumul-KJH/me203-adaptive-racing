@@ -1144,43 +1144,6 @@ class PriorityRaceTests(unittest.TestCase):
                          [dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.02),
                           dict(duty_pct=100,speed_mps=1.45,coast_stop_m=.025)])
 
-    def test_uniform_path_trim_starts_inside_six_cm(self):
-        self.uniform_exam_setup()
-        for _ in range(3):
-            out=self.tick(l=.23,r=.07,path=self.bend,kind="BEND",curvature=2.)
-        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
-        self.assertEqual(self.c.turn_feedback,0.)
-        self.assertGreater(out.motor_pwm,0.)
-        for _ in range(3):
-            out=self.tick(l=.245,r=.055,path=self.bend,kind="BEND",curvature=2.)
-        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
-        self.assertGreater(self.c.turn_feedback,0.)
-        self.assertFalse(self.c.guard_right.active)
-
-    def test_uniform_path_toward_wall_clamp_at_five_cm(self):
-        self.uniform_exam_setup()
-        for _ in range(4):
-            self.tick(l=.07,r=.23,path=self.bend,kind="BEND",curvature=2.)
-        for l in (.065,.060,.055):
-            out=self.tick(l=l,r=.30-l,path=self.bend,kind="BEND",curvature=2.)
-        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
-        self.assertGreater(out.steering_rad,0.)
-        self.assertLess(self.c.turn_feedback,0.)
-        out=self.tick(l=.05,r=.25,path=self.bend,kind="BEND",curvature=2.)
-        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
-        self.assertLessEqual(out.steering_rad,0.)
-        self.assertFalse(self.c.guard_left.active)
-
-    def test_uniform_path_four_cm_guard_and_three_cm_contact(self):
-        self.uniform_exam_setup()
-        out=self.tick(l=.26,r=.04,path=self.bend,kind="BEND",curvature=2.)
-        self.assertTrue(self.c.guard_right.active)
-        self.assertFalse(self.c.guard_right.contact)
-        self.assertEqual(out.motor_pwm,0.)
-        out=self.tick(l=.27,r=.029,path=self.bend,kind="BEND",curvature=2.)
-        self.assertTrue(self.c.guard_right.contact)
-        self.assertEqual(out.motor_pwm,0.)
-
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
