@@ -1407,9 +1407,11 @@ class PriorityRaceTests(unittest.TestCase):
     def test_c3_timeout_close_exit_enables_alignment(self):
         self.uniform_exam_setup()
         self.c.corner=3
+        # Seed the witnessed close but stable right-wall echoes before
+        # timeout; a sudden synthetic jump would rightly trigger safety.
+        for l,r in ((.239255,.074922),(.221118,.071534),(.233456,.074300)):
+            self.tick(l=l,r=r,path=self.bend,kind="BEND",curvature=2.)
         self.c.turn_at=self.now-4.
-        # Seed the prior bend and opening via the standard fixture.
-        # Use the close-exit snapshot geometry from the C4 failure.
         out=self.tick(l=.230864,r=.074300,f=.790398,kind="OPENING")
         self.assertEqual(self.c.corner,4)
         self.assertEqual(self.c.exit_evidence,"assumed_corridor_timeout")
