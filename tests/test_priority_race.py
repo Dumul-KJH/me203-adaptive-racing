@@ -597,6 +597,39 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertTrue(self.c.failed)
         self.assertEqual(self.c.corner,2)
 
+    def test_exam_timeout_near_recovery_then_corridor_handover(self):
+        # The field failure was a near-right latch at the watchdog.
+        # Synthetic sequence uses similar distances, not a full replay.
+        self.exam_timeout_setup()
+        self.tick(l=.243,r=.068,f=.893,kind="OPENING")
+        out=self.tick(l=.227,r=.078,f=.963,kind="OPENING")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertGreater(out.steering_rad,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_NEAR_RIGHT")
+        self.assertEqual(self.c.corner,2)
+        self.tick(l=.19,r=.112,f=.90,kind="OPENING")
+        out=self.tick(l=.19,r=.112,f=.90,kind="OPENING")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.exit_evidence,"assumed_corridor_timeout")
+
+    def test_exam_timeout_recovery_is_bounded(self):
+        self.exam_timeout_setup()
+        self.c.turn_at=self.now-5.1
+        self.c.guard_right.active=True
+        self.c._steer=.2
+        for _ in range(3):
+            self.assertEqual(self.tick(l=.23,r=.075,kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_timeout_recovery_rejects_contact_and_unknown_front(self):
+        self.exam_timeout_setup()
+        self.c.guard_right.active=True
+        self.c._steer=.2
+        self.assertEqual(self.tick(l=.23,r=.075,f=None,kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.tick(l=.26,r=.04,f=.90,kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
