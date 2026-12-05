@@ -1052,6 +1052,98 @@ class PriorityRaceTests(unittest.TestCase):
             self.far_entry_tick(path=path,kind="BEND",curvature=.4)
         self.assertIsNone(self.c.turn_at)
 
+    def uniform_exam_setup(self):
+        self.exam_timeout_setup(False)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04).validate()
+        for _ in range(4):
+            self.tick(l=.23965,r=.09506,path=self.bend,kind="BEND",curvature=2.)
+        self.c._steer=.20
+
+    def test_uniform_exit_recorded_c2_camera_flicker(self):
+        self.uniform_exam_setup()
+        # Raw sample times and paths from 040254_race1, 9.386..9.482 s.
+        # Initialize with the witnessed bend and opening (fixture above).
+        # This is a controller trace regression, not closed-loop replay.
+        origin=self.now+.10
+        trace=(
+            (9.3855,.24190,.69673,.09506,9.3815,9.3173,9.3494,9.3564,
+             ((.33728,.07083),(.37063,.09573)),4,17,71.,False),
+            (9.4193,.24190,.84566,.09506,9.3815,9.4136,9.3494,9.3886,
+             ((.29067,.04239),(.34108,.09478),(.64590,.24321)),3,20,69.,False),
+            (9.4487,.24190,.84566,.08163,9.3815,9.4136,9.4456,9.4231,
+             ((.24726,.00467),(.26033,.02349)),13,9,76.5,False),
+            (9.4817,.23928,.84566,.08163,9.4777,9.4136,9.4456,9.4517,
+             ((.24726,.00467),(.26358,.01346)),13,8,77.,True))
+        def ts(x): return origin+x-9.3855
+        for i,(at,l,f,r,lt,ft,rt,ct,path,ls,rs,row,bi) in enumerate(trace):
+            self.now=ts(at)
+            samples=SensorData(RangeSample(ts(lt),RangeStatus.OK,l),
+                               RangeSample(ts(ft),RangeStatus.OK,f),
+                               RangeSample(ts(rt),RangeStatus.OK,r))
+            track=with_image_cue(TrackState(ts(ct),True,centerline=path,confidence=.6,
+                                           curvature_inv_m=1.3),
+                                 ImageCue(0,bi,left_span=ls,right_span=rs,center_row=row),"BEND")
+            out=self.c.step(samples,track,self.now)
+            self.c.last_moving=out.motor_pwm>0
+            self.assertGreater(out.motor_pwm,0.,msg=str(i))
+            self.assertGreaterEqual(out.steering_rad,0.,msg=str(i))
+            self.assertEqual(self.c.phase,"EXIT" if i<3 else "STRAIGHT")
+            self.assertEqual(self.c.corner,2 if i<3 else 3)
+        self.assertEqual(self.c.exit_evidence,"assumed_corridor_path_loss")
+
+    def test_uniform_exit_front_stop_does_not_reenter_turn(self):
+        self.uniform_exam_setup()
+        self.tick(l=.24,r=.09,kind="OPENING")
+        self.assertEqual(self.c.phase,"EXIT")
+        out=self.tick(l=.24,r=.09,f=.10,path=self.bend,kind="BEND")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.phase,"EXIT")
+        self.assertIsNone(self.c.handover_pair)
+
+    def test_uniform_exit_timeout_never_restarts_turn(self):
+        self.uniform_exam_setup()
+        self.tick(l=.24,r=.09,kind="OPENING")
+        self.assertEqual(self.c.phase,"EXIT")
+        self.c.exit_flow_at=self.now-self.c.tune.exit_window_s-.1
+        out=self.tick(l=.24,r=.09,path=self.bend,kind="BEND")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.phase,"EXIT")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_UNCERTAIN")
+
+    def test_uniform_side_clearance_straight_and_s_connector(self):
+        for corner in (1,2,3,4,5,6):
+            self.exam_s_entry_setup(corner=corner)
+            self.c.tune=replace(self.c.tune,priority_side_near_m=.04).validate()
+            for _ in range(4):
+                self.tick(l=.23,r=.07)
+            self.assertFalse(self.c.guard_right.active,msg=str(corner))
+            self.assertEqual(self.c.phase,"STRAIGHT")
+            self.tick(l=.26,r=.035)
+            self.assertTrue(self.c.guard_right.active,msg=str(corner))
+            for _ in range(3):
+                self.tick(l=.24,r=.065)
+            self.assertFalse(self.c.guard_right.active,msg=str(corner))
+
+    def test_uniform_timeout_does_not_raise_side_guard_to_eight_cm(self):
+        self.uniform_exam_setup()
+        self.c.turn_at=self.now-4.
+        for _ in range(3):
+            self.tick(l=.24,r=.065,kind="OPENING")
+        self.assertFalse(self.c.guard_right.active)
+
+    def test_uniform_side_clearance_preserves_contact_and_front_stop(self):
+        self.uniform_exam_setup()
+        out=self.tick(l=.26,r=.025,f=.10,kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.guard_right.contact)
+
+    def test_uniform_side_clearance_rejects_high_cap(self):
+        self.exam_s_entry_setup()
+        with self.assertRaises(ValueError):
+            PriorityRace(FusionParams(),100,replace(self.c.tune,priority_side_near_m=.04),
+                         [dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.02),
+                          dict(duty_pct=100,speed_mps=1.45,coast_stop_m=.025)])
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
