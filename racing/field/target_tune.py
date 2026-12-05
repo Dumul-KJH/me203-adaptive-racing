@@ -1017,6 +1017,8 @@ def main(argv=None):
     r.add_argument("--seconds",type=float,default=8)
     r.add_argument("--dry",action="store_true")
     r.add_argument("--no-video",action="store_true")
+    r.add_argument("--quick-check",action="store_true",
+                   help="priority mode: 1.5 s motor-off dry check for repeat tuning; all gates retained")
     r.add_argument("--tune",type=Path,default=TUNE_FILE)
     r.add_argument("--measurements",type=Path,default=PILOT_FILE)
     args = p.parse_args(argv)
@@ -1032,6 +1034,8 @@ def main(argv=None):
         p.error(str(e))
     if data.get("target_pilot",{}).get("kind")!="post-repair-estimate-v1":
         p.error("run prepare first; this entry point is only for the separate pilot copy")
+    if args.quick_check and not tuning.priority_control:
+        p.error("--quick-check requires priority_control")
     if tuning.straight_pct>args.cap:
         p.error("straight_pct exceeds --cap")
     print("PILOT estimates, NOT verified speed/coast. Keep track clear; Ctrl+C ends the run.")
@@ -1040,7 +1044,8 @@ def main(argv=None):
     os.environ["ME203_SIDE_TURN"]="5"
     from racing.field.experiment import main as experiment
     cmd=["--resume","--profile",f"target-{args.cap}","--measurements",str(args.measurements),
-         "--battery-v","11.9","--camera-control","--camera-fixed-pitch","--dry-seconds","3",
+         "--battery-v","11.9","--camera-control","--camera-fixed-pitch","--dry-seconds",
+         "1.5" if args.quick_check else "3",
          "--max-run-s",str(args.seconds),"--video-every","2"]
     if not args.no_video:cmd.append("--record-video")
     if args.dry:cmd.append("--dry")

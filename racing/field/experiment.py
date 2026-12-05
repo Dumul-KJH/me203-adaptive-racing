@@ -950,6 +950,17 @@ def dry_problems(a: dict) -> list:
     return out
 
 
+def dry_start_problems(modes, end_reason, priority=False):
+    """Require start evidence from the selected controller, not another mode."""
+    accepted = (("PRIORITY_STRAIGHT", "PRIORITY_PREPARE") if priority else
+                ("US_ONLY", "TARGET_STRAIGHT", "TARGET_CRUISE",
+                 "TARGET_DIRECT_STRAIGHT", "CAMERA_FUSED_STRAIGHT", "TARGET_IMAGE_EXIT"))
+    if end_reason != "max_run_s" or sum(modes.get(m, 0) for m in accepted) < 10:
+        label = "Priority" if priority else "V2"
+        return [f"{label} start not verified: align car in a straight, centred corridor and repeat dry run"]
+    return []
+
+
 def phase_race(ctx: Ctx) -> int:
     args = ctx.args
     ctx.data = ctx.store.load()
@@ -979,8 +990,11 @@ def phase_race(ctx: Ctx) -> int:
     hybrid = os.environ.get("ME203_SIDE_TURN") in ("3", "4", "5")
     if os.environ.get("ME203_SIDE_TURN") in ("2", "3", "4", "5"):
         modes = a.get("modes", {})
-        if end.get("end_reason") != "max_run_s" or sum(modes.get(m,0) for m in ("US_ONLY", "TARGET_STRAIGHT", "TARGET_CRUISE", "TARGET_DIRECT_STRAIGHT", "CAMERA_FUSED_STRAIGHT", "TARGET_IMAGE_EXIT")) < 10:
-            problems.append("V2 start not verified: align car in a straight, centred corridor and repeat dry run")
+        priority = False
+        if os.environ.get("ME203_SIDE_TURN") == "5" and os.environ.get("ME203_TARGET_TUNE_FILE"):
+            from racing.field.target_tune import load_tuning
+            priority = load_tuning(os.environ["ME203_TARGET_TUNE_FILE"]).priority_control
+        problems.extend(dry_start_problems(modes, end.get("end_reason"), priority))
     if getattr(args, "camera_control", False):
         guidance = end.get("camera_guidance", {})
         camera = end.get("camera", {})

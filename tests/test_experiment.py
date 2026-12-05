@@ -39,6 +39,32 @@ def digest(path):
 # Steering map (94 deg centre, clipping, asymmetric 12/03 circles)
 # ---------------------------------------------------------------------------
 
+class DryStartModeTests(unittest.TestCase):
+    def test_priority_start_modes(self):
+        check = experiment.dry_start_problems
+        self.assertEqual(check({"PRIORITY_STRAIGHT": 80, "START_WAIT": 12},
+                               "max_run_s", True), [])
+        self.assertEqual(check({"PRIORITY_STRAIGHT": 6, "PRIORITY_PREPARE": 4},
+                               "max_run_s", True), [])
+
+    def test_priority_rejects_wrong_modes_and_incomplete_run(self):
+        check = experiment.dry_start_problems
+        for modes, reason in (
+            ({"START_WAIT": 80}, "max_run_s"),
+            ({"PRIORITY_STRAIGHT": 9}, "max_run_s"),
+            ({"PRIORITY_CAMERA_TURN": 80}, "max_run_s"),
+            ({"US_ONLY": 80}, "max_run_s"),
+            ({"PRIORITY_STRAIGHT": 80}, "ctrl-c"),
+        ):
+            self.assertTrue(check(modes, reason, True))
+
+    def test_legacy_gate_unchanged(self):
+        check = experiment.dry_start_problems
+        self.assertEqual(check({"US_ONLY": 6, "TARGET_STRAIGHT": 4}, "max_run_s"), [])
+        self.assertTrue(check({"PRIORITY_STRAIGHT": 80}, "max_run_s"))
+        self.assertTrue(check({"US_ONLY": 80}, "ctrl-c"))
+
+
 class SteeringMapTests(unittest.TestCase):
     def setUp(self):
         self.data = M.load(REAL)
