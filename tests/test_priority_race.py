@@ -517,6 +517,86 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(self.c.debug.mode,"FRONT_STOP")
 
+    def exam_timeout_setup(self, overdue=True):
+        self.start_path_trial()
+        self.c.cap_pct=30
+        self.c.tune=replace(self.c.tune,turn_max_s=4.).validate()
+        self.c.path_strong_bend=True
+        self.c.opening_seen=True
+        self.c.turn_yaw=0.
+        self.c.turn_at=self.now-(4. if overdue else .3)
+
+    def test_exam_before_timeout_path_loss_matches_baseline(self):
+        self.exam_timeout_setup(False)
+        self.c._steer=.2
+        out=self.tick(kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(out.steering_rad,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_UNKNOWN")
+
+    def test_exam_before_timeout_bend_tracking_matches_baseline(self):
+        self.exam_timeout_setup(False)
+        out=self.tick(path=self.bend,kind="BEND",curvature=2.)
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertGreater(out.steering_rad,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
+
+    def test_exam_timeout_recorded_corridor_snapshot(self):
+        # Sensor snapshot from the C2 exit log at 10.708 s.
+        # This is a snapshot-based regression, not full dynamic replay.
+        self.exam_timeout_setup()
+        out=self.tick(l=.1822528786,r=.1178625174,
+                      f=.8606991612,kind="OPENING")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT")
+        self.assertEqual(self.c.exit_evidence,"assumed_corridor_timeout")
+
+    def test_exam_timeout_near_wall_stays_stopped(self):
+        self.exam_timeout_setup()
+        self.c.guard_right.active=True
+        out=self.tick(l=.24,r=.07,kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_timeout_front_stop_unchanged(self):
+        self.exam_timeout_setup()
+        out=self.tick(f=.10,kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"FRONT_STOP")
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_timeout_missing_echo_then_safe_recovery(self):
+        self.exam_timeout_setup()
+        self.assertEqual(self.tick(l=None,kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertGreater(self.tick(kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,3)
+
+    def test_exam_timeout_strong_bend_never_advances(self):
+        self.exam_timeout_setup()
+        out=self.tick(path=self.bend,kind="BEND",curvature=2.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_timeout_no_history_never_advances(self):
+        self.exam_timeout_setup()
+        self.c.path_strong_bend=False
+        self.c.opening_seen=False
+        self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertTrue(self.c.failed)
+
+    def test_exam_timeout_higher_cap_retains_original_stop(self):
+        self.exam_timeout_setup()
+        self.c.cap_pct=100
+        self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
+        self.assertTrue(self.c.failed)
+        self.assertEqual(self.c.corner,2)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
