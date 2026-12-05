@@ -1,6 +1,6 @@
 import unittest
 from dataclasses import replace
-from racing.field.camera_corner_control import CameraCornerControl
+from racing.field.camera_corner_control import CameraCornerControl, outside_line
 from racing.field.image_corner import ImageCue
 from racing.field.target_tune import Tuning
 
@@ -40,6 +40,37 @@ class CameraCornerControlTest(unittest.TestCase):
         self.assertIsNone(c.update(**args(cue=weak,stamp=1.3,now=1.32)))
         self.assertIsNone(c.update(**args(cue=ImageCue(0,True,9,9,58),stamp=1.4,now=1.42)))
         self.assertIsNone(c.update(**args(stamp=1.5,now=1.52)))
+
+    def test_progressive_entry_and_mirror(self):
+        for direction in (-1,1):
+            c=CameraCornerControl()
+            l,r=(.19,.111) if direction>0 else (.111,.19)
+            early=c.update(**args(direction,left=l,right=r,
+                                  entry_steer_frac=.25,outside_target=.04))
+            self.assertGreater(direction*early,0.)
+            self.assertLessEqual(direction*early,.29*.384+1e-9)
+            l,r=(.29,.13) if direction>0 else (.13,.29)
+            later=c.update(**args(direction,stamp=1.1,now=1.12,left=l,right=r,
+                                  normal=False,entry_steer_frac=.25,outside_target=.04))
+            self.assertGreater(direction*later,direction*early)
+            full=c.update(**args(direction,stamp=1.2,now=1.22,left=l,right=r,
+                                 normal=False,sonar_direction=direction,
+                                 baseline=direction*.384,
+                                 entry_steer_frac=.25,outside_target=.04))
+            self.assertAlmostEqual(full,direction*.384)
+
+    def test_outside_line_width_and_mirror(self):
+        for direction in (-1,1):
+            target,steer=outside_line(direction,.04,.15,.15,0.,3.,.384,.08)
+            self.assertAlmostEqual(target,direction*.04)
+            self.assertAlmostEqual(steer,-direction*.12)
+            target,_=outside_line(direction,.04,.13,.13,0.,3.,.384,.08)
+            self.assertAlmostEqual(target,direction*.02)
+            self.assertEqual(outside_line(direction,.04,.07,.23,.2,3.,.384,.08),(0.,.2))
+            self.assertIsNone(CameraCornerControl().update(**args(
+                direction,left=.109 if direction<0 else .19,
+                right=.109 if direction>0 else .19,
+                entry_steer_frac=.25,outside_target=.04)))
 
     def test_bounded_and_opt_in(self):
         c=CameraCornerControl()

@@ -24,7 +24,8 @@ class CameraCornerControl:
             self.finished=True
 
     def update(self,*,expected,cue,stamp,now,left,right,front,normal,stop,entry,near,
-               baseline,us_steer,max_steer,sonar_direction):
+               baseline,us_steer,max_steer,sonar_direction,
+               entry_steer_frac=0.,outside_target=0.,nominal_side_sum=.30):
         if self.finished or expected not in (-1,1):
             return None
         continuing=self.started is not None
@@ -45,7 +46,13 @@ class CameraCornerControl:
         inner,outer=(left,right) if expected>0 else (right,left)
         min_gap=max(.10 if continuing else .12,near+.02)
         compatible=normal or (inner-outer>=.035 and inner<=.65)
-        if (min(inner,outer)<min_gap or not compatible
+        clearance=(min(inner,outer)>=min_gap)
+        if not continuing and outside_target>0 and normal:
+            # A known outside approach can legitimately have 11 cm on
+            # the outside, while the inside must still have 12 cm.
+            clearance=(inner>=max(.12,near+.02)
+                       and outer>=max(.11,near+.025))
+        if (not clearance or not compatible
                 or (not continuing and not normal and not sonar_direction)
                 or inner-outer<(-.045 if continuing else -.025)
                 or expected*baseline<(-.15 if continuing else -.08)):
@@ -72,5 +79,33 @@ class CameraCornerControl:
         fraction=.65+.30*strength
         correction=0. if us_steer is None else max(-.08,min(.08,
                     .20*expected*us_steer/max_steer))
+        if entry_steer_frac>0 and not sonar_direction:
+            # Camera announces the corner. It does not locate its tangent.
+            # Require widening as well as asymmetry beyond the planned offset
+            # before increasing steering. Outside bias alone is not an opening.
+            width_gain=max(0.,left+right-nominal_side_sum-.02)
+            asym_gain=max(0.,inner-outer-2*abs(outside_target)-.025)
+            progress=min(1.,width_gain/.08,asym_gain/.10)
+            early=entry_steer_frac+(fraction-entry_steer_frac)*progress
+            inside_factor=max(0.,min(1.,(inner-.11)/.05))
+            amount=max(0.,min(1.,early*inside_factor+correction))*max_steer
+            limit=min(1.,early+.04)*max_steer
+            return expected*min(limit,max(amount,expected*baseline))
         amount=max(.55,min(1.,fraction+correction))*max_steer
         return expected*min(max_steer,max(amount,expected*baseline))
+
+
+def outside_line(direction,requested,left,right,baseline,kp,max_steer,near):
+    """Signed target (positive to right) and bounded steering correction.
+
+    Keep at least 11 cm nominal outside clearance, or more if near-wall
+    settings require it. Echo distances are not swept-body clearance.
+    """
+    if (direction not in (-1,1) or requested<=0
+            or any(v is None or not math.isfinite(v) for v in (left,right,baseline))
+            or min(left,right)<max(.105,near+.025)):
+        return 0.,baseline
+    magnitude=min(requested,max(0.,(left+right)/2-max(.11,near+.025)))
+    target=direction*magnitude
+    correction=max(-.35*max_steer,min(.35*max_steer,kp*target))
+    return target,baseline-correction

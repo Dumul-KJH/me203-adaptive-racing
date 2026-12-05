@@ -56,6 +56,8 @@ class Tuning:
     image_corner: bool = False
     course_prior_start: int = 0
     camera_corner_control: bool = False
+    race_line_offset_m: float = 0.
+    camera_entry_steer_frac: float = 0.
 
     def validate(self):
         ranges = {
@@ -74,11 +76,17 @@ class Tuning:
             "front_pace_margin_m": (.10,.20),
             "front_flow_margin_m": (.075,.15),
             "c6_recenter_pct": (30,50),
+            "race_line_offset_m": (0,.04),
+            "camera_entry_steer_frac": (0,.45),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if 0<self.camera_entry_steer_frac<.15:
+            raise ValueError("camera_entry_steer_frac must be 0 (legacy) or .15..45")
+        if (self.race_line_offset_m or self.camera_entry_steer_frac) and not self.camera_corner_control:
+            raise ValueError("racing line/entry angle requires camera_corner_control")
         if type(self.camera_corner_control) is not bool:
             raise ValueError("camera_corner_control must be a boolean")
         if self.camera_corner_control and not (self.image_corner and self.course_prior_start):
@@ -382,6 +390,8 @@ class TunedTargetRace(TargetRace):
         from racing.field.camera_corner_control import CameraCornerControl
         self._camera_corner_control=CameraCornerControl()
         self.camera_corner_applied=False
+        self.race_line_target=0.
+        self.camera_corner_requested=None
         self._image_entry=False
         self._image_hold=False
         self._echo_left = SideEchoCheck()
@@ -392,6 +402,8 @@ class TunedTargetRace(TargetRace):
         self._image_entry=False
         self._image_hold=False
         self.camera_corner_applied=False
+        self.race_line_target=0.
+        self.camera_corner_requested=None
         self.course_cue_rejected=0
         left, lp = self._echo_left.update(sensors.left, now_s)
         right, rp = self._echo_right.update(sensors.right, now_s)
@@ -507,8 +519,12 @@ class TunedTargetRace(TargetRace):
                         stop=self.p.speed.front_stop_m,entry=t.entry_m,
                         near=self.p.corner.side_near_m,baseline=steer,us_steer=us_steer,
                         max_steer=self.p.vehicle.max_steering_rad,
-                        sonar_direction=self._turn_dir or self._candidate)
+                        sonar_direction=self._turn_dir or self._candidate,
+                        entry_steer_frac=t.camera_entry_steer_frac,
+                        outside_target=t.race_line_offset_m if prior.corner!=5 else 0.,
+                        nominal_side_sum=self.p.track.width_m-2*self.p.ultrasonic.side_sensor_offset_m)
                 if command is not None:
+                    self.camera_corner_requested=command
                     self.camera_corner_applied=True
                     self._early_active=True
                     self._assist=True
@@ -517,6 +533,21 @@ class TunedTargetRace(TargetRace):
                 # No image authority without current evidence. The known
                 # sensor policy remains available, including S transitions.
                 handoff.reset()
+                # Only a known approach corridor may move toward the
+                # outside line. No bias on the S connector, an active turn,
+                # C6 recovery, or ambiguous geometry.
+                if (t.race_line_offset_m and self._armed and fresh and prior.expected
+                        and prior.corner!=5 and not prior.active
+                        and not self._candidate and not self._turn_dir
+                        and not self._uncertain and not self._assist and self._c6_since is None
+                        and self._camera_corner_control.started is None
+                        and cue.direction!=prior.expected and self._normal(left,right)
+                        and front is not None and front>=max(.60,self.p.speed.front_stop_m+.15)):
+                    from racing.field.camera_corner_control import outside_line
+                    self.race_line_target,steer=outside_line(
+                        prior.expected,t.race_line_offset_m,left,right,steer,
+                        self.p.steering.k_center,self.p.vehicle.max_steering_rad,
+                        self.p.corner.side_near_m)
                 return steer
             if prior is not None:
                 if not prior.expected or prior.active:
@@ -736,8 +767,11 @@ class TunedTargetRace(TargetRace):
             self._exit.reset()
             self._pace_mode = "TARGET_DIRECT_STRAIGHT"
             return pwm(t.straight_pct)
+        # Target-relative error for straight pace eligibility only.
+        # Raw distances and independent clearance thresholds are unchanged.
+        line_error=abs(l-r-2*self.race_line_target) if sides else math.inf
         corridor = (clear and sides and vision and self._normal(l,r)
-                    and abs(l-r)<=.06 and not dbg.near_wall
+                    and line_error<=.06 and not dbg.near_wall
                     and not self._candidate and not self._turn_dir
                     and not self._uncertain and not self._assist and self._c6_since is None
                     and now>=self._slow_until and not bend)
@@ -891,7 +925,7 @@ class TunedTargetRace(TargetRace):
                                          self.p.corner.side_near_m))
         # Moderate cruise instead of oscillating all the way to the
         # minimum duty on a well-observed, centred straight.
-        if relaxed and min(l,r)>=.12 and abs(l-r)<=.05:
+        if relaxed and min(l,r)>=.12 and line_error<=.05:
             self._pace_mode = "TARGET_CRUISE"
             return pwm(min(t.cruise_pct,t.approach_pct))
         # Uncertain geometry, missing data or a near wall remains slow.

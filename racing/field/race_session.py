@@ -304,12 +304,14 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                 if getattr(self.inner.tune,"camera_corner_control",False):
                     applied=self.inner.camera_corner_applied and command.motor_pwm>0
                     state=(applied,self.debug.mode)
-                    if applied or state!=self._camera_corner_report:
+                    if applied or self.inner.race_line_target or state!=self._camera_corner_report:
                         cue=getattr(track,"image_cue",None)
                         rec.event("camera_corner_control",dict(
                             now_s=now_s,corner=p.corner,expected=p.expected,
                             cue=None if cue is None else cue.direction,
                             selected=applied,mode=self.debug.mode,
+                            outside_target_m=self.inner.race_line_target,
+                            camera_requested_rad=self.inner.camera_corner_requested,
                             steering_rad=command.steering_rad,motor_pwm=command.motor_pwm))
                     self._camera_corner_report=state
                 return command
