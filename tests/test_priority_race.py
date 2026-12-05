@@ -1144,6 +1144,71 @@ class PriorityRaceTests(unittest.TestCase):
                          [dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.02),
                           dict(duty_pct=100,speed_mps=1.45,coast_stop_m=.025)])
 
+    def test_uniform_straight_restores_old_reference_not_hard_guard(self):
+        # Compare the same straight sensor sequence with/without uniform
+        # clearance. Only the hard guard should differ below 8 cm.
+        def run(uniform):
+            self.exam_s_entry_setup(corner=2)
+            self.c.tune=replace(self.c.tune,priority_side_near_m=uniform,
+                                race_line_offset_m=.06).validate()
+            result=[]
+            for l,r in ((.15,.15),(.15,.15),(.18,.12),(.20,.10),
+                        (.205,.095),(.21,.09)):
+                out=self.tick(l=l,r=r)
+                result.append((self.c.target_offset,out.steering_rad,out.motor_pwm))
+            return result
+        baseline=run(0.)
+        updated=run(.04)
+        self.assertEqual(len(baseline),len(updated))
+        for old,new in zip(baseline,updated):
+            for x,y in zip(old,new):
+                self.assertAlmostEqual(x,y)
+        self.assertAlmostEqual(updated[0][0],.04)
+        for _ in range(4):
+            out=self.tick(l=.23,r=.07)
+        self.assertFalse(self.c.guard_right.active)
+        self.assertGreaterEqual(out.steering_rad,0.)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_uniform_rejects_recorded_offset_straight_false_entry(self):
+        self.exam_s_entry_setup(corner=2)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
+                            race_line_offset_m=.06).validate()
+        # Actual 3.741 and 3.774 s frames were geometrically identical.
+        path=((.532170,.099530),(.572477,.098547),
+              (.602841,.105431),(.664866,.107897))
+        for r in (.11,.09,.075,.068,.0585,.0585,.0585):
+            out=self.tick(l=.30-r,r=r,path=path,kind="BEND",curvature=.679128)
+        self.assertGreater(self.c.path_steer_rad,self.c.tune.path_entry_rad)
+        self.assertIsNone(self.c.turn_at)
+        self.assertFalse(self.c.gate_failure)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_uniform_accepts_recorded_c2_near_bend(self):
+        self.exam_s_entry_setup(corner=2)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04).validate()
+        paths=(
+            ((.313440,.032536),(.372269,.075144),(.409337,.104959),
+             (.445111,.130811),(.541875,.190035),(.572370,.239911),(.606735,.311735)),
+            ((.264997,-.045591),(.338534,.049036),(.371448,.095103),
+             (.410106,.116067),(.447927,.169319),(.541772,.191784),
+             (.569992,.251425),(.604452,.296934)))
+        for path,curvature in zip(paths,(1.215519,1.277861)):
+            out=self.tick(l=.20,r=.11,path=path,kind="BEND",curvature=curvature)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"camera_path")
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_uniform_preserves_recorded_c3_far_entry(self):
+        self.far_entry_setup()
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04).validate()
+        for path in self.far_paths:
+            out=self.far_entry_tick(l=.20,r=.11,path=path,kind="BEND",curvature=.4)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.corner,3)
+        self.assertGreater(out.motor_pwm,0.)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
