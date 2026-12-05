@@ -66,6 +66,7 @@ class CameraLogger:
         self.perception = None
         self.fusion = None
         self.sonar_fusion = False
+        self.image_corner = False
         self.sonar_snapshot = None  # immutable SensorData; main loop publishes
         self.latest = None  # immutable (TrackState, debug fields) snapshot
         self.ready = threading.Event()
@@ -93,6 +94,16 @@ class CameraLogger:
                 # Field-only experimental boundary; leave B's official runner unchanged.
                 from racing.field.camera_boundary import extract_boundary
                 pipeline._extract = extract_boundary
+                image_cue=None
+                if self.image_corner:
+                    from racing.field.image_corner import ImageCornerTracker, with_image_cue
+                    tracker=ImageCornerTracker()
+                    def image_extract(image, params):
+                        nonlocal image_cue
+                        cols=extract_boundary(image,params)
+                        image_cue=tracker.update(cols,image.shape[1],image.shape[0],captured)
+                        return cols
+                    pipeline._extract=image_extract
                 self.rec.event("camera_boundary", {"mode": "coherent_edge_v1", "experimental": True})
             while not self._stop.is_set():
                 start = self.clock()
@@ -108,6 +119,12 @@ class CameraLogger:
                         from racing.field.camera_fusion import calibration_snapshot
                         snapshot = calibration_snapshot(self.sonar_snapshot,captured)
                     track = pipeline(captured, snapshot)
+                    if self.image_corner and image_cue is not None:
+                        track=with_image_cue(track,image_cue)
+                        self.rec.event("image_corner",dict(
+                            captured_at_s=captured,direction=image_cue.direction,
+                            bilateral=image_cue.bilateral,left_span=image_cue.left_span,
+                            right_span=image_cue.right_span,center_row=image_cue.center_row))
                     if self.sonar_fusion and self.frames % 5 == 0:
                         d = pipeline.perception.debug
                         self.rec.event("camera_sonar_fusion",dict(
@@ -276,6 +293,7 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
     if perception is not None:
         camera.perception, camera.fusion = perception, resolved.fusion
         camera.sonar_fusion = bool(getattr(getattr(inner,"tune",None),"camera_sonar_fusion",False))
+        camera.image_corner = bool(getattr(getattr(inner,"tune",None),"image_corner",False))
         guidance = CameraGuidance(camera, resolved.fusion.camera, dry or hybrid)
     end = {"end_reason": "max_run_s", "dry": dry}
     rec.set_phase("RACE")

@@ -979,7 +979,7 @@ def phase_race(ctx: Ctx) -> int:
     hybrid = os.environ.get("ME203_SIDE_TURN") in ("3", "4", "5")
     if os.environ.get("ME203_SIDE_TURN") in ("2", "3", "4", "5"):
         modes = a.get("modes", {})
-        if end.get("end_reason") != "max_run_s" or sum(modes.get(m,0) for m in ("US_ONLY", "TARGET_STRAIGHT", "TARGET_CRUISE", "TARGET_DIRECT_STRAIGHT", "CAMERA_FUSED_STRAIGHT")) < 10:
+        if end.get("end_reason") != "max_run_s" or sum(modes.get(m,0) for m in ("US_ONLY", "TARGET_STRAIGHT", "TARGET_CRUISE", "TARGET_DIRECT_STRAIGHT", "CAMERA_FUSED_STRAIGHT", "TARGET_IMAGE_EXIT")) < 10:
             problems.append("V2 start not verified: align car in a straight, centred corridor and repeat dry run")
     if getattr(args, "camera_control", False):
         guidance = end.get("camera_guidance", {})
