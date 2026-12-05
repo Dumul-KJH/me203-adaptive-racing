@@ -34,6 +34,7 @@
   "turn_drive_s": 1.8,
   "stable_straight": true,
   "path_turn": true,
+  "s_curve_path": true,
   "path_entry_rad": 0.12,
   "lookahead_m": 0.35,
   "priority_side_near_m": 0.04
