@@ -701,6 +701,67 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.corner,2)
         self.assertFalse(self.c.guard_right.active)
 
+    def test_exam_c3_recorded_opposed_path_reselects_left_points(self):
+        self.exam_timeout_setup(False)
+        self.c.corner=3
+        # Real centerline/range snapshot: priority_c2_pass_c3_fail,
+        # 18.084 s relative to first control tick.
+        path=((.27582828628682443,-.17867887156614431),
+              (.372355294696901,.24869279372210598),
+              (.40781862335016156,.24202251877727718),
+              (.44266074651629816,.29197993803413586),
+              (.4590393291408943,.3314274706109255))
+        out=self.tick(l=.23142861700580397,r=.087987388908914,
+                      f=.24478315035867126,path=path,kind="BEND",
+                      curvature=2.4807685469172607)
+        self.assertAlmostEqual(self.c.path_steer_rad,.419971479486412)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertGreater(out.steering_rad,0.)
+        self.assertEqual(self.c.corner,3)
+
+    def test_exam_opposed_path_without_enough_left_points_stops(self):
+        self.exam_timeout_setup(False)
+        path=((.28,-.17),(.32,-.21),(.5,.20))
+        out=self.tick(path=path,kind="BEND",curvature=2.)
+        self.assertIsNone(self.c.path_steer_rad)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_UNKNOWN")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_rejected_bend_is_not_timeout_exit_evidence(self):
+        self.exam_timeout_setup()
+        path=((.28,-.17),(.32,-.21),(.5,.20))
+        out=self.tick(path=path,kind="BEND",curvature=2.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_TURN_TIMEOUT")
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_direction_retry_does_not_change_valid_path(self):
+        self.exam_timeout_setup(False)
+        path=((.2,.04),(.3,.10),(.4,.18),(.65,-.05))
+        self.tick(path=path,kind="BEND",curvature=2.)
+        self.assertGreater(self.c.path_steer_rad,0.)
+        # Valid near lookahead stays identical with and without the
+        # distant opposite-side point.
+        prior=self.c.path_steer_rad
+        self.tick(path=path[:3],kind="BEND",curvature=2.)
+        self.assertAlmostEqual(self.c.path_steer_rad,prior)
+
+    def test_exam_direction_retry_retains_front_stop(self):
+        self.exam_timeout_setup(False)
+        path=((.28,-.17),(.4,.20),(.45,.25),(.5,.3))
+        out=self.tick(path=path,kind="BEND",curvature=2.,f=.10)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"FRONT_STOP")
+
+    def test_high_cap_opposed_path_retains_original_stop(self):
+        self.start_path_trial()
+        path=((.2,-.1),(.3,-.15),(.4,-.2))
+        out=self.tick(path=path,kind="BEND",curvature=2.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_OPPOSED")
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
