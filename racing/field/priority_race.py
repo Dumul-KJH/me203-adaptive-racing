@@ -562,13 +562,16 @@ class PriorityRace(FusionController):
                 if self.exit_flow_at is None:
                     self.exit_flow_at=now
                 exit_flow=now-self.exit_flow_at<=.30
-            if uniform_near and kind and min(l,r,raw_l.distance_m,raw_r.distance_m)>.05:
+            if uniform_near:
                 # Latch the transition at the first qualified observation.
                 # Subsequent BEND/OPENING flicker must not restart turning.
-                self.phase="EXIT"
-                self.exit_flow_at=now
-                self.handover_kind=kind
                 self.handover_pair=None
+                if (kind and min(l,r,raw_l.distance_m,raw_r.distance_m)>.05
+                        and all(raw.distance_m-.15*g.closing_mps>.05
+                                for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right)))):
+                    self.phase="EXIT"
+                    self.exit_flow_at=now
+                    self.handover_kind=kind
                 exit_flow=False
             elif not kind:
                 self.handover_pair=None
