@@ -517,70 +517,72 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(self.c.debug.mode,"FRONT_STOP")
 
-    def exam_exit_setup(self, opening=True):
+    def exam_exit_setup(self, opening=True, elapsed=2.1):
         self.start_path_trial()
         self.c.cap_pct=30
         self.c.path_strong_bend=True
         self.c.opening_seen=opening
-        self.c.turn_yaw=1.4
-        self.c.turn_at=self.now-self.c.tune.turn_max_s
+        self.c.turn_yaw=0.
+        self.c.turn_at=self.now-elapsed
 
-    def test_exam_exit_uses_independent_fresh_corridor_evidence(self):
+    def test_exam_handover_without_straight_yaw_or_centering(self):
         self.exam_exit_setup()
-        for kind in ("OPENING","BEND","OPENING"):
-            out=self.tick(kind=kind)
-            self.assertEqual(out.motor_pwm,0.)
+        out=self.tick(l=.227,r=.102,f=.90,kind="OPENING")
+        self.assertGreater(out.motor_pwm,0.)
         self.assertEqual(self.c.corner,3)
         self.assertEqual(self.c.phase,"STRAIGHT")
-        self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_CONFIRMED")
-        self.assertGreater(self.tick().motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT")
+        self.assertEqual(self.c.exit_evidence,"assumed_corridor")
 
-    def test_exam_exit_requires_opening_history(self):
+    def test_exam_handover_without_opening_after_strong_bend(self):
         self.exam_exit_setup(False)
-        self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
-        self.assertEqual(self.c.corner,2)
-        self.assertTrue(self.c.failed)
-
-    def test_exam_exit_waits_for_wall_guard_release(self):
-        self.exam_exit_setup()
-        self.c.guard_right.active=True
-        for _ in range(5):
-            if self.c.corner==3:
-                break
-            self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
-        self.assertFalse(self.c.guard_right.active)
+        out=self.tick(kind="OPENING")
+        self.assertGreater(out.motor_pwm,0.)
         self.assertEqual(self.c.corner,3)
 
-    def test_exam_exit_front_danger_invalidates_evidence(self):
+    def test_exam_handover_no_early_dropout(self):
+        self.exam_exit_setup(False,elapsed=.2)
+        self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_handover_keeps_observed_bend(self):
         self.exam_exit_setup()
-        self.tick(kind="OPENING")
+        out=self.tick(path=self.bend,kind="BEND",curvature=2.)
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
+
+    def test_exam_handover_waits_for_wall_guard_release(self):
+        self.exam_exit_setup(elapsed=4.)
+        self.c.guard_right.active=True
+        self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        out=self.tick(kind="OPENING")
+        self.assertFalse(self.c.guard_right.active)
+        self.assertEqual(self.c.corner,3)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_exam_handover_front_danger_stops(self):
+        self.exam_exit_setup()
         out=self.tick(kind="OPENING",f=.10)
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(self.c.corner,2)
         self.assertEqual(self.c.debug.mode,"FRONT_STOP")
-        self.assertEqual(self.c._exam_exit[2],0)
 
-    def test_exam_exit_invalid_echo_never_completes(self):
-        self.exam_exit_setup()
-        self.tick(kind="OPENING")
-        for _ in range(8):
-            out=self.tick(kind="OPENING",l=None)
-            self.assertEqual(out.motor_pwm,0.)
+    def test_exam_handover_invalid_echo_stops_then_can_recover(self):
+        self.exam_exit_setup(elapsed=4.)
+        self.assertEqual(self.tick(kind="OPENING",l=None).motor_pwm,0.)
         self.assertEqual(self.c.corner,2)
-        self.assertTrue(self.c.failed)
+        self.assertFalse(self.c.failed)
+        out=self.tick(kind="OPENING")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,3)
 
-    def test_exam_exit_rejects_duplicate_echo_timestamps(self):
-        self.exam_exit_setup()
-        self.tick(kind="OPENING")
-        stamp=self.now
-        sample=RangeSample(stamp,RangeStatus.OK,.15)
-        front=RangeSample(stamp,RangeStatus.OK,.9)
-        track=with_image_cue(TrackState(stamp,True,centerline=((.2,0.),),confidence=.8),ImageCue(0,False),"OPENING")
-        for _ in range(3):
-            out=self.c.step(SensorData(sample,front,sample),track,stamp+.02)
-            self.assertEqual(out.motor_pwm,0.)
+    def test_exam_handover_timeout_without_history_never_advances(self):
+        self.exam_exit_setup(False,elapsed=4.)
+        self.c.path_strong_bend=False
+        self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
         self.assertEqual(self.c.corner,2)
-        self.assertEqual(self.c._exam_exit[2],1)
 
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
