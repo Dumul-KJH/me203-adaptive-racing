@@ -924,23 +924,17 @@ class PriorityRace(FusionController):
                 # distances constrain the target without inventing a yaw.
                 self.turn_feedforward=_clamp(steer,-maximum,maximum)
                 self.turn_feedback=0.
-                # Uniform 4 cm exam profile: begin path trim at 6 cm,
-                # prohibit toward-wall steering at 5 cm. Preserve the
-                # legacy bands for other profiles and independent guards.
-                trim_gate=near+(.02 if uniform_near else .06)
-                trim_band=.02 if uniform_near else .04
-                soft_near=near+(.01 if uniform_near else .02)
                 for away,raw,guard in ((-1,raw_l,self.guard_left),(1,raw_r,self.guard_right)):
-                    if raw.distance_m<=trim_gate:
+                    if raw.distance_m<=near+.06:
                         predicted=raw.distance_m-.12*min(guard.closing_mps,.5)
-                        amount=_clamp((near+trim_band-predicted)/trim_band,0.,1.)
+                        amount=_clamp((near+.04-predicted)/.04,0.,1.)
                         self.turn_feedback+=away*maximum*.25*amount
                 steer=_clamp(self.turn_feedforward+self.turn_feedback,-maximum,maximum)
                 # Never steer toward a side inside its soft clearance band.
-                if raw_l.distance_m<=soft_near:
+                if raw_l.distance_m<=near+.02:
                     steer=min(0.,steer)
                     self._steer=min(0.,self._steer)
-                if raw_r.distance_m<=soft_near:
+                if raw_r.distance_m<=near+.02:
                     steer=max(0.,steer)
                     self._steer=max(0.,self._steer)
                 dbg.camera_steer=self.turn_feedforward
