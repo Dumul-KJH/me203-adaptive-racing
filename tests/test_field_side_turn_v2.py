@@ -66,3 +66,32 @@ class V2Test(unittest.TestCase):
         out=step(self.c,1.3,.30,.9,.10)
         self.assertGreater(out.steering_rad,0)
         self.assertLessEqual(out.motor_pwm,.25)
+
+    def test_s_entry_moderate_width(self):
+        self.arm()
+        for t, l, r in ((1.3,.239,.142),(1.4,.231,.132)):
+            out = step(self.c,t,l,.88,r)
+            self.assertGreater(out.motor_pwm,0)
+            self.assertGreater(out.steering_rad,0)
+            self.assertLessEqual(self.inner.debug.target_pwm,.25)
+            self.assertEqual(self.inner.debug.turn_dir,0)
+
+    def test_s_exit_logged_right_curve(self):
+        self.arm()
+        step(self.c,1.3,.303,.625,.091)
+        step(self.c,1.4,.296,.833,.062)
+        step(self.c,1.5,.196,.814,.111)
+        for t,l,r in ((1.6,.169,.188),(1.7,.171,.227),(1.8,.172,.210),(1.9,.172,.195),(2.0,.173,.208)):
+            out = step(self.c,t,l,.85,r)
+            self.assertGreater(out.motor_pwm,0)
+            self.assertLessEqual(self.inner.debug.target_pwm,.25)
+            self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertLess(out.steering_rad,0)
+
+    def test_wide_ambiguous_still_stops(self):
+        self.arm()
+        self.assertEqual(step(self.c,1.3,.34,.85,.34).motor_pwm,0)
+
+    def test_moderate_width_still_stops_for_front(self):
+        self.arm()
+        self.assertEqual(step(self.c,1.3,.171,.027,.227).motor_pwm,0)

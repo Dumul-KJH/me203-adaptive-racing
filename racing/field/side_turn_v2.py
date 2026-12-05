@@ -94,6 +94,28 @@ class SideTurnV2(FusionController):
         if normal:
             self._turn_dir = 0
             return us_steer
+        # In a bend, oblique side rays can report a wider corridor than its
+        # perpendicular width. Both fresh, moderately short echoes still
+        # provide useful feedback. Do not arm a turn on this weaker evidence.
+        # Keep the strict width check for the stationary start gate.
+        if left is not None and right is not None:
+            widest = p.track.width_max_m - 2*p.ultrasonic.side_sensor_offset_m
+            excess = left + right - widest
+            margin = p.corner.opening_margin_m
+            if 0 < excess <= margin and min(left, right) >= .08 and max(left, right) <= .30:
+                self._turn_dir = 0
+                self._uncertain = True
+                self._slow_until = now_s + .35
+                # Use the measured difference, not the base controller's
+                # one-wall offset or its derivative across a geometry change.
+                delta = left - right
+                self._prev_offset = delta / 2
+                self._offset_rate = 0.0
+                steer = p.steering.k_center * delta / 2
+                if abs(delta) >= .03:
+                    bias = p.vehicle.max_steering_rad * min(.55, excess / margin)
+                    steer += bias if delta > 0 else -bias
+                return steer
         self._uncertain = True
         self._slow_until = now_s + .35
         if self._turn_dir:
