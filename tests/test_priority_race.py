@@ -433,6 +433,46 @@ class PriorityRaceTests(unittest.TestCase):
             replace(self.t,progressive_turn=True,camera_immediate_turn=True,
                     camera_turn_row_px=65.,turn_drive_s=2.9).validate()
 
+    def enable_stable_straight(self):
+        self.c=PriorityRace(FusionParams(),100,
+                            replace(self.t,stable_straight=True,race_line_offset_m=.06))
+        self.arm()
+
+    def test_stable_straight_advisory_offset_and_pace(self):
+        self.enable_stable_straight()
+        self.assertAlmostEqual(self.c.target_offset,.04)
+        for l,r in ((.19,.11),(.21,.09),(.19,.11),(.11,.21),(.15,.15)):
+            out=self.tick(l=l,r=r)
+            self.assertIn(self.c.debug.mode,("PRIORITY_STRAIGHT","PRIORITY_PREPARE"))
+            self.assertAlmostEqual(self.c.debug.target_pwm,.8)
+            self.assertLessEqual(abs(out.steering_rad),self.c.p.vehicle.max_steering_rad*.20+1e-9)
+
+    def test_stable_straight_soft_wall_steering(self):
+        self.enable_stable_straight()
+        self.tick(l=.19,r=.11)
+        out=self.tick(l=.21,r=.09)
+        self.assertGreater(out.steering_rad,0.)
+        self.assertAlmostEqual(self.c.debug.target_pwm,.8)
+
+    def test_stable_straight_guard_tapers_only_after_clearance(self):
+        self.enable_stable_straight()
+        self.tick(l=.225,r=.075)
+        out=self.tick(l=.225,r=.075)
+        self.assertAlmostEqual(out.steering_rad,
+                               self.c.p.vehicle.max_steering_rad*self.c.p.corner.side_near_steer_frac)
+        out=self.tick(l=.19,r=.11)
+        self.assertTrue(self.c.guard_right.active)
+        self.assertAlmostEqual(out.steering_rad,self.c.p.vehicle.max_steering_rad*.15)
+        self.assertLessEqual(out.motor_pwm,.30)
+        self.tick(l=.19,r=.11)
+        self.assertFalse(self.c.guard_right.active)
+
+    def test_stable_straight_contact_still_stops(self):
+        self.enable_stable_straight()
+        out=self.tick(l=.28,r=.02)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.guard_right.contact)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):

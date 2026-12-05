@@ -413,7 +413,16 @@ class PriorityRace(FusionController):
             # Emergency target bypasses only the software slew limiter;
             # actual servo motion still takes time. Stop on the reversal
             # tick, and hold zero on repeated unsafe/unknown observations.
-            self._steer=d*maximum*p.corner.side_near_steer_frac
+            away_frac=p.corner.side_near_steer_frac
+            if (t.stable_straight and self.phase in ("STRAIGHT","PREPARE")
+                    and not guard.contact and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                    and min(raw_l.distance_m,raw_r.distance_m)>=near+.02
+                    and guard.closing_mps==0.):
+                # Taper the steering during the last latched recovery
+                # echo, not while actually near a wall. Keep duty cap,
+                # contact latch and two-echo release unchanged.
+                away_frac=min(away_frac,.15)
+            self._steer=d*maximum*away_frac
             self._pwm=min(self._pwm,t.fallback_pct/100.)
             out=self._emit(dbg,self._steer,t.fallback_pct,mode,dt)
             if (guard.contact or not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15)
@@ -667,8 +676,11 @@ class PriorityRace(FusionController):
         # derivative only on a distinct complete pair; never differentiate
         # jumps between one-wall and two-wall geometry.
         if normal:
-            steer=self._line_steer(l,r,pair,near,maximum,
-                                  offset=0. if self.corner==5 else t.race_line_offset_m)
+            offset=0. if self.corner==5 else t.race_line_offset_m
+            if t.stable_straight:
+                steer=self._stable_line_steer(l,r,pair,near,maximum,offset,raw_l,raw_r,now)
+            else:
+                steer=self._line_steer(l,r,pair,near,maximum,offset)
             pct=t.straight_pct
             # Bias is advisory: release toward-wall steering in the
             # soft 2 cm band, without a speed penalty for offset error.
@@ -690,7 +702,42 @@ class PriorityRace(FusionController):
             steer=-maximum*.25 if l<.12 else 0.
         else:
             steer=maximum*.25 if r<.12 else 0.
+        if t.stable_straight:
+            # A geometry jump must not produce a large opposite steer.
+            # The existing uncertain-geometry duty limit still applies.
+            steer=_clamp(steer,-maximum*.20,maximum*.20)
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
+
+    def _stable_line_steer(self,l,r,pair,near,maximum,offset,raw_l,raw_r,now):
+        # Advisory outside line: reserve 3 cm above the hard near limit.
+        # At nominal 45 cm width/15 cm car this limits +6 cm to +4 cm.
+        # D acts on lateral motion, not changes in target/deadband.
+        self.target_offset=min(offset,max(0.,(l+r)/2-(near+.03)))
+        position=(l-r)/2
+        error=position-self.target_offset
+        error=math.copysign(max(0.,abs(error)-.015),error)
+        if self._pair_new(pair,self.last_pair):
+            if self.last_pair is not None and self.last_error is not None:
+                interval=max(pair)-max(self.last_pair)
+                if 0<interval<=.30:
+                    rate=_clamp((position-self.last_error)/interval,-.30,.30)
+                    self.last_rate=.55*self.last_rate+.45*rate
+                else:
+                    self.last_rate=0.
+            else:
+                self.last_rate=0.
+            self.last_pair,self.last_error=pair,position
+        steer=min(self.tune.center_kp,1.5)*error+max(self.tune.center_kd,.45)*self.last_rate
+        limit=maximum*.20
+        # Proactive, bounded away steering with no bias-related duty cut.
+        # Do not use a single distant echo to authorize a speed increase.
+        for d,raw,guard in ((-1,raw_l,self.guard_left),(1,raw_r,self.guard_right)):
+            if raw.fresh(now,.15) and raw.distance_m<=near+.04:
+                predicted=raw.distance_m-.12*min(guard.closing_mps,.5)
+                fraction=_clamp((near+.02-predicted)/.02,0.,1.)
+                if fraction>0:
+                    steer=d*max(d*steer,limit*fraction)
+        return _clamp(steer,-limit,limit)
 
     def _turn_clearance_feedback(self,inner,outer,pair):
         t=self.tune
