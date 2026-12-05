@@ -273,7 +273,16 @@ class PriorityRace(FusionController):
         now=now_s
         t,p=self.tune,self.p
         maximum=p.vehicle.max_steering_rad
-        near=p.corner.side_near_m
+        # Measured low-speed exam: relax only the active ordinary
+        # camera-path bend clearance. Entry, timeout recovery, and
+        # straight travel retain the configured normal clearance.
+        straight_near=p.corner.side_near_m
+        relaxed_bend=(t.path_turn and self.cap_pct<=30
+                      and self.corner in (1,2,3,6)
+                      and self.phase in ("TURN","RECOVER")
+                      and self.turn_at is not None
+                      and now-self.turn_at<=t.turn_max_s)
+        near=min(straight_near,.04) if relaxed_bend else straight_near
         stop=p.speed.front_stop_m
         dt=0. if self._prev_now is None else max(0.,min(.15,now-self._prev_now))
         self._prev_now=now
@@ -613,7 +622,8 @@ class PriorityRace(FusionController):
             # A normal corridor alone is not enough: require a witnessed
             # bend/opening followed by an observed aligned straight.
             corridor=(normal and self._normal(left_now,right_now)
-                      and min(l,r,left_now,right_now)>near
+                      and min(l,r,left_now,right_now,
+                              raw_l.distance_m,raw_r.distance_m)>straight_near
                       and not opening and not observed_opening
                       and front>stop+.10)
             aligned=(path_kind=="STRAIGHT" and track.heading_error_rad is not None
@@ -839,6 +849,8 @@ class PriorityRace(FusionController):
                     pct=min(pct,t.fallback_pct)
                 return self._emit(dbg,steer,pct,"PRIORITY_CAMERA_TURN" if self.source=="camera" else "PRIORITY_US_TURN",dt)
 
+        # Restore straight clearance even on the same tick as _finish().
+        near=straight_near
         # P2: straight and prepare have the SAME lateral target. Use
         # derivative only on a distinct complete pair; never differentiate
         # jumps between one-wall and two-wall geometry.
