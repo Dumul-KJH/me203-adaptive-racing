@@ -42,6 +42,8 @@ class Tuning:
     cruise_pct: float = 40
     corner_flow_pct: float = 30
     corner_flow_s: float = .45
+    exit_pct: float = 30
+    exit_window_s: float = 1.8
 
     def validate(self):
         ranges = {
@@ -55,6 +57,7 @@ class Tuning:
             "straight_pairs": (2,5), "c6_exit_yaw": (.70,1.30),
             "straight_hold_s": (0,.25), "cruise_pct": (25,55),
             "corner_flow_pct": (25,55), "corner_flow_s": (0,.60),
+            "exit_pct": (30,75), "exit_window_s": (.5,2.0),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
@@ -68,6 +71,8 @@ class Tuning:
             raise ValueError("require fallback <= c6 <= curve")
         if self.corner_flow_pct > self.curve_pct:
             raise ValueError("corner_flow_pct must not exceed curve_pct")
+        if self.exit_pct > self.straight_pct:
+            raise ValueError("exit_pct must not exceed straight_pct")
         if self.cruise_pct > self.straight_pct:
             raise ValueError("cruise_pct must not exceed straight_pct")
         return self
@@ -84,6 +89,63 @@ def corner_flow_limit(gap, desired, near):
         return min(30., desired)
     fraction = min(1., (gap-lower)/max(.02, .13-lower))
     return min(desired, 30. + max(0., desired-30.)*fraction)
+
+
+class ExitRecovery:
+    """Recent observed turn plus distinct paired echoes of widening clearance.
+
+    This tracks evidence, not vehicle position or heading. A bad pair discards
+    the recovery trend; a recent turn alone never enables acceleration.
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.direction = 0
+        self.turn_at = -math.inf
+        self.pair = None
+        self.previous = None
+        self.count = 0
+
+    def clear_trend(self):
+        self.pair = self.previous = None
+        self.count = 0
+
+    def observe(self, now, direction, left, right, stamps, eligible, window):
+        if direction:
+            if direction != self.direction:
+                self.clear_trend()
+            self.direction, self.turn_at = direction, now
+            self.clear_trend()
+            return False
+        if not self.direction or now-self.turn_at > window:
+            self.reset()
+            return False
+        if (not eligible or left is None or right is None
+                or max(now-x for x in stamps) > .15
+                or min(now-x for x in stamps) < 0
+                or abs(stamps[0]-stamps[1]) > .075):
+            self.clear_trend()
+            return False
+        outer = right if self.direction>0 else left
+        inner = left if self.direction>0 else right
+        delta = inner-outer
+        if delta < -.015:
+            self.reset()
+            return False
+        if self.pair is None or all(a>b for a,b in zip(stamps,self.pair)):
+            if self.previous is not None:
+                old_outer,old_delta = self.previous
+                improving = outer>=old_outer+.002 and delta<=old_delta+.005
+                self.count = self.count+1 if improving else 0
+            self.previous, self.pair = (outer,delta),stamps
+        # On an intervening sequential sample, cancel if the visible gap
+        # shrinks or imbalance grows. Do not count a partially updated pair.
+        elif self.previous is not None and (outer<self.previous[0]-.003
+                                            or delta>self.previous[1]+.01):
+            self.clear_trend()
+            return False
+        return self.count>=1
 
 
 class TunedTargetRace(TargetRace):
@@ -109,6 +171,7 @@ class TunedTargetRace(TargetRace):
         self._fast_last_good = None
         self._flow_dir = 0
         self._flow_until = -math.inf
+        self._exit = ExitRecovery()
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
         steer = super()._ultrasonic_only_steer(now_s, front, left, right, offset, opening, us_steer)
@@ -149,6 +212,7 @@ class TunedTargetRace(TargetRace):
         if baseline is None or not self._armed:
             self._fast_count, self._fast_pair, self._fast_last_good = 0, None, None
             self._flow_dir, self._flow_until = 0, -math.inf
+            self._exit.reset()
             return baseline
         t, v = self.tune, self._vision
         now = self._prev_now
@@ -190,6 +254,38 @@ class TunedTargetRace(TargetRace):
                   and now-self._fast_last_good<=t.straight_hold_s):
             self._fast_count,self._fast_pair,self._fast_last_good=0,None,None
         self._pace_mode = ""
+        # Acceleration during recent-turn recentering, not a new steering
+        # rule. Retain the turn history through slow wall recovery, but
+        # require current straight-looking geometry and improving echoes.
+        if self._c6_since is not None or self._early_active:
+            self._exit.reset()
+        if (self._candidate and self._exit.direction
+                and self._candidate != self._exit.direction):
+            self._exit.reset()
+        exit_geometry = (clear and sides and vision and v.confidence>=.6
+                         and self._normal(l,r) and not dbg.near_wall
+                         and not self._candidate and not self._turn_dir
+                         and not self._uncertain and not self._assist
+                         and self._c6_since is None and not bend
+                         and abs(angle)<=.14 and abs(steer)<=.18 and k<.9
+                         and v.curvature_inv_m is not None
+                         and distance is not None and distance>=t.straight_distance_m
+                         and abs(l-r)<=.10 and min(l,r)>=.10
+                         and (v.heading_error_rad is None or abs(v.heading_error_rad)<=.18))
+        observed_turn = (self._turn_dir if self._c6_since is None
+                         and self._turn_dir*steer>=.10 else 0)
+        exit_ready = self._exit.observe(now, observed_turn, l, r, stamp,
+                                       exit_geometry, t.exit_window_s)
+        if self._fast_count>=t.straight_pairs and (straight or relaxed):
+            self._exit.reset()
+        elif (t.exit_pct>30 and exit_ready and exit_geometry
+                and self._exit.direction*steer>=0
+                and self._exit.direction*(l-r)>=.015):
+            self._pace_mode = "TARGET_EXIT"
+            # Preserve the same 30%-near-wall floor and rise with
+            # clearance rather than jumping straight to full duty.
+            return pwm(corner_flow_limit(min(l,r),t.exit_pct,
+                                         self.p.corner.side_near_m))
         # Corner flow is explicitly enabled above 30%. Retain the existing
         # steering policy and front stop; require fresh two-sided feedback
         # and non-conflicting vision. Never use time alone to authorize boost.

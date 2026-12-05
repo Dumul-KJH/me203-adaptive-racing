@@ -45,3 +45,7 @@ Existing local JSON works unchanged; optional `straight_hold_s` (default 0.18, 0
 ## Opt-in corner flow
 
 Set `corner_flow_pct` above 30 (suggested 45) to enable a bounded corner pace and recovery using fresh left/right echoes, a confirmed turn, current steering and non-opposing camera guidance. `corner_flow_s` (0..0.60 s, default 0.45) limits recovery eligibility; time alone never authorizes speed. With a small side gap, the target is interpolated toward 30%; near-wall and stop protections remain. C6 and uncertain/missing sensor fallback remain unchanged. Straight 100% uses the target-100 profile; this has a larger front-stop envelope and requires a clear closed test track. The speed/coast rows are estimates only. Do not lower stop thresholds if this profile stops; use 80% or verify coast and improve the path. New parameters default to the prior behavior (30%). No map localization is added.
+
+## Exit acceleration
+
+Optional `exit_pct` (default 30, disabled; suggested 60) and `exit_window_s` (default 1.8, range 0.5..2.0 s). TARGET_EXIT permits graduated acceleration during recentering after a recent observed turn, only with fresh distinct side pairs showing recovering outer gap, normal corridor width, non-opposing correction, clear front, and straight-looking camera evidence. Near-wall, contradictory, stale or missing observations do not authorize acceleration. The independent supervisor and steering policy are unchanged. C6 is excluded. Keep existing local entry tuning. Do not change multiple parameters after the first comparison.

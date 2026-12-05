@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from dataclasses import replace
-from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit
+from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery
 from racing.fusion.params import FusionParams
 from racing.field.supervisor import SupervisedController, SupervisorParams
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -13,6 +13,25 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_exit_recovery_requires_new_improving_pairs(self):
+        e=ExitRecovery()
+        self.assertFalse(e.observe(1.,1,.27,.08,(1.,1.),False,1.8))
+        self.assertFalse(e.observe(1.1,0,.20,.10,(1.1,1.1),True,1.8))
+        self.assertFalse(e.observe(1.12,0,.20,.10,(1.1,1.1),True,1.8))
+        self.assertTrue(e.observe(1.2,0,.18,.12,(1.2,1.2),True,1.8))
+        self.assertFalse(e.observe(1.3,0,.20,.10,(1.3,1.3),True,1.8))
+        self.assertFalse(e.observe(1.4,0,.18,.12,(1.4,1.4),False,1.8))
+        self.assertFalse(e.observe(1.5,0,.18,.12,(1.5,1.5),True,1.8))
+        self.assertFalse(e.observe(3.,0,.16,.14,(3.,3.),True,1.8))
+
+    def test_exit_mirror_and_stale_pair(self):
+        e=ExitRecovery()
+        e.observe(1.,-1,.08,.27,(1.,1.),False,1.8)
+        e.observe(1.1,0,.10,.20,(1.1,1.1),True,1.8)
+        self.assertTrue(e.observe(1.2,0,.12,.18,(1.2,1.2),True,1.8))
+        self.assertFalse(e.observe(1.3,0,.13,.17,(1.1,1.3),True,1.8))
+        self.assertFalse(e.observe(1.4,0,.14,.16,(1.4,1.4),True,1.8))
+
     def test_corner_flow_clearance(self):
         self.assertAlmostEqual(corner_flow_limit(.08,60,.08),30)
         self.assertGreater(corner_flow_limit(.11,60,.08),30)
