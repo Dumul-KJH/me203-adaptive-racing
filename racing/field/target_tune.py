@@ -58,6 +58,16 @@ class Tuning:
     camera_corner_control: bool = False
     race_line_offset_m: float = 0.
     camera_entry_steer_frac: float = 0.
+    priority_control: bool = False
+    turn_start_m: float = .80
+    turn_initial_frac: float = .25
+    turn_full_frac: float = 1.
+    turn_ramp_s: float = .35
+    turn_cue_hold_s: float = 1.5
+    turn_front_samples: int = 2
+    turn_exit_pairs: int = 3
+    turn_max_s: float = 3.
+    priority_straight_steer_frac: float = .45
 
     def validate(self):
         ranges = {
@@ -78,14 +88,31 @@ class Tuning:
             "c6_recenter_pct": (30,50),
             "race_line_offset_m": (0,.04),
             "camera_entry_steer_frac": (0,.45),
+            "turn_start_m": (.45,.95),
+            "turn_initial_frac": (.10,.75),
+            "turn_full_frac": (.40,1.),
+            "turn_ramp_s": (.10,.80),
+            "turn_cue_hold_s": (.30,2.0),
+            "turn_front_samples": (1,3),
+            "turn_exit_pairs": (2,4),
+            "turn_max_s": (1.,4.),
+            "priority_straight_steer_frac": (.20,.65),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.priority_control) is not bool:
+            raise ValueError("priority_control must be a boolean")
+        if self.priority_control and not (self.image_corner and self.course_prior_start):
+            raise ValueError("priority_control requires image_corner and known starting corner")
+        if self.turn_initial_frac>self.turn_full_frac:
+            raise ValueError("turn_initial_frac must not exceed turn_full_frac")
+        if any(type(v) is not int for v in (self.turn_front_samples,self.turn_exit_pairs)):
+            raise ValueError("turn sample counts must be integers")
         if 0<self.camera_entry_steer_frac<.15:
             raise ValueError("camera_entry_steer_frac must be 0 (legacy) or .15..45")
-        if (self.race_line_offset_m or self.camera_entry_steer_frac) and not self.camera_corner_control:
+        if (self.race_line_offset_m or self.camera_entry_steer_frac) and not (self.camera_corner_control or self.priority_control):
             raise ValueError("racing line/entry angle requires camera_corner_control")
         if type(self.camera_corner_control) is not bool:
             raise ValueError("camera_corner_control must be a boolean")

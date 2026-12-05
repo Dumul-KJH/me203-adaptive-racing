@@ -1,0 +1,90 @@
+import unittest
+from dataclasses import replace
+from racing.field.priority_race import PriorityRace
+from racing.field.target_tune import Tuning
+from racing.field.image_corner import ImageCue,with_image_cue
+from racing.fusion.params import FusionParams
+from racing.interfaces import RangeSample,RangeStatus,SensorData,TrackState
+
+
+class PriorityRaceTests(unittest.TestCase):
+    def setUp(self):
+        self.t=replace(Tuning(),priority_control=True,image_corner=True,
+                       course_prior_start=2,race_line_offset_m=.04,
+                       straight_pct=80,curve_pct=60,approach_pct=50,
+                       turn_start_m=.80)
+        self.c=PriorityRace(FusionParams(),100,self.t)
+        self.now=1.
+    def tick(self,l=.15,r=.15,f=.9,d=0):
+        self.now+=.1
+        s=lambda x:RangeSample(self.now,RangeStatus.OK,x)
+        v=with_image_cue(TrackState(self.now,True,centerline=((.2,0.),),
+                                    confidence=.8),ImageCue(d))
+        out=self.c.step(SensorData(s(l),s(f),s(r)),v,self.now)
+        self.c.last_moving=out.motor_pwm>0
+        return out
+    def arm(self):
+        for _ in range(4): self.tick()
+    def test_outside_and_prepare(self):
+        self.arm()
+        self.assertAlmostEqual(self.c.target_offset,.04)
+        self.assertLess(self.tick().steering_rad,0.)
+        self.tick(d=1)
+        self.assertEqual(self.c.phase,"PREPARE")
+        self.assertAlmostEqual(self.c.target_offset,.04)
+        self.tick(d=-1)
+        self.assertEqual(self.c.phase,"PREPARE")
+        self.assertEqual(self.c.armed_direction,1)
+    def test_front_trigger_and_angle(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.assertEqual(self.c.phase,"PREPARE")
+        self.tick(f=.79)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"camera")
+        self.assertAlmostEqual(self.c.requested,.25*self.c.p.vehicle.max_steering_rad)
+        self.tick(f=.79)
+        self.assertGreater(self.c.requested,.25*self.c.p.vehicle.max_steering_rad)
+    def test_wrong_cue_no_turn(self):
+        self.arm()
+        for _ in range(5): self.tick(f=.75,d=-1)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+    def test_stop_priority(self):
+        self.arm()
+        out=self.tick(f=.10,d=1)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"FRONT_STOP")
+    def test_side_outlier_stops_then_recover(self):
+        self.arm()
+        out=self.tick(r=.06)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"SIDE_ECHO_CHECK")
+        self.tick(r=.15)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+    def test_real_near_overrides_turn(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        self.tick(l=.07,f=.79)
+        self.tick(l=.07,f=.79)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_NEAR_LEFT")
+        self.assertLess(self.c.requested,0.)
+    def test_exit_requires_opening(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        for _ in range(7): self.tick(f=.85)
+        self.assertEqual(self.c.corner,2)
+        for _ in range(4): self.tick(l=.35,r=.13,f=.85)
+        self.assertTrue(self.c.opening_seen)
+        for _ in range(6): self.tick(l=.15,r=.15,f=.85)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+    def test_default_legacy(self):
+        self.assertFalse(Tuning().validate().priority_control)
+        with self.assertRaises(ValueError):
+            replace(self.t,turn_initial_frac=.7,turn_full_frac=.5).validate()
+
+
+if __name__=="__main__":
+    unittest.main()

@@ -255,7 +255,11 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                 from racing.field.target_tune import TunedTargetRace, load_tuning
                 from dataclasses import asdict
                 tuning = load_tuning(os.environ["ME203_TARGET_TUNE_FILE"])
-                inner = TunedTargetRace(resolved.fusion, resolved.speed_table, resolved.hw.max_duty, tuning)
+                if tuning.priority_control:
+                    from racing.field.priority_race import PriorityRace
+                    inner=PriorityRace(resolved.fusion,resolved.hw.max_duty,tuning)
+                else:
+                    inner = TunedTargetRace(resolved.fusion, resolved.speed_table, resolved.hw.max_duty, tuning)
                 rec.event("target_tuning", asdict(tuning))
                 echo("Target tuning: " + str(asdict(tuning)))
             else:
@@ -317,6 +321,21 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     self._camera_corner_report=state
                 return command
         controller_cls=CourseObservedController
+    if getattr(getattr(inner,"tune",None),"priority_control",False):
+        class PriorityObservedController(controller_cls):
+            def step(self,sensors,track,now_s):
+                command=super().step(sensors,track,now_s)
+                self.inner.observe_supervised(command,self.debug,now_s,dry)
+                rec.event("priority_control",dict(now_s=now_s,corner=self.inner.corner,
+                    phase=self.inner.phase,source=self.inner.source,
+                    cue=self.inner.cue_direction,armed_direction=self.inner.armed_direction,
+                    front_m=self.inner.front_m,side_left_m=self.inner.left_m,
+                    side_right_m=self.inner.right_m,target_offset_m=self.inner.target_offset,
+                    requested_rad=self.inner.requested,opening_seen=self.inner.opening_seen,
+                    mode=self.debug.mode,motor_pwm=command.motor_pwm,
+                    steering_rad=command.steering_rad))
+                return command
+        controller_cls=PriorityObservedController
     controller = controller_cls(inner, resolved.supervisor)
     adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max,
                              mapped_observer=inner.mapped if version == "5" and not dry else

@@ -1,0 +1,357 @@
+"""Explicit priority experiment: raw safety > straight line > camera/front turn.
+
+No map geometry, IPM steering, V2/V4 centering or competing pace modes.
+All output still passes through the existing independent supervisor.
+"""
+from collections import deque
+from statistics import median
+import math
+from racing.fusion.controller import FusionController, StepDebug, _clamp
+from racing.interfaces import ControlCommand
+from racing.field.course_prior import DIRECTIONS
+from racing.field.target_tune import SideEchoCheck
+
+
+class EchoMedian:
+    def __init__(self):
+        self.history=deque(maxlen=3)
+
+    def update(self,sample,now,valid):
+        if not valid:
+            self.history.clear()
+            return None
+        if not self.history or sample.captured_at_s>self.history[-1][0]:
+            self.history.append((sample.captured_at_s,sample.distance_m))
+        while self.history and now-self.history[0][0]>.25:
+            self.history.popleft()
+        return median(v for _,v in self.history) if self.history else sample.distance_m
+
+
+class PriorityRace(FusionController):
+    def __init__(self,params,cap_pct,tuning):
+        self.tune=tuning.validate()
+        self.cap_pct=cap_pct
+        if self.tune.turn_start_m<=params.speed.front_stop_m+.05:
+            raise ValueError("turn_start_m must exceed hard front stop by >5 cm")
+        super().__init__(params)
+
+    def reset(self):
+        super().reset()
+        self.corner=self.tune.course_prior_start
+        self.phase="START_WAIT"
+        self.source=""
+        self.armed=False
+        self.armed_direction=0
+        self.cue_at=-math.inf
+        self.cue_stamp=-math.inf
+        self.cue_direction=0
+        self.front_stamp=-math.inf
+        self.front_count=0
+        self.open_dir=0
+        self.open_stamp=-math.inf
+        self.open_count=0
+        self.turn_at=None
+        self.opening_seen=False
+        self.exit_count=0
+        self.exit_pair=None
+        self.start_count=0
+        self.start_pair=None
+        self.last_pair=None
+        self.last_error=None
+        self.last_rate=0.
+        self.last_moving=False
+        self.failed=False
+        self.echo_left=SideEchoCheck()
+        self.echo_right=SideEchoCheck()
+        self.med_left=EchoMedian()
+        self.med_right=EchoMedian()
+        self.left_m=self.right_m=self.front_m=None
+        self.target_offset=0.
+        self.requested=0.
+
+    @property
+    def expected(self):
+        return DIRECTIONS[self.corner-1] if self.corner else 0
+
+    def mapped(self,now,duty,wheel):
+        # No speed integration or dead reckoning in this experiment.
+        pass
+
+    def observe_supervised(self,command,dbg,now,dry):
+        self.last_moving=not dry and command.motor_pwm>0
+        if not self.last_moving:
+            self.exit_count=0
+            self.exit_pair=None
+
+    def _normal(self,l,r):
+        if l is None or r is None:
+            return False
+        width=l+r+2*self.p.ultrasonic.side_sensor_offset_m
+        return self.p.track.width_min_m<=width<=self.p.track.width_max_m
+
+    def _opening(self,l,r):
+        # Distinct echoes confirming a widened corridor; not mere offset.
+        widest=self.p.track.width_max_m-2*self.p.ultrasonic.side_sensor_offset_m
+        if l is None or r is None:
+            return 0
+        for d,inner,outer in ((1,l,r),(-1,r,l)):
+            if inner>=.24 and inner-outer>=.13 and inner+outer>=widest+.02 and outer<=.30:
+                return d
+        return 0
+
+    def _pair_new(self,pair,previous):
+        return previous is None or all(a>b for a,b in zip(pair,previous))
+
+    def _clear_approach(self):
+        self.armed_direction=0
+        self.cue_at=-math.inf
+        self.front_count=0
+        self.front_stamp=-math.inf
+        self.open_dir=self.open_count=0
+        self.open_stamp=-math.inf
+
+    def _begin(self,d,source,now):
+        self.phase="TURN"
+        self.source=source
+        if self.expected and d!=self.expected:
+            self.corner=0
+        self._turn_dir=d
+        self.turn_at=now
+        self.opening_seen=source=="ultrasonic"
+        self.exit_count=0
+        self.exit_pair=None
+        self.last_pair=self.last_error=None
+        self.last_rate=0.
+
+    def _finish(self):
+        d=self._turn_dir
+        if d==-1:
+            self.corner=6
+        elif self.expected==d:
+            self.corner=self.corner%6+1
+        else:
+            self.corner=0
+        self._turn_dir=0
+        self.phase="STRAIGHT"
+        self.source=""
+        self.turn_at=None
+        self.opening_seen=False
+        self.exit_count=0
+        self.exit_pair=None
+        self.last_pair=self.last_error=None
+        self.last_rate=0.
+        self._clear_approach()
+
+    def step(self,sensors,track,now_s):
+        now=now_s
+        t,p=self.tune,self.p
+        maximum=p.vehicle.max_steering_rad
+        near=p.corner.side_near_m
+        stop=p.speed.front_stop_m
+        dt=0. if self._prev_now is None else max(0.,min(.15,now-self._prev_now))
+        self._prev_now=now
+        dbg=StepDebug()
+        self.debug=dbg
+        self.target_offset=0.
+        self.requested=0.
+        raw_l,raw_r=sensors.left,sensors.right
+        f=sensors.front
+        l_sample,lp=self.echo_left.update(raw_l,now)
+        r_sample,rp=self.echo_right.update(raw_r,now)
+        dbg.left_ok=self._range_ok(l_sample,now)
+        dbg.right_ok=self._range_ok(r_sample,now)
+        dbg.front_ok=self._range_ok(f,now)
+        l=self.med_left.update(l_sample,now,dbg.left_ok)
+        r=self.med_right.update(r_sample,now,dbg.right_ok)
+        front=f.distance_m if dbg.front_ok else None
+        self.left_m,self.right_m,self.front_m=l,r,front
+        cue=getattr(track,"image_cue",None)
+        dbg.camera_ok=self._camera_ok(track,now) and cue is not None
+        self.cue_direction=cue.direction if dbg.camera_ok else 0
+        dbg.camera_corner=bool(self.cue_direction)
+        pair=(l_sample.captured_at_s,r_sample.captured_at_s)
+        normal=self._normal(l,r)
+        if l is not None and r is not None:
+            dbg.offset_m=(l-r)/2
+        opening=self._opening(l,r)
+        dbg.opening_side=opening
+
+        # P1: hard stops are never changed by camera/line configuration.
+        if self.failed:
+            return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
+        if lp or rp:
+            return self._stop(dbg,"SIDE_ECHO_CHECK")
+        if front is not None and front<=stop:
+            return self._stop(dbg,"FRONT_STOP")
+        if not self.armed:
+            ready=(normal and min(l,r)>=.10 and abs(l-r)<=.10
+                   and front is not None and front>stop)
+            if not ready:
+                self.start_count=0
+                self.start_pair=None
+            elif self._pair_new(pair,self.start_pair):
+                self.start_count+=1
+                self.start_pair=pair
+            if self.start_count<3:
+                self._steer=0.
+                return self._stop(dbg,"START_WAIT")
+            self.armed=True
+            self.phase="STRAIGHT"
+        # A confirmed close echo outranks every steering source. The raw
+        # supervisor additionally checks actual contact and front bounds.
+        left_now=l_sample.distance_m if dbg.left_ok else None
+        right_now=r_sample.distance_m if dbg.right_ok else None
+        left_near=left_now is not None and left_now<=near
+        right_near=right_now is not None and right_now<=near
+        if left_near and right_near:
+            return self._stop(dbg,"PRIORITY_BOTH_NEAR")
+        if left_near or right_near:
+            d=-1 if left_near else 1
+            dbg.near_wall=1 if left_near else -1
+            dbg.turn_dir=self._turn_dir
+            dbg.turn_source="camera_memory" if self.source=="camera" else self.source
+            # A recovery never counts as corner completion.
+            self.exit_count=0
+            self.exit_pair=None
+            self.last_pair=self.last_error=None
+            self.last_rate=0.
+            return self._emit(dbg,d*maximum*p.corner.side_near_steer_frac,
+                              t.fallback_pct,"PRIORITY_NEAR_LEFT" if left_near else "PRIORITY_NEAR_RIGHT",dt)
+        if l is None and r is None:
+            return self._stop(dbg,"NO_GUIDANCE")
+
+        # Distinct ultrasonic opening evidence is a fallback, not the
+        # normal trigger. The supervisor still validates sonar-only turns.
+        if opening:
+            stamp=l_sample.captured_at_s if opening>0 else r_sample.captured_at_s
+            if opening!=self.open_dir:
+                self.open_dir,self.open_count,self.open_stamp=opening,0,-math.inf
+            if stamp>self.open_stamp:
+                self.open_count+=1
+                self.open_stamp=stamp
+        else:
+            self.open_dir=self.open_count=0
+            self.open_stamp=-math.inf
+        confirmed=self.open_dir if self.open_count>=2 else 0
+
+        if self.phase!="TURN":
+            # Camera determines direction; only a distinct matching frame
+            # may arm/refresh it. One contradictory frame does not cancel
+            # the short-lived known-direction hypothesis.
+            if (self.expected and self.cue_direction==self.expected
+                    and track.captured_at_s>self.cue_stamp):
+                if self.armed_direction!=self.expected:
+                    self.front_count=0
+                    self.front_stamp=-math.inf
+                self.cue_stamp=track.captured_at_s
+                self.cue_at=track.captured_at_s
+                self.armed_direction=self.expected
+            if now-self.cue_at>t.turn_cue_hold_s:
+                self._clear_approach()
+                # Preserve this tick's independently confirmed fallback.
+            if self.armed_direction:
+                self.phase="PREPARE"
+                if front is not None and front<=t.turn_start_m and front>stop+.05:
+                    if f.captured_at_s>self.front_stamp:
+                        self.front_count+=1
+                        self.front_stamp=f.captured_at_s
+                else:
+                    self.front_count=0
+                if (self.front_count>=t.turn_front_samples
+                        and l is not None and r is not None and min(l,r)>near):
+                    self._begin(self.armed_direction,"camera",now)
+            else:
+                self.phase="STRAIGHT"
+            if self.phase!="TURN" and confirmed and front is not None and front>stop+.05:
+                self._begin(confirmed,"ultrasonic",now)
+
+        # P3: one committed turn, no per-frame fight for authority.
+        if self.phase=="TURN":
+            d=self._turn_dir
+            elapsed=now-self.turn_at
+            if elapsed>t.turn_max_s:
+                self.failed=True
+                return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
+            if confirmed==d:
+                self.opening_seen=True
+            # S connector can go directly from C4 left to C5 right. Require
+            # two distinct opposite opening echoes and an actual C4 opening.
+            if self.corner==4 and d==1 and self.opening_seen and confirmed==-1 and elapsed>=.35:
+                self.corner=5
+                self._begin(-1,"ultrasonic",now)
+                d=-1
+                elapsed=0.
+            outer=r if d>0 else l
+            inner=l if d>0 else r
+            if outer is None:
+                return self._stop(dbg,"NO_GUIDANCE")
+            exit_ok=(self.last_moving and self.opening_seen and elapsed>=.35
+                     and normal and min(l,r)>=.10 and abs(l-r)<=.10
+                     and not opening and front is not None and front>=stop+.15)
+            if not exit_ok:
+                self.exit_count=0
+                self.exit_pair=None
+            elif self._pair_new(pair,self.exit_pair):
+                self.exit_count+=1
+                self.exit_pair=pair
+            if self.exit_count>=t.turn_exit_pairs:
+                self._finish()
+            else:
+                frac=t.turn_initial_frac+(t.turn_full_frac-t.turn_initial_frac)*min(1.,elapsed/t.turn_ramp_s)
+                # Same profile throughout the turn; side feedback only
+                # trims for actual nearby walls, not normal asymmetry.
+                trim=_clamp((.12-outer)*2.,0.,.12)
+                if inner is not None:
+                    trim-=_clamp((.12-inner)*2.,0.,.12)
+                steer=d*maximum*_clamp(frac+trim,0.,1.)
+                dbg.turn_dir=d
+                dbg.turn_source="camera_memory" if self.source=="camera" else "ultrasonic"
+                dbg.camera_steer=steer if self.source=="camera" else None
+                pct=t.curve_pct if self.opening_seen else t.approach_pct
+                if front is None or min(v for v in (l,r) if v is not None)<.10:
+                    pct=min(pct,t.fallback_pct)
+                return self._emit(dbg,steer,pct,"PRIORITY_CAMERA_TURN" if self.source=="camera" else "PRIORITY_US_TURN",dt)
+
+        # P2: straight and prepare have the SAME lateral target. Use
+        # derivative only on a distinct complete pair; never differentiate
+        # jumps between one-wall and two-wall geometry.
+        if normal:
+            target=min(t.race_line_offset_m,max(0.,(l+r)/2-(near+.03)))
+            self.target_offset=0. if self.corner==5 else target
+            error=(l-r)/2-self.target_offset
+            if self._pair_new(pair,self.last_pair):
+                if self.last_pair is not None and self.last_error is not None:
+                    interval=max(pair)-max(self.last_pair)
+                    if 0<interval<=.30:
+                        self.last_rate=.5*self.last_rate+.5*_clamp((error-self.last_error)/interval,-.5,.5)
+                    else:
+                        self.last_rate=0.
+                self.last_pair,self.last_error=pair,error
+            steer=_clamp(t.center_kp*error+t.center_kd*self.last_rate,
+                         -maximum*t.priority_straight_steer_frac,
+                          maximum*t.priority_straight_steer_frac)
+            pct=t.straight_pct
+            if front is None or front<=stop+.10:
+                pct=min(pct,t.fallback_pct)
+            return self._emit(dbg,steer,pct,"PRIORITY_PREPARE" if self.phase=="PREPARE" else "PRIORITY_STRAIGHT",dt)
+        self.last_pair=self.last_error=None
+        self.last_rate=0.
+        # Ambiguous geometry cannot trigger camera-free high-speed motion.
+        if l is not None and r is not None:
+            steer=_clamp(t.center_kp*(l-r)/2,-maximum*.45,maximum*.45)
+        elif l is not None:
+            steer=-maximum*.25 if l<.12 else 0.
+        else:
+            steer=maximum*.25 if r<.12 else 0.
+        return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
+
+    def _emit(self,dbg,steer,pct,mode,dt):
+        self.requested=steer
+        dbg.mode=mode
+        dbg.target_pwm=min(self.cap_pct,pct)/100.
+        self._steer+=_clamp(steer-self._steer,-self.tune.steer_rate*dt,self.tune.steer_rate*dt)
+        # Immediate hard stop lives in _stop/supervisor; ordinary targets
+        # retain the previous acceleration and deceleration limits.
+        self._pwm+=_clamp(dbg.target_pwm-self._pwm,
+                          -self.p.speed.max_decel_per_s*dt,self.tune.accel_pwm_s*dt)
+        return ControlCommand(_clamp(self._pwm,0.,1.),self._steer)
