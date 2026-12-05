@@ -413,11 +413,28 @@ class PriorityRace(FusionController):
                     self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
                     self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
                 else:
-                    # An eligible turn may recheck fresh evidence while
-                    # stopped; the independent persistent-stop watchdog
-                    # still ends the run. No additional turning motion.
-                    self.failed=not eligible
-                    return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
+                    # Timeout ends camera turning, not safe wall avoidance.
+                    # A short, bounded escape may use the UNCHANGED near
+                    # guard below. Require fresh safe front and side echoes,
+                    # a corridor, and a single active/predicted wall risk.
+                    # Never fall through to camera turning after timeout.
+                    recovery=(eligible and now-self.turn_at<=t.turn_max_s+1.
+                              and (left_near != right_near
+                                   or (inner_risk and not (left_near and right_near)))
+                              and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                              and f.fresh(now,.15) and front is not None
+                              and front>stop+.10 and normal and not opening
+                              and self._normal(raw_l.distance_m,raw_r.distance_m)
+                              and not self._opening(raw_l.distance_m,raw_r.distance_m)
+                              and min(raw_l.distance_m,raw_r.distance_m)>.05
+                              and not self.guard_left.contact
+                              and not self.guard_right.contact)
+                    if not recovery:
+                        self.failed=not eligible
+                        return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
+                    # Recovery necessarily enters the existing near guard:
+                    # it applies the existing reversal stop, freshness,
+                    # contact, clearance and duty constraints unchanged.
         # During an active bend, anticipate the inner wall using
         # distinct raw echoes. Limit the prediction to the 12 cm
         # clearance band so a distant/noisy echo cannot trigger it.
