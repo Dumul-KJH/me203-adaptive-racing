@@ -389,6 +389,7 @@ class PriorityRaceTests(unittest.TestCase):
 
     def test_timed_exit_without_camera_or_opening(self):
         self.start_timed_trial()
+        self.c.turn_at=self.now-1.79
         self.c.turn_drive_s=1.79
         self.tick(row=0.)
         self.assertEqual(self.c.phase,"TURN")
