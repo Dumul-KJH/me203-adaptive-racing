@@ -1368,9 +1368,9 @@ class PriorityRaceTests(unittest.TestCase):
             samples=SensorData(RangeSample(origin+lt,RangeStatus.OK,l),
                                RangeSample(origin+ft,RangeStatus.OK,f),
                                RangeSample(origin+rt,RangeStatus.OK,r))
-            # Only the recorded direction cue and confidence are used by
-            # this gate, not any fabricated path or assumed sonar opening.
-            track=with_image_cue(TrackState(origin+ct,True,centerline=(),
+            # The neutral centerline satisfies TrackState's validity contract.
+            # The gate uses the direction cue, not this synthetic path point.
+            track=with_image_cue(TrackState(origin+ct,True,centerline=((.2,0.),),
                                             confidence=.6),ImageCue(-1,False),"BEND")
             out=self.c.step(samples,track,self.now)
             self.c.last_moving=out.motor_pwm>0
@@ -1388,7 +1388,7 @@ class PriorityRaceTests(unittest.TestCase):
         self.now+=.10
         sample=RangeSample(self.now,RangeStatus.OK,.15)
         samples=SensorData(sample,RangeSample(self.now,RangeStatus.OK,.9),sample)
-        track=with_image_cue(TrackState(self.now,True,centerline=(),confidence=.6),
+        track=with_image_cue(TrackState(self.now,True,centerline=((.2,0.),),confidence=.6),
                              ImageCue(-1,False),"BEND")
         for _ in range(4):
             self.c.step(samples,track,self.now)
