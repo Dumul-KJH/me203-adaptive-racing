@@ -287,6 +287,7 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
             def reset(self):
                 super().reset()
                 self._course_report=None
+                self._camera_corner_report=None
 
             def step(self,sensors,track,now_s):
                 command=super().step(sensors,track,now_s)
@@ -300,6 +301,17 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                               expected=p.expected,active=p.active,reason=p.reason,
                               rejected=self.inner.course_cue_rejected))
                     self._course_report=report
+                if getattr(self.inner.tune,"camera_corner_control",False):
+                    applied=self.inner.camera_corner_applied and command.motor_pwm>0
+                    state=(applied,self.debug.mode)
+                    if applied or state!=self._camera_corner_report:
+                        cue=getattr(track,"image_cue",None)
+                        rec.event("camera_corner_control",dict(
+                            now_s=now_s,corner=p.corner,expected=p.expected,
+                            cue=None if cue is None else cue.direction,
+                            selected=applied,mode=self.debug.mode,
+                            steering_rad=command.steering_rad,motor_pwm=command.motor_pwm))
+                    self._camera_corner_report=state
                 return command
         controller_cls=CourseObservedController
     controller = controller_cls(inner, resolved.supervisor)

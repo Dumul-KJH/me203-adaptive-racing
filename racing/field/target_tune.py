@@ -55,6 +55,7 @@ class Tuning:
     camera_sonar_fusion: bool = False
     image_corner: bool = False
     course_prior_start: int = 0
+    camera_corner_control: bool = False
 
     def validate(self):
         ranges = {
@@ -78,6 +79,10 @@ class Tuning:
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.camera_corner_control) is not bool:
+            raise ValueError("camera_corner_control must be a boolean")
+        if self.camera_corner_control and not (self.image_corner and self.course_prior_start):
+            raise ValueError("camera_corner_control requires image_corner and course_prior_start")
         if type(self.course_prior_start) is not int or not 0<=self.course_prior_start<=6:
             raise ValueError("course_prior_start must be 0 (off) or 1..6")
         if self.course_prior_start and not self.image_corner:
@@ -374,6 +379,9 @@ class TunedTargetRace(TargetRace):
         from racing.field.course_prior import CoursePrior
         self.course_prior=CoursePrior(self.tune.course_prior_start) if self.tune.course_prior_start else None
         self.course_cue_rejected=0
+        from racing.field.camera_corner_control import CameraCornerControl
+        self._camera_corner_control=CameraCornerControl()
+        self.camera_corner_applied=False
         self._image_entry=False
         self._image_hold=False
         self._echo_left = SideEchoCheck()
@@ -383,6 +391,7 @@ class TunedTargetRace(TargetRace):
         self._camera_lead_mode = ""
         self._image_entry=False
         self._image_hold=False
+        self.camera_corner_applied=False
         self.course_cue_rejected=0
         left, lp = self._echo_left.update(sensors.left, now_s)
         right, rp = self._echo_right.update(sensors.right, now_s)
@@ -399,10 +408,14 @@ class TunedTargetRace(TargetRace):
             self._camera_lead_kind = None
             self._image_memory.reset()
             self._image_handoff.reset()
+            self._camera_corner_control.abort()
+            self.camera_corner_applied=False
             self.debug.target_pwm = 0.
             self.debug.mode = "SIDE_ECHO_CHECK"
             return ControlCommand(0.,cmd.steering_rad)
         if cmd.motor_pwm<=0:
+            self._camera_corner_control.abort()
+            self.camera_corner_applied=False
             self._image_memory.reset()
             self._image_handoff.reset()
             self._camera_lead.reset()
@@ -436,6 +449,10 @@ class TunedTargetRace(TargetRace):
                  and abs(command.steering_rad)<=.18)
         before=prior.state()
         prior.observe(now_s,direction,moving,exit_ok,(l.captured_at_s,r.captured_at_s))
+        if prior.corner!=before[0]:
+            self._camera_corner_control.reset()
+        if not moving:
+            self._camera_corner_control.abort()
         if prior.state()!=before:
             self._image_handoff.reset()
             if not self._image_memory.exiting:
@@ -472,6 +489,35 @@ class TunedTargetRace(TargetRace):
             from racing.field.image_corner import entry_clearance
             handoff=self._image_handoff
             prior=self.course_prior
+            if t.camera_corner_control:
+                # Camera can continue through the ordinary turn, rather than
+                # losing authority at the first ultrasonic opening/candidate.
+                # C6-specific recovery is still owned by the previous policy.
+                fresh=cue is not None and self._camera_ok(v,now_s)
+                if (fresh and cue.direction and not prior.allows(cue.direction)):
+                    self.course_cue_rejected=cue.direction
+                command=None
+                if (self._armed and prior.expected and self._c6_since is None
+                        and not self._assist and steer is not None
+                        and prior.active in (0,prior.expected)):
+                    command=self._camera_corner_control.update(
+                        expected=prior.expected,cue=cue if fresh else None,
+                        stamp=v.captured_at_s if fresh else None,now=now_s,
+                        left=left,right=right,front=front,normal=self._normal(left,right),
+                        stop=self.p.speed.front_stop_m,entry=t.entry_m,
+                        near=self.p.corner.side_near_m,baseline=steer,us_steer=us_steer,
+                        max_steer=self.p.vehicle.max_steering_rad,
+                        sonar_direction=self._turn_dir or self._candidate)
+                if command is not None:
+                    self.camera_corner_applied=True
+                    self._early_active=True
+                    self._assist=True
+                    self._slow_until=now_s+.25
+                    return command
+                # No image authority without current evidence. The known
+                # sensor policy remains available, including S transitions.
+                handoff.reset()
+                return steer
             if prior is not None:
                 if not prior.expected or prior.active:
                     handoff.reset()
@@ -604,6 +650,8 @@ class TunedTargetRace(TargetRace):
             self._camera_lead_kind=None
             self._image_memory.reset()
             self._image_handoff.reset()
+            self._camera_corner_control.abort()
+            self.camera_corner_applied=False
             return baseline
         t, v = self.tune, self._vision
         now = self._prev_now
@@ -624,6 +672,17 @@ class TunedTargetRace(TargetRace):
                 and (abs(angle)>=.12 or k>=1.0))
         if t.image_corner:
             cue=getattr(v,"image_cue",None)
+            if self.camera_corner_applied:
+                self._fast_count,self._fast_pair,self._fast_last_good=0,None,None
+                self._direct.reset()
+                self._exit.reset()
+                if (clear and sides and not dbg.near_wall and not self._uncertain
+                        and min(l,r)>=.12):
+                    self._pace_mode="TARGET_CAMERA_CORNER"
+                    return pwm(corner_flow_limit(min(l,r),min(t.approach_pct,t.curve_pct,45),
+                                                 self.p.corner.side_near_m))
+                self._pace_mode="TARGET_CAMERA_CORNER_SLOW"
+                return min(baseline,.30)
             if self._image_entry:
                 self._image_memory.exit(False,None)
                 self._fast_count,self._fast_pair,self._fast_last_good=0,None,None
