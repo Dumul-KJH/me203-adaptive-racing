@@ -1358,6 +1358,8 @@ class PriorityRace(FusionController):
             if self._s_planner is None:
                 self._s_planner=SPlanner(self.p.vehicle.wheelbase_m,maximum,t.lookahead_m)
             if stamp>self.s_observed_stamp:
+                if stamp-self.s_observed_stamp>.15:
+                    self.s_left_frames=self.s_right_frames=0
                 self.s_observed_stamp=stamp
                 direction=(-1 if self.s_left_seen and
                            (self.s_right_seen or self.cue_direction==-1) else 1)
