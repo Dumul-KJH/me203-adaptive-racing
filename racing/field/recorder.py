@@ -23,6 +23,7 @@ file can be joined on time. Raw logs and video stay out of git (logs/ ignored).
 import csv
 import json
 import platform
+import os
 import queue
 import subprocess
 import sys
@@ -126,7 +127,8 @@ class RunRecorder:
     def __init__(self, run_dir: Path, metadata: Optional[dict] = None,
                  clock: Callable[[], float] = time.monotonic, queue_size: int = 4096,
                  frame_queue_size: int = 8, video: bool = True, video_fps: float = 30.0,
-                 video_every: int = 1, flush_every_s: float = 0.5):
+                 video_every: int = 1, flush_every_s: float = 0.5,
+                 sync_every_s: float = 1.0):
         if video_every < 1:
             raise ValueError("video_every must be >= 1")
         self.video_every = video_every
@@ -139,6 +141,8 @@ class RunRecorder:
         self.drops = {name: 0 for name in STREAMS}
         self.frames_seen = self.frames_dropped = 0
         self.flush_every_s = flush_every_s
+        self.sync_every_s = sync_every_s
+        self.sync_errors = 0
         self._rows: "queue.Queue" = queue.Queue(maxsize=queue_size)
         self._frames: "queue.Queue" = queue.Queue(maxsize=frame_queue_size)
         self._video = _VideoSink(self.run_dir, video_fps) if video else None
@@ -210,8 +214,29 @@ class RunRecorder:
             return False
 
     # ---- background threads ---------------------------------------------
+    def _sync_rows(self):
+        # SD-card sync is confined to the background row writer.
+        for f in self._files.values():
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except OSError:
+                self.sync_errors += 1
+
     def _row_loop(self):
-        last_flush = time.monotonic()
+        last_flush = last_sync = time.monotonic()
+        if self.sync_every_s > 0:
+            try:
+                with (self.run_dir / "config.json").open("rb") as config:
+                    os.fsync(config.fileno())
+                self._sync_rows()
+                fd = os.open(self.run_dir, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                self.sync_errors += 1
         while True:
             try:
                 item = self._rows.get(timeout=0.2)
@@ -227,8 +252,14 @@ class RunRecorder:
                 for f in self._files.values():
                     f.flush()
                 last_flush = time.monotonic()
-        for f in self._files.values():
-            f.flush()
+            if self.sync_every_s > 0 and time.monotonic() - last_sync >= self.sync_every_s:
+                self._sync_rows()
+                last_sync = time.monotonic()
+        if self.sync_every_s > 0:
+            self._sync_rows()
+        else:
+            for f in self._files.values():
+                f.flush()
 
     def _frame_loop(self):
         while True:
@@ -266,7 +297,8 @@ class RunRecorder:
         if self._video is not None:
             self._video.close()
         summary = {"duration_s": self.clock() - self.started_at, "rows_written": self.counts,
-                   "rows_dropped": self.drops, "frames_seen": self.frames_seen,
+                   "rows_dropped": self.drops, "sync_errors": self.sync_errors,
+                   "frames_seen": self.frames_seen,
                    "frames_dropped": self.frames_dropped,
                    "video": None if self._video is None else {"file": self._video.path,
                                                               "written": self._video.written,

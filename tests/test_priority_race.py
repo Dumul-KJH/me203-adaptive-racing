@@ -379,6 +379,59 @@ class PriorityRaceTests(unittest.TestCase):
             self.tick(row=66.,curvature=.2)
         self.assertEqual(self.c.phase,"TURN")
 
+    def start_timed_trial(self):
+        self.enable_progressive(immediate=True)
+        self.c.tune=replace(self.c.tune,camera_turn_row_px=65.,turn_drive_s=1.8).validate()
+        self.arm()
+        self.tick(d=1,row=65.)
+        self.tick(d=1,row=65.)
+        self.assertEqual(self.c.phase,"TURN")
+
+    def test_timed_exit_without_camera_or_opening(self):
+        self.start_timed_trial()
+        self.c.turn_drive_s=1.79
+        self.tick(row=0.)
+        self.assertEqual(self.c.phase,"TURN")
+        self.c.turn_drive_s=1.8
+        self.tick(row=0.)
+        self.assertEqual(self.c.phase,"RECOVER")
+        self.assertEqual(self.c.exit_evidence,"timed")
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.turn_feedforward,0.)
+        for _ in range(3):
+            self.tick(row=0.)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertAlmostEqual(self.c.debug.target_pwm,.8)
+
+    def test_timed_exit_does_not_drive_into_unknown_corridor(self):
+        self.start_timed_trial()
+        self.c.turn_drive_s=1.8
+        out=self.tick(l=None)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        out=self.tick(l=.15,r=.15,f=.25)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_timed_accumulator_excludes_stop_and_wall_recovery(self):
+        self.start_timed_trial()
+        self.c.mapped(self.now,35,.15)
+        self.c.mapped(self.now+.1,0,.15)
+        self.assertAlmostEqual(self.c.turn_drive_s,.1)
+        self.c.mapped(self.now+.2,30,.15)
+        self.assertAlmostEqual(self.c.turn_drive_s,.1)
+        self.c.debug.mode="PRIORITY_NEAR_RIGHT"
+        self.c.mapped(self.now+.3,30,.15)
+        self.assertAlmostEqual(self.c.turn_drive_s,.2)
+        self.c.mapped(self.now+.4,30,.15)
+        self.assertAlmostEqual(self.c.turn_drive_s,.2)
+
+    def test_timed_exit_requires_timeout_reserve(self):
+        with self.assertRaises(ValueError):
+            replace(self.t,progressive_turn=True,camera_immediate_turn=True,
+                    camera_turn_row_px=65.,turn_drive_s=2.9).validate()
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):

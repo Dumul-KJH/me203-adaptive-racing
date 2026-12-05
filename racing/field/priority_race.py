@@ -113,6 +113,8 @@ class PriorityRace(FusionController):
         self.turn_error=None
         self.turn_error_rate=0.
         self._mapped_previous=None
+        self._mapped_turn_active=False
+        self.turn_drive_s=0.
         self.straight_frames=0
         self.straight_frame=None
         self.exit_evidence=""
@@ -151,9 +153,14 @@ class PriorityRace(FusionController):
         if self.curve is not None and self.turn_at is not None and previous is not None:
             at,pwm,angle=previous
             dt=now-max(at,self.turn_at)
-            if 0<dt<=.15 and pwm>0 and angle is not None:
-                self.turn_yaw+=self._turn_dir*self.curve.speed(pwm)*math.tan(angle)*dt/self.p.vehicle.wheelbase_m
+            if 0<dt<=.15 and pwm>0:
+                if self._mapped_turn_active:
+                    self.turn_drive_s+=dt
+                if angle is not None:
+                    self.turn_yaw+=self._turn_dir*self.curve.speed(pwm)*math.tan(angle)*dt/self.p.vehicle.wheelbase_m
         self._mapped_previous=(now,duty,wheel)
+        self._mapped_turn_active=(self.phase=="TURN" and
+            self.debug.mode in ("PRIORITY_CAMERA_TURN","PRIORITY_US_TURN","PRIORITY_TIMED_ALIGN"))
 
     def observe_supervised(self,command,dbg,now,dry):
         self.last_moving=not dry and command.motor_pwm>0
@@ -215,6 +222,8 @@ class PriorityRace(FusionController):
             self.corner=0
         self._turn_dir=d
         self.turn_at=now
+        self.turn_drive_s=0.
+        self._mapped_turn_active=False
         self.opening_seen=source=="ultrasonic"
         self.turn_yaw=0.
         self.turn_progress_peak=0.
@@ -525,7 +534,9 @@ class PriorityRace(FusionController):
             # low curvature, signed progress and *both* fresh normal side
             # ranges together. Neither a lone opening echo nor yaw alone
             # can complete a turn. Thresholds are experimental.
-            ridge_mode=(t.progressive_turn and t.camera_turn_row_px>0
+            timed=(t.turn_drive_s>0 and self.source=="camera"
+                   and self.corner in (1,2,3,6))
+            ridge_mode=(not timed and t.progressive_turn and t.camera_turn_row_px>0
                         and self.source=="camera" and self.corner not in (4,5))
             if ridge_mode and dbg.camera_ok and track.captured_at_s>=self.turn_at:
                 self.turn_row_peak=max(self.turn_row_peak,self.camera_row)
@@ -558,6 +569,20 @@ class PriorityRace(FusionController):
             # corroboration. Estimate alone never advances the course.
             progress_ok=(not t.progressive_turn
                          or self.turn_yaw>=math.radians(t.turn_release_deg))
+            if timed:
+                # Time releases the turn command, never certifies the
+                # corner. Raw fresh clearance and normal width must
+                # corroborate straight motion before advancing the course.
+                corridor=(corridor and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                          and f.fresh(now,.15)
+                          and min(raw_l.distance_m,raw_r.distance_m)>near)
+                if self.turn_drive_s+1e-9>=t.turn_drive_s:
+                    self.phase="RECOVER"
+                    self.exit_evidence="timed"
+                    evidence="timed"
+                else:
+                    evidence=""
+                progress_ok=True
             exit_ok=(self.last_moving and elapsed>=.35 and corridor and bool(evidence) and progress_ok)
             recovering=self.phase=="RECOVER"
             if not exit_ok:
@@ -589,8 +614,8 @@ class PriorityRace(FusionController):
                 # A row-return exit starts centering gently, not chasing
                 # the full outside bias before the corner is confirmed.
                 steer=self._line_steer(l,r,pair,near,maximum,
-                                      offset=0. if self.corner==4 or self.exit_evidence=="ridge_return" else t.race_line_offset_m)
-                if self.exit_evidence=="ridge_return":
+                                      offset=0. if self.corner==4 or self.exit_evidence in ("ridge_return","timed") else t.race_line_offset_m)
+                if self.exit_evidence in ("ridge_return","timed"):
                     if raw_r.fresh(now,.15) and raw_r.distance_m<=near+.02:
                         steer=max(0.,steer)
                         self._steer=max(0.,self._steer)
@@ -610,7 +635,12 @@ class PriorityRace(FusionController):
                         # count without independent exit evidence.
                         steer=self._line_steer(l,r,pair,near,maximum,
                                              offset=0. if self.corner==4 else t.race_line_offset_m)
-                        return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_EXIT_CHECK",dt)
+                        # If the estimated yaw reaches its target early,
+                        # keep aligned at reduced duty until the timer,
+                        # rather than holding full steering or deadlocking
+                        # the powered-time accumulator.
+                        return self._emit(dbg,steer,t.fallback_pct,
+                            "PRIORITY_TIMED_ALIGN" if timed else "PRIORITY_EXIT_CHECK",dt)
                     frac=progressive_fraction(self.turn_progress_peak,t.turn_initial_frac,
                            t.turn_full_frac,t.turn_rise_deg,t.turn_release_deg,t.turn_target_deg)
                     # Clearance feedback is not a centerline estimate in a bend.

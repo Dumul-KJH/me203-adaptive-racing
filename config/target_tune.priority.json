@@ -30,5 +30,6 @@
   "turn_clearance_kp": 6,
   "turn_clearance_kd": 0.2,
   "camera_immediate_turn": true,
-  "camera_turn_row_px": 65
+  "camera_turn_row_px": 65,
+  "turn_drive_s": 1.8
 }

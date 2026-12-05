@@ -334,6 +334,7 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     requested_rad=self.inner.requested,opening_seen=self.inner.opening_seen,
                     exit_evidence=self.inner.exit_evidence,exit_count=self.inner.exit_count,
                     turn_yaw_est_rad=self.inner.turn_yaw,straight_frames=self.inner.straight_frames,
+                    turn_drive_s=self.inner.turn_drive_s,turn_drive_target_s=self.inner.tune.turn_drive_s,
                     turn_progress_peak_rad=self.inner.turn_progress_peak,
                     turn_row_peak_px=self.inner.turn_row_peak,
                     ridge_exit_frames=self.inner.ridge_exit_frames,
