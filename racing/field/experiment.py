@@ -831,6 +831,9 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     if perception is not None and side_near is not None:
         res.fusion.corner = replace(res.fusion.corner, side_near_m=side_near)
         ctx.echo(f"  experimental side-wall steering threshold: {side_near:.2f} m")
+    first_corner_trial = getattr(ctx.args, "first_corner_trial", False)
+    if first_corner_trial and (perception is None or res.profile.name != "slow-08" or res.hw.max_duty > 30):
+        raise Failed("C1 trial requires existing measured slow-08 <=30% and camera")
     strategy_shadow = getattr(ctx.args, "strategy_shadow", False)
     if strategy_shadow and (perception is None or res.profile.name != "slow-08" or res.hw.max_duty > 30):
         raise Failed("strategy shadow requires camera and measured slow-08 <=30%")
@@ -843,6 +846,7 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
             "supervisor_params": asdict(res.supervisor), "param_diff_from_b_defaults": diff,
             "camera_control": perception is not None,
             "strategy_shadow": strategy_shadow,
+            "first_corner_trial": first_corner_trial and not dry,
             "perception_params": asdict(perception) if perception is not None else None,
             "changed_since_previous_run": _changes(prev, diff, sha256(store_path)),
             "frame_orientation": "as captured by PiCam (pipelines rotate by 180 deg)"}
@@ -857,7 +861,8 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
         hw.car = RecordingCarProxy(hw.car, rec, servo_duty_fn(ctx.pc_fake))
         end = race_session.run_race(hw, res, rec, run_dir, dry, max_run_s, camera_factory(ctx, hw.clock),
                                     echo=ctx.echo, **({"perception": perception} if perception is not None else {}),
-                                    **({"strategy_shadow": True} if strategy_shadow else {}))
+                                    **({"strategy_shadow": True} if strategy_shadow else {}),
+                                    **({"first_corner_trial": True} if first_corner_trial and not dry else {}))
     except Exception as error:             # motor already 0 (run_race finally); report and keep the session
         end = {"end_reason": f"exception: {type(error).__name__}: {error}"}
         ctx.echo(traceback.format_exc(limit=6))
@@ -995,7 +1000,9 @@ def phase_race(ctx: Ctx) -> int:
                 ctx.session.state["battery_v"] = ctx.ui.number("Battery voltage now (V)?", key="battery")
         ctx.echo(f"\n== Phase 3: practice run {n} (profile {res.profile.name}, cap {res.duty_cap:g} %, "
                  f"max {args.max_run_s:g} s, front stop {res.fusion.speed.front_stop_m} m) ==")
-        if not ctx.ui.typed("Car at the start, track clear, someone ready to pick it up", "GO", key="go"):
+        prompt = ("C1 experiment ONLY: previous confirmed race start, left-turn direction, clear track, operator ready to stop"
+                  if getattr(args,"first_corner_trial",False) else "Car at the start, track clear, someone ready to pick it up")
+        if not ctx.ui.typed(prompt, "GO", key="go"):
             ctx.echo("Not started.")
             return 0
         run_dir, end, a = race_once(ctx, res, False, args.max_run_s, f"race{n}")
@@ -1007,6 +1014,8 @@ def phase_race(ctx: Ctx) -> int:
                          None if collisions is None else int(collisions), note)
         analysis.write(run_dir)
         ctx.echo(f"  report: {run_dir / 'run_report.md'}")
+        if getattr(args,"first_corner_trial",False):
+            return 0  # exactly one bounded trial per invocation
         if not ctx.ui.yes("Another practice run with the same profile?", key="again", fake="n"):
             return 0
 
@@ -1086,6 +1095,7 @@ def build_parser():
     video.add_argument("--record-video", action="store_true", help="record the camera in the background")
     video.add_argument("--no-video", action="store_true", help="do not record video (default)")
     ap.add_argument("--camera-control", action="store_true", help="experimental B camera fusion; live stops on guidance loss")
+    ap.add_argument("--first-corner-trial", action="store_true", help="explicit experimental C1 only, one <=8s practice run")
     ap.add_argument("--strategy-shadow", action="store_true", help="compare post-S proposals in logs only; actual policy unchanged")
     ap.add_argument("--camera-fixed-pitch", action="store_true", help="field-only: disable dynamic pitch estimation and use stored resting tilt; default unchanged")
     ap.add_argument("--camera-lookahead-m", type=float, help="optional field-only pure pursuit lookahead (0.35-0.60 m); default unchanged")
@@ -1125,6 +1135,11 @@ def main(argv=None, input_fn: Callable = input, echo: Callable = print, script=N
         ap.error("--camera-lookahead-m requires --camera-control and a value in [0.35, 0.60]")
     if args.camera_side_near_m is not None and (not args.camera_control or not 0.08 <= args.camera_side_near_m <= 0.12):
         ap.error("--camera-side-near-m requires --camera-control and a value in [0.08, 0.12]")
+    if args.first_corner_trial and (args.dry or args.pc_fake or args.strategy_shadow or not args.resume
+            or args.profile != "slow-08" or not args.camera_control or not args.record_video
+            or not args.camera_fixed_pitch or args.camera_lookahead_m != .55
+            or args.camera_side_near_m != .10 or not 0 < args.max_run_s <= 8):
+        ap.error("--first-corner-trial needs existing slow-08 session, fixed camera, .55 lookahead, .10 side-near, recording, <=8s; no fake/dry/shadow")
     if args.strategy_shadow and (not args.camera_control or args.profile != "slow-08" or not args.resume or not args.record_video):
         ap.error("--strategy-shadow requires --resume --profile slow-08 --camera-control --record-video")
     if args.camera_fixed_pitch and not args.camera_control:
