@@ -975,6 +975,83 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(self.c.gate_failure,"PRIORITY_CAMERA_GATE_MISSED")
 
+    def far_entry_tick(self,**kwargs):
+        # Actual control loops are approximately 33 ms, not the default
+        # 100 ms fixture cadence.
+        self.now-=.066
+        return self.tick(**kwargs)
+
+    def far_entry_setup(self,cap=30):
+        self.exam_s_entry_setup(corner=3,cap=cap)
+        # Recorded C3 centerlines, 15.881 / 15.915 / 15.944 s.
+        self.far_paths=(
+            ((.348187,-.083280),(.414188,.032369),(.461273,.042198),
+             (.556971,.107813),(.616182,.151482),(.623676,.215175)),
+            ((.304617,-.161559),(.374716,.018795),(.437051,.042571),
+             (.457237,.045795),(.512775,.121582),(.548358,.128208),
+             (.607036,.157206),(.635666,.221568)),
+            ((.304617,-.161559),(.392582,.034165),(.413781,.033904),
+             (.475432,.071740),(.515766,.109220),(.501404,-.112079),
+             (.614588,.187420),(.634210,.226118)))
+
+    def test_exam_far_bend_enters_despite_weak_near_steering(self):
+        self.far_entry_setup()
+        for i,path in enumerate(self.far_paths):
+            out=self.far_entry_tick(l=.20,r=.11,path=path,kind="BEND",curvature=.4)
+            if i<2:
+                self.assertIsNone(self.c.turn_at)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"camera_path")
+        self.assertEqual(self.c.corner,3)
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertLess(self.c.path_steer_rad,self.c.tune.path_entry_rad)
+
+    def test_exam_far_bend_survives_one_intervening_weak_frame(self):
+        self.far_entry_setup()
+        self.far_entry_tick(path=self.far_paths[0],kind="BEND",curvature=.4)
+        self.far_entry_tick(path=((.2,0.),(.35,0.),(.5,0.)),kind="STRAIGHT",curvature=0.)
+        self.far_entry_tick(path=self.far_paths[1],kind="BEND",curvature=.4)
+        self.far_entry_tick(path=self.far_paths[2],kind="BEND",curvature=.4)
+        self.assertEqual(self.c.phase,"TURN")
+
+    def test_exam_confirmed_opening_does_not_veto_far_visual_entry(self):
+        self.far_entry_setup()
+        self.far_entry_tick(path=self.far_paths[0],kind="BEND",curvature=.4)
+        self.far_entry_tick(l=.735,r=.11,path=self.far_paths[1],kind="BEND",curvature=.4)
+        out=self.far_entry_tick(l=.735,r=.11,path=self.far_paths[2],kind="BEND",curvature=.4)
+        self.assertFalse(self.c.gate_failure)
+        self.assertEqual(self.c.source,"camera_path")
+        self.assertTrue(self.c.opening_seen)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_exam_far_bend_rejects_constant_offset_and_opposite_direction(self):
+        self.far_entry_setup()
+        for path in (((.25,.03),(.42,.15),(.53,.15),(.65,.15)),
+                     tuple((x,-y) for x,y in self.far_paths[0])):
+            self.assertFalse(self.c._far_bend(
+                with_image_cue(TrackState(self.now,True,centerline=path,confidence=.8),
+                               ImageCue(),"BEND"),1))
+
+    def test_exam_far_bend_never_overrides_front_stop(self):
+        self.far_entry_setup()
+        for path in self.far_paths:
+            out=self.far_entry_tick(f=.10,path=path,kind="BEND",curvature=.4)
+            self.assertEqual(out.motor_pwm,0.)
+        self.assertIsNone(self.c.turn_at)
+
+    def test_exam_far_bend_old_frames_expire(self):
+        self.far_entry_setup()
+        for path in self.far_paths:
+            self.now+=.2
+            self.tick(path=path,kind="BEND",curvature=.4)
+        self.assertIsNone(self.c.turn_at)
+
+    def test_high_cap_far_bend_keeps_original_entry(self):
+        self.far_entry_setup(cap=100)
+        for path in self.far_paths:
+            self.far_entry_tick(path=path,kind="BEND",curvature=.4)
+        self.assertIsNone(self.c.turn_at)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
