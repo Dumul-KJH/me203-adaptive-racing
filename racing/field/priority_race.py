@@ -138,7 +138,6 @@ class PriorityRace(FusionController):
         self.path_entry_count=0
         self.path_entry_stamp=-math.inf
         self.path_steer_rad=None
-        self._exam_exit=None
         self.path_strong_bend=False
         self.med_left=EchoMedian()
         self.med_right=EchoMedian()
@@ -223,7 +222,6 @@ class PriorityRace(FusionController):
 
     def _begin(self,d,source,now):
         self.phase="TURN"
-        self._exam_exit=None
         self.source=source
         if self.expected and d!=self.expected:
             self.corner=0
@@ -258,7 +256,6 @@ class PriorityRace(FusionController):
         else:
             self.corner=0
         self._turn_dir=0
-        self._exam_exit=None
         self.phase="STRAIGHT"
         self.source=""
         self.turn_at=None
@@ -338,12 +335,6 @@ class PriorityRace(FusionController):
         # A raw close echo can be pending confirmation, but must not
         # leave a toward-wall steering command in place while stopped.
         if lp or rp or (front is not None and front<=stop):
-            if self._exam_exit is not None:
-                started,_,_=self._exam_exit
-                self._exam_exit=(started,None,0)
-                if now-started>.60:
-                    self.failed=True
-                    self._exam_exit=None
             if self.guard_left.active != self.guard_right.active:
                 d=-1 if self.guard_left.active else 1
                 self.requested=self._steer=d*maximum*p.corner.side_near_steer_frac
@@ -393,48 +384,9 @@ class PriorityRace(FusionController):
         if self.turn_at is not None:
             if confirmed==self._turn_dir:
                 self.opening_seen=True
-            # Low-speed exam fallback: camera owns bend tracking, not
-            # completion. A stopped verification has its own short deadline.
-            # Heading here is command-derived; it is not measured pose.
-            history=(path_mode and self.cap_pct<=30 and self.path_strong_bend
-                     and self.opening_seen and self.turn_yaw>=1.15)
             due=now-self.turn_at>t.turn_max_s
-            raw_clear=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
-                       and f.fresh(now,.15) and front is not None
-                       and front>max(.45,stop+.15) and normal and not opening
-                       and self._normal(raw_l.distance_m,raw_r.distance_m)
-                       and not self._opening(raw_l.distance_m,raw_r.distance_m)
-                       and min(raw_l.distance_m,raw_r.distance_m)>=near+.02
-                       and abs(raw_l.distance_m-raw_r.distance_m)<=.12)
-            weak_path=(self.path_steer_rad is None
-                       or self._turn_dir*self.path_steer_rad<=.10)
-            if self._exam_exit is not None or (history and (
-                    due or (raw_clear and weak_path))):
-                started,stamps,count=self._exam_exit or (now,None,0)
-                if not history or now-started>.60:
-                    self.failed=True
-                    self._exam_exit=None
-                    return self._stop(dbg,"PRIORITY_EXIT_VERIFY_FAILED")
-                # Never drive while verifying, including while a wall
-                # guard is latched. Its two fresh clear echoes still apply.
-                guards_clear=not (left_near or right_near)
-                if not raw_clear or not guards_clear:
-                    stamps,count=None,0
-                else:
-                    fresh=(raw_l.captured_at_s,raw_r.captured_at_s,f.captured_at_s)
-                    if stamps is None or all(a>b for a,b in zip(fresh,stamps)):
-                        stamps,count=fresh,count+1
-                if guards_clear:
-                    self._steer+=_clamp(-self._steer,-t.steer_rate*dt,t.steer_rate*dt)
-                if count>=3:
-                    self._finish()
-                    self.exit_evidence="sonar_corridor"
-                    self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
-                    self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
-                    return self._stop(dbg,"PRIORITY_EXIT_CONFIRMED")
-                self._exam_exit=(started,stamps,count)
-                return self._stop(dbg,"PRIORITY_EXIT_CONFIRM")
-            if due:
+            # Preserve the original watchdog outside low-speed path corners.
+            if due and not (path_mode and self.cap_pct<=30):
                 self.failed=True
                 return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
         # During an active bend, anticipate the inner wall using
@@ -451,6 +403,40 @@ class PriorityRace(FusionController):
                 inner_guard.clear_count=0
                 left_near=self.guard_left.active
                 right_near=self.guard_right.active
+        # Exam handover is a control-mode decision, not proof of pose.
+        # Keep the raw/filtered corridor, freshness and wall safety gates.
+        # Do not demand a symmetric position, exact yaw, a STRAIGHT label
+        # or a separate stationary exit-verification sequence.
+        handover=False
+        if (path_mode and self.cap_pct<=30
+                and self.phase in ("TURN","RECOVER")
+                and self.turn_at is not None):
+            elapsed=now-self.turn_at
+            # The opening is preferred evidence. If it was missed, a
+            # witnessed strong bend and a short dwell avoid immediate
+            # handover on an entry-frame dropout. Time alone never exits.
+            history=(self.opening_seen and elapsed>=.6
+                     or self.path_strong_bend and elapsed>=2.)
+            weak_path=(self.path_steer_rad is None
+                       or path_kind=="STRAIGHT"
+                       or self._turn_dir*self.path_steer_rad<=.10)
+            corridor=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                      and f.fresh(now,.15) and front is not None
+                      and front>stop+.10 and normal and not opening
+                      and self._normal(raw_l.distance_m,raw_r.distance_m)
+                      and not self._opening(raw_l.distance_m,raw_r.distance_m)
+                      and min(raw_l.distance_m,raw_r.distance_m)>near
+                      and not left_near and not right_near)
+            handover=history and weak_path and corridor
+            if elapsed>t.turn_max_s and not handover:
+                # Remain stopped; the supervisor's persistent-stop
+                # watchdog still ends a genuinely unresolved turn.
+                if left_near != right_near:
+                    self._steer=(-1 if left_near else 1)*maximum*p.corner.side_near_steer_frac
+                elif left_near and right_near:
+                    self._steer=0.
+                return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
+
         if left_near and right_near:
             self.requested=self._steer=0.
             return self._stop(dbg,"PRIORITY_BOTH_NEAR")
@@ -500,7 +486,12 @@ class PriorityRace(FusionController):
         if self.phase in ("TURN","RECOVER") and (l is None or r is None):
             return self._stop(dbg,"PRIORITY_SIDE_UNKNOWN")
 
-        if path_mode and self.phase not in ("TURN","RECOVER"):
+        if handover:
+            self._finish()
+            self.exit_evidence="assumed_corridor"
+            self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
+            self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
+        elif path_mode and self.phase not in ("TURN","RECOVER"):
             # An observed bend, not a ridge pixel or a PWM/yaw estimate,
             # sets the entry point. Expected course direction is a gate,
             # not a substitute for visual path evidence.
