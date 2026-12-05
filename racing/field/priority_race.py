@@ -254,6 +254,10 @@ class PriorityRace(FusionController):
         self.s_observed_stamp=-math.inf
         self.s_left_frames=self.s_right_frames=0
         self.s_left_seen=self.s_right_seen=False
+        self.s_probe_at=None
+        self.s_probe_frames=self.s_probe_pairs=0
+        self.s_probe_stamp=-math.inf
+        self.s_probe_pair=None
 
     def _begin(self,d,source,now):
         self._reset_s_path()
@@ -1343,6 +1347,8 @@ class PriorityRace(FusionController):
             self.exit_count=self.straight_frames=0
             self.exit_pair=self.straight_frame=None
             self.s_left_frames=self.s_right_frames=0
+            self.s_probe_frames=self.s_probe_pairs=0
+            self.s_probe_pair=None
             return self._stop(dbg,"PRIORITY_S_PATH_UNKNOWN")
 
         if confirmed==1:
@@ -1353,6 +1359,8 @@ class PriorityRace(FusionController):
         # Fit once per distinct frame, reuse only the current accepted
         # observation. A rejected frame does not refresh the hold budget.
         stamp=track.captured_at_s
+        predicted_l=raw_l.distance_m-.15*self.guard_left.closing_mps
+        predicted_r=raw_r.distance_m-.15*self.guard_right.closing_mps
         plan=None
         if camera:
             if self._s_planner is None:
@@ -1363,7 +1371,11 @@ class PriorityRace(FusionController):
                 self.s_observed_stamp=stamp
                 direction=(-1 if self.s_left_seen and
                            (self.s_right_seen or self.cue_direction==-1) else 1)
-                plan=self._s_planner.plan(track.centerline,self._steer,direction)
+                observed_direction=(self.cue_direction if
+                    kind=="BEND" and (self.cue_direction==1 or self.s_left_seen) else 0)
+                plan=self._s_planner.plan(track.centerline,self._steer,direction,
+                                         left=predicted_l,right=predicted_r,
+                                         observed_direction=observed_direction)
                 if plan is not None:
                     self.s_plan=plan
                     self.s_plan_stamp=stamp
@@ -1420,12 +1432,50 @@ class PriorityRace(FusionController):
             self.post_turn_count=0
             return None
 
+        # A classified right opening after the witnessed left leg can
+        # be re-explored even when its metric path fit has disappeared.
+        # Do not use OPENING's invented centreline. Require fresh visual
+        # direction + widened sonar corridor and two new independent
+        # raw pairs. The one-shot probe cannot certify the right leg.
+        probe=None
+        widened=(raw_l.distance_m+raw_r.distance_m+2*self.p.ultrasonic.side_sensor_offset_m
+                 >=self.p.track.width_max_m+.02)
+        probe_ok=(plan is None and self.s_left_seen and not self.s_right_seen
+                  and kind=="OPENING" and dbg.camera_ok and self.cue_direction==-1
+                  and 0<=now-stamp<=.15 and stamp>=self.turn_at
+                  and front>stop+.15 and widened
+                  and min(l,r,raw_l.distance_m,raw_r.distance_m)>=.12
+                  and min(predicted_l,predicted_r)>=.10)
+        if probe_ok:
+            if stamp>self.s_probe_stamp:
+                if stamp-self.s_probe_stamp>.15:
+                    self.s_probe_frames=self.s_probe_pairs=0
+                    self.s_probe_pair=None
+                self.s_probe_stamp=stamp
+                self.s_probe_frames=min(3,self.s_probe_frames+1)
+            raw_pair=(raw_l.captured_at_s,raw_r.captured_at_s)
+            if self._pair_new(raw_pair,self.s_probe_pair):
+                self.s_probe_pair=raw_pair
+                self.s_probe_pairs=min(2,self.s_probe_pairs+1)
+            if self.s_probe_frames>=3 and self.s_probe_pairs>=2:
+                if self._s_planner is None:
+                    self._s_planner=SPlanner(self.p.vehicle.wheelbase_m,maximum,t.lookahead_m)
+                if self.s_probe_at is None or now-self.s_probe_at<=.65:
+                    probe=self._s_planner.opening_probe(-1,predicted_l,predicted_r)
+                    if probe is not None and self.s_probe_at is None:
+                        self.s_probe_at=now
+        else:
+            self.s_probe_frames=self.s_probe_pairs=0
+            self.s_probe_pair=None
+
         mode="PRIORITY_S_CURVE"
         if plan is not None:
             steer=plan.steering
+        elif probe is not None:
+            steer=probe
+            mode="PRIORITY_S_OPENING_PROBE"
         else:
-            predicted=min(raw.distance_m-.15*g.closing_mps
-                          for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right)))
+            predicted=min(predicted_l,predicted_r)
             if (self.s_plan is not None and now-self.s_plan_stamp<=.22
                     and front>stop+.10 and predicted>=.08):
                 steer=_clamp(self.s_plan.steering,-maximum*.65,maximum*.65)
