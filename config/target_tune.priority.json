@@ -5,8 +5,8 @@
   "course_prior_start": 2,
   "race_line_offset_m": 0.04,
   "straight_pct": 80,
-  "curve_pct": 70,
-  "approach_pct": 60,
+  "curve_pct": 60,
+  "approach_pct": 50,
   "c6_pct": 35,
   "fallback_pct": 30,
   "center_kp": 3,
@@ -21,5 +21,12 @@
   "turn_front_samples": 2,
   "turn_exit_pairs": 3,
   "turn_max_s": 3,
-  "priority_straight_steer_frac": 0.45
+  "priority_straight_steer_frac": 0.45,
+  "progressive_turn": true,
+  "turn_rise_deg": 30,
+  "turn_release_deg": 55,
+  "turn_target_deg": 90,
+  "turn_clearance_m": 0.12,
+  "turn_clearance_kp": 6,
+  "turn_clearance_kd": 0.2
 }

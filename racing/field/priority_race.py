@@ -27,11 +27,26 @@ class EchoMedian:
         return median(v for _,v in self.history) if self.history else sample.distance_m
 
 
+def progressive_fraction(yaw_rad, initial, peak, rise_deg, release_deg, target_deg):
+    """Smooth profile in estimated BODY heading change, not wheel angle."""
+    deg=max(0.,math.degrees(yaw_rad))
+    def smooth(x):
+        x=_clamp(x,0.,1.)
+        return x*x*(3.-2.*x)
+    if deg<rise_deg:
+        return initial+(peak-initial)*smooth(deg/rise_deg)
+    if deg<=release_deg:
+        return peak
+    return peak*(1.-smooth((deg-release_deg)/(target_deg-release_deg)))
+
+
 class PriorityRace(FusionController):
     def __init__(self,params,cap_pct,tuning,rows=None):
         from racing.field.target_race import DutyCurve
         self.curve=DutyCurve(rows,cap_pct) if rows is not None else None
         self.tune=tuning.validate()
+        if self.tune.progressive_turn and self.curve is None:
+            raise ValueError("progressive turn requires the duty/speed estimate table")
         self.cap_pct=cap_pct
         if self.tune.turn_start_m<=params.speed.front_stop_m+.05:
             raise ValueError("turn_start_m must exceed hard front stop by >5 cm")
@@ -55,6 +70,12 @@ class PriorityRace(FusionController):
         self.turn_at=None
         self.opening_seen=False
         self.turn_yaw=0.
+        self.turn_progress_peak=0.
+        self.turn_feedforward=0.
+        self.turn_feedback=0.
+        self.turn_pair=None
+        self.turn_error=None
+        self.turn_error_rate=0.
         self._mapped_previous=None
         self.straight_frames=0
         self.straight_frame=None
@@ -138,6 +159,10 @@ class PriorityRace(FusionController):
         self.turn_at=now
         self.opening_seen=source=="ultrasonic"
         self.turn_yaw=0.
+        self.turn_progress_peak=0.
+        self.turn_feedforward=self.turn_feedback=0.
+        self.turn_pair=self.turn_error=None
+        self.turn_error_rate=0.
         self.straight_frames=0
         self.straight_frame=None
         self.exit_evidence=""
@@ -180,6 +205,7 @@ class PriorityRace(FusionController):
         self.debug=dbg
         self.target_offset=0.
         self.requested=0.
+        self.turn_feedforward=self.turn_feedback=0.
         raw_l,raw_r=sensors.left,sensors.right
         f=sensors.front
         l_sample,lp=self.echo_left.update(raw_l,now)
@@ -262,6 +288,8 @@ class PriorityRace(FusionController):
             self.exit_pair=None
             self.last_pair=self.last_error=None
             self.last_rate=0.
+            self.turn_pair=self.turn_error=None
+            self.turn_error_rate=0.
             return self._emit(dbg,d*maximum*p.corner.side_near_steer_frac,
                               t.fallback_pct,"PRIORITY_NEAR_LEFT" if left_near else "PRIORITY_NEAR_RIGHT",dt)
         if l is None and r is None:
@@ -309,7 +337,8 @@ class PriorityRace(FusionController):
                 self.opening_seen=True
             # S connector can go directly from C4 left to C5 right. Require
             # two distinct opposite opening echoes and an actual C4 opening.
-            if self.corner==4 and d==1 and self.opening_seen and confirmed==-1 and elapsed>=.35:
+            if (self.corner==4 and d==1 and self.opening_seen and confirmed==-1 and elapsed>=.35
+                    and (not t.progressive_turn or self.turn_yaw>=math.radians(t.turn_release_deg))):
                 self.corner=5
                 self._begin(-1,"ultrasonic",now)
                 d=-1
@@ -338,12 +367,23 @@ class PriorityRace(FusionController):
             image_exit=(self.source=="camera" and self.turn_yaw>=.95
                         and self.straight_frames>=2)
             evidence="opening" if self.opening_seen else "image_yaw" if image_exit else ""
-            exit_ok=(self.last_moving and elapsed>=.35 and corridor and bool(evidence))
+            if t.progressive_turn:
+                self.turn_progress_peak=max(self.turn_progress_peak,self.turn_yaw)
+            # A widened-then-normal corridor alone can occur too early.
+            # For the new profile, require at least the release angle as
+            # corroboration. Estimate alone never advances the course.
+            progress_ok=(not t.progressive_turn
+                         or self.turn_yaw>=math.radians(t.turn_release_deg))
+            exit_ok=(self.last_moving and elapsed>=.35 and corridor and bool(evidence) and progress_ok)
+            recovering=self.phase=="RECOVER"
             if not exit_ok:
                 self.exit_count=0
                 self.exit_pair=None
-                self.phase="TURN"
-                self.exit_evidence=""
+                # Once actual exit evidence releases the steering, do not
+                # re-enter full-lock TURN due to one bad echo/frame.
+                self.phase="RECOVER" if t.progressive_turn and recovering else "TURN"
+                if not (t.progressive_turn and recovering):
+                    self.exit_evidence=""
             else:
                 self.phase="RECOVER"
                 self.exit_evidence=evidence
@@ -356,17 +396,38 @@ class PriorityRace(FusionController):
                 # Restore the straight-line objective while collecting exit
                 # pairs, rather than holding full lock during confirmation.
                 # C4->C5 connector does not get an outside bias.
+                if t.progressive_turn and not corridor:
+                    return self._stop(dbg,"PRIORITY_EXIT_UNCERTAIN")
                 steer=self._line_steer(l,r,pair,near,maximum,
                                       offset=0. if self.corner==4 else t.race_line_offset_m)
-                return self._emit(dbg,steer,t.approach_pct,"PRIORITY_EXIT_RECOVER",dt)
+                pct=t.approach_pct if exit_ok else t.fallback_pct
+                return self._emit(dbg,steer,pct,"PRIORITY_EXIT_RECOVER",dt)
             else:
-                frac=t.turn_initial_frac+(t.turn_full_frac-t.turn_initial_frac)*min(1.,elapsed/t.turn_ramp_s)
-                # Same profile throughout the turn; side feedback only
-                # trims for actual nearby walls, not normal asymmetry.
-                trim=_clamp((.12-outer)*2.,0.,.12)
-                if inner is not None:
-                    trim-=_clamp((.12-inner)*2.,0.,.12)
-                steer=d*maximum*_clamp(frac+trim,0.,1.)
+                if t.progressive_turn:
+                    # At the end of the estimated turn, the profile must
+                    # not keep driving blindly through ambiguous geometry.
+                    if self.turn_progress_peak>=math.radians(t.turn_target_deg):
+                        if not corridor:
+                            return self._stop(dbg,"PRIORITY_EXIT_UNCERTAIN")
+                        # A straight correction is allowed, but no corner
+                        # count without independent exit evidence.
+                        steer=self._line_steer(l,r,pair,near,maximum,
+                                             offset=0. if self.corner==4 else t.race_line_offset_m)
+                        return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_EXIT_CHECK",dt)
+                    frac=progressive_fraction(self.turn_progress_peak,t.turn_initial_frac,
+                           t.turn_full_frac,t.turn_rise_deg,t.turn_release_deg,t.turn_target_deg)
+                    # Clearance feedback is not a centerline estimate in a bend.
+                    # Differentiate only distinct paired echoes with both sides.
+                    trim=self._turn_clearance_feedback(inner,outer,pair)
+                    self.turn_feedforward=d*maximum*frac
+                    self.turn_feedback=d*maximum*trim
+                    steer=d*maximum*_clamp(frac+trim,0.,1.)
+                else:
+                    frac=t.turn_initial_frac+(t.turn_full_frac-t.turn_initial_frac)*min(1.,elapsed/t.turn_ramp_s)
+                    trim=_clamp((.12-outer)*2.,0.,.12)
+                    if inner is not None:
+                        trim-=_clamp((.12-inner)*2.,0.,.12)
+                    steer=d*maximum*_clamp(frac+trim,0.,1.)
                 dbg.turn_dir=d
                 dbg.turn_source="camera_memory" if self.source=="camera" else "ultrasonic"
                 dbg.camera_steer=steer if self.source=="camera" else None
@@ -395,6 +456,31 @@ class PriorityRace(FusionController):
         else:
             steer=maximum*.25 if r<.12 else 0.
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
+
+    def _turn_clearance_feedback(self,inner,outer,pair):
+        t=self.tune
+        if inner is None or outer is None:
+            self.turn_pair=self.turn_error=None
+            self.turn_error_rate=0.
+            # Do not add steering toward an unobserved inner wall.
+            return 0.
+        error=max(0.,t.turn_clearance_m-outer)-max(0.,t.turn_clearance_m-inner)
+        if self._pair_new(pair,self.turn_pair):
+            if self.turn_pair is not None and self.turn_error is not None:
+                interval=max(pair)-max(self.turn_pair)
+                if 0<interval<=.30:
+                    rate=_clamp((error-self.turn_error)/interval,-.5,.5)
+                    self.turn_error_rate=.5*self.turn_error_rate+.5*rate
+                else:
+                    self.turn_error_rate=0.
+            self.turn_pair,self.turn_error=pair,error
+        # Current close-side proportional term must dominate opposing D.
+        feedback=t.turn_clearance_kp*error+t.turn_clearance_kd*self.turn_error_rate
+        if error<0:
+            feedback=min(0.,feedback)
+        elif error>0:
+            feedback=max(0.,feedback)
+        return _clamp(feedback,-.35,.25)
 
     def _line_steer(self,l,r,pair,near,maximum,offset):
         t=self.tune

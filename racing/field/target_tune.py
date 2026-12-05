@@ -68,6 +68,13 @@ class Tuning:
     turn_exit_pairs: int = 3
     turn_max_s: float = 3.
     priority_straight_steer_frac: float = .45
+    progressive_turn: bool = False
+    turn_rise_deg: float = 30.
+    turn_release_deg: float = 55.
+    turn_target_deg: float = 90.
+    turn_clearance_m: float = .12
+    turn_clearance_kp: float = 6.
+    turn_clearance_kd: float = .20
 
     def validate(self):
         ranges = {
@@ -97,11 +104,23 @@ class Tuning:
             "turn_exit_pairs": (2,4),
             "turn_max_s": (1.,4.),
             "priority_straight_steer_frac": (.20,.65),
+            "turn_rise_deg": (10.,50.),
+            "turn_release_deg": (35.,75.),
+            "turn_target_deg": (75.,105.),
+            "turn_clearance_m": (.10,.16),
+            "turn_clearance_kp": (0.,10.),
+            "turn_clearance_kd": (0.,.5),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.progressive_turn) is not bool:
+            raise ValueError("progressive_turn must be a boolean")
+        if self.progressive_turn and not self.priority_control:
+            raise ValueError("progressive_turn requires priority_control")
+        if not self.turn_rise_deg<self.turn_release_deg<self.turn_target_deg:
+            raise ValueError("require turn_rise_deg < turn_release_deg < turn_target_deg")
         if type(self.priority_control) is not bool:
             raise ValueError("priority_control must be a boolean")
         if self.priority_control and not (self.image_corner and self.course_prior_start):

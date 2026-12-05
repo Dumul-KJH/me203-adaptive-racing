@@ -1,6 +1,7 @@
 import unittest
 from dataclasses import replace
-from racing.field.priority_race import PriorityRace
+from racing.field.priority_race import PriorityRace,progressive_fraction
+import math
 from racing.field.target_tune import Tuning
 from racing.field.image_corner import ImageCue,with_image_cue
 from racing.fusion.params import FusionParams
@@ -117,6 +118,64 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.debug.mode,"PRIORITY_NEAR_RIGHT")
         self.assertEqual(self.c.corner,2)
         self.assertGreater(self.c.requested,0.)
+
+    def enable_progressive(self):
+        rows=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.02),
+              dict(duty_pct=100,speed_mps=1.45,coast_stop_m=.025)]
+        self.c=PriorityRace(FusionParams(),100,replace(self.t,progressive_turn=True),rows)
+
+    def test_progressive_profile(self):
+        def f(d): return progressive_fraction(math.radians(d),.25,1.,30.,55.,90.)
+        self.assertAlmostEqual(f(0),.25)
+        self.assertGreater(f(15),f(0))
+        self.assertAlmostEqual(f(30),1.)
+        self.assertAlmostEqual(f(55),1.)
+        self.assertGreater(f(65),f(80))
+        self.assertAlmostEqual(f(90),0.)
+        self.assertEqual(f(110),0.)
+
+    def test_progressive_uses_mapped_movement_not_elapsed(self):
+        self.enable_progressive()
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        self.tick(f=.79)
+        self.assertAlmostEqual(self.c.turn_feedforward,.25*self.c.p.vehicle.max_steering_rad)
+        self.c.mapped(self.now,80,.3)
+        self.c.mapped(self.now+.1,0,.3)
+        yaw=self.c.turn_yaw
+        self.assertGreater(yaw,0.)
+        self.c.mapped(self.now+.2,0,.3)
+        self.assertAlmostEqual(self.c.turn_yaw,yaw)
+        self.tick(f=.79)
+        self.assertGreater(self.c.turn_feedforward,.25*self.c.p.vehicle.max_steering_rad)
+
+    def test_progressive_exit_does_not_rearm_on_bad_echo(self):
+        self.enable_progressive()
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        self.c.turn_yaw=1.1
+        self.c.opening_seen=True
+        self.tick(f=.85)
+        self.assertEqual(self.c.phase,"TURN") # minimum turn elapsed
+        for _ in range(3): self.tick(l=.15,r=.15,f=.85)
+        self.assertEqual(self.c.phase,"RECOVER")
+        self.tick(l=.15,r=.15,f=.38)
+        self.assertEqual(self.c.phase,"RECOVER")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_UNCERTAIN")
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.turn_feedforward,0.)
+
+    def test_progressive_no_timer_only_exit(self):
+        self.enable_progressive()
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        self.c.turn_yaw=math.pi/2
+        for _ in range(6): self.tick(f=.85)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_CHECK")
 
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
