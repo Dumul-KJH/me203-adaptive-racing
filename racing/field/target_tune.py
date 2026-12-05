@@ -82,6 +82,7 @@ class Tuning:
     turn_clearance_m: float = .12
     turn_clearance_kp: float = 6.
     turn_clearance_kd: float = .20
+    s_curve_path: bool = False  # measured-profile rolling C4+C5 planner
 
     def validate(self):
         ranges = {
@@ -128,6 +129,9 @@ class Tuning:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
         if self.priority_side_near_m and (self.priority_side_near_m<.04 or not self.path_turn):
             raise ValueError("uniform priority side clearance requires path_turn and >=4 cm")
+        if type(self.s_curve_path) is not bool or (self.s_curve_path and not (
+                self.path_turn and self.priority_side_near_m and self.progressive_turn)):
+            raise ValueError("s_curve_path requires measured priority clearance, path_turn and progressive_turn")
         if type(self.camera_immediate_turn) is not bool:
             raise ValueError("camera_immediate_turn must be a boolean")
         if self.camera_immediate_turn and not (self.priority_control and self.progressive_turn):
