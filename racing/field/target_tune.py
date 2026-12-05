@@ -71,6 +71,7 @@ class Tuning:
     priority_straight_steer_frac: float = .45
     stable_straight: bool = False
     path_turn: bool = False
+    priority_side_near_m: float = 0.  # opt-in uniform exam side clearance
     path_entry_rad: float = .12
     progressive_turn: bool = False
     camera_immediate_turn: bool = False
@@ -111,6 +112,7 @@ class Tuning:
             "turn_max_s": (1.,4.),
             "turn_drive_s": (0.,3.),
             "path_entry_rad": (.06,.24),
+            "priority_side_near_m": (0.,.08),
             "priority_straight_steer_frac": (.20,.65),
             "camera_turn_row_px": (0.,239.),
             "turn_rise_deg": (10.,50.),
@@ -124,6 +126,8 @@ class Tuning:
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if self.priority_side_near_m and (self.priority_side_near_m<.04 or not self.path_turn):
+            raise ValueError("uniform priority side clearance requires path_turn and >=4 cm")
         if type(self.camera_immediate_turn) is not bool:
             raise ValueError("camera_immediate_turn must be a boolean")
         if self.camera_immediate_turn and not (self.priority_control and self.progressive_turn):
