@@ -1629,6 +1629,87 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertTrue(self.c.guard_right.contact)
         self.assertEqual(self.c.corner,4)
 
+    def test_s_planner_clearance_scores_toward_close_wall(self):
+        from racing.field.s_curve import SPlanner
+        planner=self.integrated_s_setup()
+        # Negative y approaches right wall. Use measured-horizon
+        # kinematic candidates, not a swept-body collision certificate.
+        right_path=planner.candidates[1*9+1][2]
+        left_path=planner.candidates[7*9+7][2]
+        self.assertGreater(SPlanner._side_cost(right_path,.20,.075),
+                           SPlanner._side_cost(left_path,.20,.075))
+        self.assertTrue(math.isinf(SPlanner._side_cost(right_path,.20,.04)))
+        self.assertIsNone(planner.opening_probe(-1,.20,.08))
+        self.assertLess(planner.opening_probe(-1,.27,.18),0.)
+
+    def test_s_opening_probe_recorded_reacquisition_after_right_clearance(self):
+        self.integrated_s_setup()
+        self.c.s_left_seen=True
+        # Actual 0550 race stationary OPENING snapshots after C4:
+        # 29.585 / 29.745 / 29.842 s. Seed clear median history; use
+        # distinct raw pairs and fresh directional frames, not synthetic
+        # OPENING points. This is a snapshot regression, not closed loop.
+        for _ in range(3):
+            self.tick(l=.271861,r=.171916,f=.659022,kind="OPENING")
+        self.c.last_moving=False
+        for i,(l,r,f) in enumerate(((.271861,.171916,.659022),
+                                    (.269555,.188390,.611312),
+                                    (.268374,.189050,.606851))):
+            out=self.tick(l=l,r=r,f=f,d=-1,kind="OPENING",row=60.)
+            if i<2:
+                self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_S_OPENING_PROBE")
+        self.assertLess(self.c.requested,0.)
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertFalse(self.c.s_right_seen)
+        self.assertEqual(self.c.corner,4)
+        started=self.c.s_probe_at
+        for _ in range(9):
+            out=self.tick(l=.268374,r=.189050,f=.606851,d=-1,kind="OPENING",row=60.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.s_probe_at,started)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_opening_probe_needs_widening_and_clearance(self):
+        for l,r,d in ((.15,.15,-1),(.27,.075,-1),(.27,.18,0),(.27,.18,1)):
+            self.integrated_s_setup()
+            self.c.s_left_seen=True
+            for _ in range(5):
+                out=self.tick(l=l,r=r,d=d,kind="OPENING",row=60.)
+            self.assertIsNone(self.c.s_probe_at)
+            self.assertEqual(out.motor_pwm,0.)
+
+    def test_s_opening_probe_requires_left_leg_and_never_marks_right_leg(self):
+        self.integrated_s_setup()
+        for _ in range(5):
+            out=self.tick(l=.27,r=.18,d=-1,kind="OPENING",row=60.)
+        self.assertIsNone(self.c.s_probe_at)
+        self.assertFalse(self.c.s_right_seen)
+        self.assertEqual(out.motor_pwm,0.)
+
+    def test_s_opening_probe_cannot_override_front_or_side_contact(self):
+        self.integrated_s_setup()
+        self.c.s_left_seen=True
+        for _ in range(5):
+            self.tick(l=.27,r=.18,d=-1,kind="OPENING",row=60.)
+        self.assertIsNotNone(self.c.s_probe_at)
+        out=self.tick(l=.27,r=.18,f=.10,d=-1,kind="OPENING",row=60.)
+        self.assertEqual(out.motor_pwm,0.)
+        out=self.tick(l=.27,r=.025,d=-1,kind="OPENING",row=60.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.guard_right.contact)
+
+    def test_s_opening_probe_yields_to_real_path(self):
+        self.integrated_s_setup()
+        self.c.s_left_seen=True
+        for _ in range(5):
+            self.tick(l=.27,r=.18,d=-1,kind="OPENING",row=60.)
+        self.assertIsNotNone(self.c.s_probe_at)
+        out=self.tick(l=.27,r=.18,d=-1,path=self.s_right,kind="BEND")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_S_CURVE")
+        self.assertLess(self.c.requested,0.)
+        self.assertGreater(out.motor_pwm,0.)
+
     def test_s_integrated_timeout_is_stop_not_c6(self):
         self.integrated_s_setup()
         self.c.turn_at=self.now-2*self.c.tune.turn_max_s
