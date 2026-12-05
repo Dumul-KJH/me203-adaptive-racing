@@ -10,6 +10,7 @@ from racing.fusion.controller import FusionController, StepDebug, _clamp
 from racing.interfaces import ControlCommand
 from racing.field.course_prior import DIRECTIONS
 from racing.field.target_tune import SideEchoCheck
+from racing.field.s_curve import SPlanner
 
 
 class EchoMedian:
@@ -158,6 +159,8 @@ class PriorityRace(FusionController):
         self.post_turn_count=0
         self.s_reverse_frames=0
         self.s_reverse_stamp=-math.inf
+        self._s_planner=None
+        self._reset_s_path()
         self.med_left=EchoMedian()
         self.med_right=EchoMedian()
         self.left_m=self.right_m=self.front_m=None
@@ -193,6 +196,7 @@ class PriorityRace(FusionController):
             self.straight_frames=0
             self.straight_frame=None
             self.ridge_exit_frames=0
+            self.s_left_frames=self.s_right_frames=0
             if self.post_turn_dir:
                 self.post_turn_pair=None
                 self.post_turn_count=0
@@ -244,7 +248,16 @@ class PriorityRace(FusionController):
         self.far_entry_frames.clear()
         self.far_entry_stamp=-math.inf
 
+    def _reset_s_path(self):
+        self.s_plan=None
+        self.s_plan_stamp=-math.inf
+        self.s_observed_stamp=-math.inf
+        self.s_left_frames=self.s_right_frames=0
+        self.s_left_seen=self.s_right_seen=False
+
     def _begin(self,d,source,now):
+        self._reset_s_path()
+        self.s_left_seen=self.corner==5 and d==-1
         self.s_reverse_frames=0
         self.s_reverse_stamp=-math.inf
         self.post_turn_dir=0
@@ -616,7 +629,10 @@ class PriorityRace(FusionController):
                         g.clear_count=0
                 left_near=self.guard_left.active
                 right_near=self.guard_right.active
-            if self.turn_at is not None and now-self.turn_at>t.turn_max_s:
+            # C4+C5 is one connected maneuver; retain the sum of the two
+            # original watchdog budgets, never use time as exit evidence.
+            turn_budget=t.turn_max_s*(2 if t.s_curve_path and self.corner in (4,5) else 1)
+            if self.turn_at is not None and now-self.turn_at>turn_budget:
                 # Exam-only recovery at the existing watchdog boundary.
                 # Before this point the baseline steering, path tracking,
                 # and exit behavior are unchanged. Never extend powered
@@ -686,13 +702,18 @@ class PriorityRace(FusionController):
         if t.progressive_turn and self.phase in ("TURN","RECOVER"):
             inner_guard=self.guard_left if self._turn_dir>0 else self.guard_right
             inner_raw=raw_l if self._turn_dir>0 else raw_r
-            if (inner_raw.fresh(now,.15) and inner_raw.distance_m<=t.turn_clearance_m
-                    and inner_guard.closing_mps>=.10
-                    and inner_raw.distance_m-.15*inner_guard.closing_mps<=near):
-                inner_guard.active=True
-                inner_guard.clear_count=0
-                left_near=self.guard_left.active
-                right_near=self.guard_right.active
+            # Integrated S control may turn in either direction. Protect
+            # both sides using the unchanged predictive inner-wall gate.
+            risks=((raw_l,self.guard_left),(raw_r,self.guard_right)) if (
+                t.s_curve_path and self.corner in (4,5)) else ((inner_raw,inner_guard),)
+            for raw,guard in risks:
+                if (raw.fresh(now,.15) and raw.distance_m<=t.turn_clearance_m
+                        and guard.closing_mps>=.10
+                        and raw.distance_m-.15*guard.closing_mps<=near):
+                    guard.active=True
+                    guard.clear_count=0
+            left_near=self.guard_left.active
+            right_near=self.guard_right.active
         if self.post_turn_dir and (left_near or right_near):
             self.post_turn_pair=None
             self.post_turn_count=0
@@ -786,7 +807,13 @@ class PriorityRace(FusionController):
                 self._begin(direction,"camera_path",now)
                 self._pwm=min(self._pwm,t.approach_pct/100.)
         elif (not handover_now and s_path_entry and far_ready
-              and not self.post_turn_dir and self.phase not in ("TURN","RECOVER")
+              and (not self.post_turn_dir or (
+                   t.s_curve_path and l is not None and r is not None
+                   and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                   and min(l,r,raw_l.distance_m,raw_r.distance_m)>=.10
+                   and all(raw.distance_m-.15*g.closing_mps>=.09
+                           for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right)))))
+              and self.phase not in ("TURN","RECOVER")
               and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
               and f.fresh(now,.15) and front is not None and front>stop+.05
               and l is not None and r is not None
@@ -944,6 +971,15 @@ class PriorityRace(FusionController):
                     pct=min(pct,t.fallback_pct)
                 return self._emit(dbg,steer,pct,
                     "PRIORITY_PATH_RECOVER" if self.phase=="RECOVER" else "PRIORITY_PATH_TURN",dt)
+
+        # P3: measured integrated S connector. One planner from C4 entry
+        # until an observed C5 exit; the old yaw/profile is not consulted.
+        if t.s_curve_path and self.corner in (4,5) and self.phase in ("TURN","RECOVER"):
+            result=self._s_curve_step(dbg,track,path_kind,now,dt,l,r,left_now,right_now,
+                                      raw_l,raw_r,f,front,pair,near,maximum,stop,
+                                      normal,opening,observed_opening,confirmed)
+            if result is not None:
+                return result
 
         # P3: legacy committed turn (including S connector).
         if self.phase in ("TURN","RECOVER"):
@@ -1284,6 +1320,142 @@ class PriorityRace(FusionController):
             # The existing uncertain-geometry duty limit still applies.
             steer=_clamp(steer,-maximum*.20,maximum*.20)
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
+
+    def _s_curve_step(self,dbg,track,kind,now,dt,l,r,left_now,right_now,
+                      raw_l,raw_r,f,front,pair,near,maximum,stop,
+                      normal,opening,observed_opening,confirmed):
+        """One observed-horizon path tracker for the full S connector.
+
+        Progress evidence is used ONLY to certify the exit, never to
+        force a steering sign or a command-integrated 55 degree handoff.
+        """
+        t=self.tune
+        if now-self.turn_at>2*t.turn_max_s:
+            self.failed=True
+            return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
+        dbg.turn_source="s_curve"
+        fresh=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+               and f.fresh(now,.15) and front is not None and front>stop
+               and l is not None and r is not None
+               and not self.guard_left.active and not self.guard_right.active
+               and not self.guard_left.contact and not self.guard_right.contact)
+        if not fresh or min(raw_l.distance_m,raw_r.distance_m)<=.05:
+            self.exit_count=self.straight_frames=0
+            self.exit_pair=self.straight_frame=None
+            self.s_left_frames=self.s_right_frames=0
+            return self._stop(dbg,"PRIORITY_S_PATH_UNKNOWN")
+
+        if confirmed==1:
+            self.s_left_seen=True
+        camera=(dbg.camera_ok and kind in ("BEND","STRAIGHT")
+                and track.confidence>=.6 and 0<=now-track.captured_at_s<=.15
+                and track.captured_at_s>=self.turn_at-.15)
+        # Fit once per distinct frame, reuse only the current accepted
+        # observation. A rejected frame does not refresh the hold budget.
+        stamp=track.captured_at_s
+        plan=None
+        if camera:
+            if self._s_planner is None:
+                self._s_planner=SPlanner(self.p.vehicle.wheelbase_m,maximum,t.lookahead_m)
+            if stamp>self.s_observed_stamp:
+                self.s_observed_stamp=stamp
+                direction=(-1 if self.s_left_seen and
+                           (self.s_right_seen or self.cue_direction==-1) else 1)
+                plan=self._s_planner.plan(track.centerline,self._steer,direction)
+                if plan is not None:
+                    self.s_plan=plan
+                    self.s_plan_stamp=stamp
+                if self.last_moving and kind=="BEND" and plan is not None:
+                    self.s_left_frames=min(3,self.s_left_frames+1) if plan.steering>=.08 else 0
+                    if self.s_left_frames>=3:
+                        self.s_left_seen=True
+                    right=(self.s_left_seen and plan.steering<=-.08
+                           and (self.cue_direction==-1 or confirmed==-1
+                                or plan.near_curvature<-.5*self._s_planner.limit))
+                    self.s_right_frames=min(3,self.s_right_frames+1) if right else 0
+                    if self.s_right_frames>=3:
+                        self.s_right_seen=True
+                else:
+                    self.s_left_frames=self.s_right_frames=0
+            elif stamp==self.s_plan_stamp:
+                plan=self.s_plan
+        elif stamp>self.s_observed_stamp:
+            self.s_observed_stamp=stamp
+            self.s_left_frames=self.s_right_frames=0
+
+        # Completion is not an internal C4/C5 transition. Require a
+        # witnessed right leg, a real aligned straight image and fresh
+        # independent normal corridor pairs. An opening/yaw/time alone
+        # cannot jump the corner counter to C6.
+        corridor=(normal and self._normal(left_now,right_now)
+                  and self._normal(raw_l.distance_m,raw_r.distance_m)
+                  and not opening and not observed_opening and front>stop+.15
+                  and min(l,r,raw_l.distance_m,raw_r.distance_m)>.06)
+        aligned=(self.s_right_seen and camera and kind=="STRAIGHT"
+                 and plan is not None and not self.cue_direction and corridor
+                 and track.heading_error_rad is not None and abs(track.heading_error_rad)<=.20
+                 and track.curvature_inv_m is not None and abs(track.curvature_inv_m)<=.25
+                 and abs(plan.steering)<=.15)
+        if aligned and self.last_moving:
+            if self.straight_frame is None or stamp>self.straight_frame:
+                self.straight_frames+=1
+                self.straight_frame=stamp
+            if self.straight_frames>=3 and self._pair_new(pair,self.exit_pair):
+                self.exit_count+=1
+                self.exit_pair=pair
+        else:
+            self.straight_frames=self.exit_count=0
+            self.straight_frame=self.exit_pair=None
+        if self.exit_count>=t.turn_exit_pairs:
+            self.corner=5
+            self._turn_dir=-1
+            self._finish()
+            self.exit_evidence="s_curve_observed_exit"
+            self.cue_stamp=max(self.cue_stamp,stamp)
+            self.path_entry_stamp=max(self.path_entry_stamp,stamp)
+            self.post_turn_dir=-1
+            self.post_turn_pair=None
+            self.post_turn_count=0
+            return None
+
+        mode="PRIORITY_S_CURVE"
+        if plan is not None:
+            steer=plan.steering
+        else:
+            predicted=min(raw.distance_m-.15*g.closing_mps
+                          for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right)))
+            if (self.s_plan is not None and now-self.s_plan_stamp<=.22
+                    and front>stop+.10 and predicted>=.08):
+                steer=_clamp(self.s_plan.steering,-maximum*.65,maximum*.65)
+                mode="PRIORITY_S_PATH_HOLD"
+            elif (corridor and front>stop+.10 and predicted>=.08
+                  and now-max(self.turn_at,self.s_plan_stamp)<=.40):
+                steer=self._stable_line_steer(l,r,pair,near,maximum,0.,raw_l,raw_r,now)
+                mode="PRIORITY_S_PATH_CENTER"
+            else:
+                self._steer=0.
+                return self._stop(dbg,"PRIORITY_S_PATH_UNKNOWN")
+
+        self.path_steer_rad=steer
+        self.turn_feedforward=steer
+        self.turn_feedback=0.
+        # The existing path-turn side trim and soft wall clamp, applied
+        # symmetrically to a signed trajectory through the entire S.
+        for away,raw,guard in ((-1,raw_l,self.guard_left),(1,raw_r,self.guard_right)):
+            if raw.distance_m<=near+.06:
+                predicted=raw.distance_m-.12*min(guard.closing_mps,.5)
+                amount=_clamp((near+.04-predicted)/.04,0.,1.)
+                self.turn_feedback+=away*maximum*.25*amount
+        steer=_clamp(steer+self.turn_feedback,-maximum,maximum)
+        if raw_l.distance_m<=near+.02:
+            steer=min(0.,steer)
+            self._steer=min(0.,self._steer)
+        if raw_r.distance_m<=near+.02:
+            steer=max(0.,steer)
+            self._steer=max(0.,self._steer)
+        dbg.turn_dir=1 if steer>0. else -1 if steer<0. else 0
+        dbg.camera_steer=self.turn_feedforward
+        return self._emit(dbg,steer,t.fallback_pct,mode,dt)
 
     def _straight_alignment_steer(self,steer,track,path_kind,camera_ok,raw_l,raw_r,maximum):
         """Prior-turn correction shares the normal straight PD baseline."""
