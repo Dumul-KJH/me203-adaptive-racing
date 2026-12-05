@@ -81,6 +81,8 @@ class PriorityRace(FusionController):
         if self.tune.progressive_turn and self.curve is None:
             raise ValueError("progressive turn requires the duty/speed estimate table")
         self.cap_pct=cap_pct
+        if self.tune.priority_side_near_m and cap_pct>30:
+            raise ValueError("uniform side clearance is restricted to the measured 30% profile")
         if not self.tune.camera_immediate_turn and self.tune.turn_start_m<=params.speed.front_stop_m+.05:
             raise ValueError("turn_start_m must exceed hard front stop by >5 cm")
         super().__init__(params)
@@ -298,13 +300,15 @@ class PriorityRace(FusionController):
         # Measured low-speed exam: relax only the active ordinary
         # camera-path bend clearance. Entry, timeout recovery, and
         # straight travel retain the configured normal clearance.
-        straight_near=p.corner.side_near_m
+        uniform_near=t.priority_side_near_m
+        straight_near=uniform_near or p.corner.side_near_m
         relaxed_bend=(t.path_turn and self.cap_pct<=30
                       and self.corner in (1,2,3,6)
                       and self.phase in ("TURN","RECOVER")
                       and self.turn_at is not None
                       and now-self.turn_at<=t.turn_max_s)
-        near=min(straight_near,.04) if relaxed_bend else straight_near
+        near=(min(straight_near,.04) if relaxed_bend and not uniform_near
+              else straight_near)
         stop=p.speed.front_stop_m
         dt=0. if self._prev_now is None else max(0.,min(.15,now-self._prev_now))
         self._prev_now=now
@@ -485,7 +489,15 @@ class PriorityRace(FusionController):
                     self.requested=self._steer=0.
                 return self._stop(dbg,self.gate_failure)
         exit_flow=False
-        if self.turn_at is not None:
+        if self.phase=="EXIT":
+            # Keep the committed exit state through temporary bad echoes,
+            # but never drive without a fresh front clearance or past the
+            # existing bounded exit window.
+            if (now-self.exit_flow_at>t.exit_window_s or not f.fresh(now,.15)
+                    or front is None or front<=stop+.10):
+                self.handover_pair=None
+                return self._stop(dbg,"PRIORITY_EXIT_UNCERTAIN")
+        if self.turn_at is not None and self.phase!="EXIT":
             if confirmed==self._turn_dir:
                 self.opening_seen=True
             # Before the deadline, hand off a witnessed bend to the
@@ -550,7 +562,15 @@ class PriorityRace(FusionController):
                 if self.exit_flow_at is None:
                     self.exit_flow_at=now
                 exit_flow=now-self.exit_flow_at<=.30
-            if not kind:
+            if uniform_near and kind and min(l,r,raw_l.distance_m,raw_r.distance_m)>.05:
+                # Latch the transition at the first qualified observation.
+                # Subsequent BEND/OPENING flicker must not restart turning.
+                self.phase="EXIT"
+                self.exit_flow_at=now
+                self.handover_kind=kind
+                self.handover_pair=None
+                exit_flow=False
+            elif not kind:
                 self.handover_pair=None
             elif (self.handover_pair is None or now-self.handover_at>.20
                   or kind!=self.handover_kind):
@@ -573,7 +593,7 @@ class PriorityRace(FusionController):
                         g.clear_count=0
                 left_near=self.guard_left.active
                 right_near=self.guard_right.active
-            if self.turn_at is not None and now-self.turn_at>t.turn_max_s:
+            if self.turn_at is not None and self.phase!="EXIT" and now-self.turn_at>t.turn_max_s:
                 # Exam-only recovery at the existing watchdog boundary.
                 # Before this point the baseline steering, path tracking,
                 # and exit behavior are unchanged. Never extend powered
@@ -642,6 +662,8 @@ class PriorityRace(FusionController):
                 inner_guard.clear_count=0
                 left_near=self.guard_left.active
                 right_near=self.guard_right.active
+        if self.phase=="EXIT" and (left_near or right_near):
+            self.handover_pair=None
         if left_near and right_near:
             self.requested=self._steer=0.
             return self._stop(dbg,"PRIORITY_BOTH_NEAR")
@@ -684,6 +706,50 @@ class PriorityRace(FusionController):
             if (guard.contact or not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15)
                     or (guard.distance is not None and guard.distance<=.05)
                     or not was_away or d*out.steering_rad<=0.):
+                return self._stop(dbg,mode)
+            return out
+        if self.phase=="EXIT":
+            # Camera is no longer the exit authority. Require both fresh
+            # side echoes and the normal corridor, independently of any
+            # recovered centerline or contradictory single frame.
+            valid=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                   and f.fresh(now,.15) and front is not None and front>stop+.10
+                   and normal and not opening and not observed_opening
+                   and self._normal(raw_l.distance_m,raw_r.distance_m)
+                   and not self._opening(raw_l.distance_m,raw_r.distance_m)
+                   and not self.guard_left.contact and not self.guard_right.contact
+                   and min(l,r,raw_l.distance_m,raw_r.distance_m)>.05
+                   and all(raw.distance_m-.15*g.closing_mps>.05
+                           for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right))))
+            if not valid:
+                self.handover_pair=None
+                return self._stop(dbg,"PRIORITY_EXIT_UNCERTAIN")
+            raw_pair=(raw_l.captured_at_s,raw_r.captured_at_s)
+            # Two independently refreshed pairs after qualification.
+            # No requirement to stop moving while accumulating them.
+            finished=False
+            if self.handover_pair is None:
+                self.handover_pair=raw_pair
+            elif self._pair_new(raw_pair,self.handover_pair):
+                self._finish()
+                self.exit_evidence=self.handover_kind
+                self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
+                self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
+                self.handover_pair=None
+                finished=True
+            steer=self._stable_line_steer(l,r,pair,near,maximum,0.,raw_l,raw_r,now)
+            reverse=False
+            if raw_l.distance_m<=near+.02:
+                reverse=reverse or self._steer>0.
+                steer=min(0.,steer)
+                self._steer=min(0.,self._steer)
+            if raw_r.distance_m<=near+.02:
+                reverse=reverse or self._steer<0.
+                steer=max(0.,steer)
+                self._steer=max(0.,self._steer)
+            mode="PRIORITY_STRAIGHT" if finished else "PRIORITY_EXIT_FLOW"
+            out=self._emit(dbg,steer,t.fallback_pct,mode,dt)
+            if reverse:
                 return self._stop(dbg,mode)
             return out
         if exit_flow and self.turn_at is not None:
