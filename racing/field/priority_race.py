@@ -398,7 +398,9 @@ class PriorityRace(FusionController):
                           and front>stop+.10 and normal and not opening
                           and self._normal(raw_l.distance_m,raw_r.distance_m)
                           and not self._opening(raw_l.distance_m,raw_r.distance_m)
-                          and min(raw_l.distance_m,raw_r.distance_m)>=near+.02
+                          # Match the existing near-wall activation boundary;
+                          # the latched guard and its 2 cm release band remain.
+                          and min(raw_l.distance_m,raw_r.distance_m)>near
                           and not left_near and not right_near)
                 # Preserve the predictive inner-wall guard at handover.
                 inner_raw=raw_l if self._turn_dir>0 else raw_r
