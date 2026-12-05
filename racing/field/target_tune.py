@@ -48,6 +48,7 @@ class Tuning:
     transition_pct: float = 30
     front_pace_margin_m: float = .15
     front_flow_margin_m: float = .10
+    preview_recenter: bool = False
 
     def validate(self):
         ranges = {
@@ -70,6 +71,8 @@ class Tuning:
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.preview_recenter) is not bool:
+            raise ValueError("preview_recenter must be a boolean")
         if type(self.straight_pairs) is not int:
             raise ValueError("straight_pairs must be an integer")
         if not self.fallback_pct <= self.approach_pct <= self.curve_pct <= self.straight_pct:
@@ -117,6 +120,32 @@ def transition_allowed(direction, left, right, angle, steer, curvature, distance
             and 0 <= direction*steer <= .24
             and -.03 <= direction*angle <= .20
             and abs(curvature)<=1.4 and distance>=.35)
+
+
+def post_s_preview(left, right, front, stop, entry, angle, distance, confidence,
+                   left_frames, normal, in_scope, candidate, turn, c6_active):
+    """Post-right-turn route hint AND current camera/corridor evidence.
+
+    Only a provisional steering bias; not a committed turn or localization.
+    """
+    return (in_scope and not candidate and not turn and not c6_active
+            and normal and left_frames>=2 and confidence>=.6
+            and all(x is not None for x in (left,right,front,angle,distance))
+            and min(left,right)>=.11 and max(left,right)<=.24
+            and left-right>=.015
+            and stop+.075<front<=entry
+            and angle>=.12 and distance<=.60)
+
+
+def recenter_geometry(left, right, angle, steer, curvature, distance, heading,
+                      normal, confidence):
+    """Allow moderate acceleration during an ordinary straight correction."""
+    return (normal and confidence>=.6
+            and all(x is not None for x in (left,right,angle,steer,curvature,distance))
+            and min(left,right)>=.10 and abs(left-right)<=.10
+            and abs(angle)<=.18 and abs(steer)<=.24
+            and abs(curvature)<=1.0 and distance>=.45
+            and (heading is None or abs(heading)<=.18))
 
 
 class ExitRecovery:
@@ -258,6 +287,19 @@ class TunedTargetRace(TargetRace):
         t, v = self.tune, self._vision
         angle = self._camera_steer(v) if v is not None and self._camera_ok(v,now_s) else None
         direction = 0
+        if (t.preview_recenter and self._armed and steer is not None
+                and v is not None and angle is not None
+                and post_s_preview(left,right,front,self.p.speed.front_stop_m,
+                                   t.entry_m,angle,v.corner_distance_m,v.confidence,
+                                   self._left_frames,self._normal(left,right),
+                                   now_s<=self._post_s_until,self._candidate,
+                                   self._turn_dir,self._c6_since is not None)):
+            self._early_active = True
+            self._assist = True
+            self._slow_until = now_s+.25
+            self._c6_mode = "C6_PREVIEW"
+            return max(steer,min(self.p.vehicle.max_steering_rad,
+                                 max(angle,.65*self.p.vehicle.max_steering_rad)))
         if (self._armed and steer is not None and not self._turn_dir and self._c6_since is None
                 and left is not None and right is not None and min(left,right)>=.09
                 and front is not None and self.p.speed.front_stop_m+.05 < front <= t.entry_m
@@ -441,6 +483,16 @@ class TunedTargetRace(TargetRace):
                     and v.confidence>=.6 and bend):
                 self._pace_mode = "TARGET_APPROACH"
                 return pwm(t.approach_pct)
+        # Do not require recent turn memory or perfect centering before a
+        # moderate straight correction. Existing full-speed gate is unchanged.
+        if (t.preview_recenter and clear and sides and vision and not dbg.near_wall
+                and not self._candidate and not self._turn_dir and not self._uncertain
+                and not self._assist and self._c6_since is None and not bend
+                and recenter_geometry(l,r,angle,steer,v.curvature_inv_m,distance,
+                                      v.heading_error_rad,self._normal(l,r),v.confidence)):
+            self._pace_mode = "TARGET_RECENTER"
+            return pwm(corner_flow_limit(min(l,r),min(t.exit_pct,t.curve_pct),
+                                         self.p.corner.side_near_m))
         # Moderate cruise instead of oscillating all the way to the
         # minimum duty on a well-observed, centred straight.
         if relaxed and min(l,r)>=.12 and abs(l-r)<=.05:

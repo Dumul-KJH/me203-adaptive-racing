@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from dataclasses import replace
-from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck, transition_allowed
+from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck, transition_allowed, post_s_preview, recenter_geometry
 from racing.fusion.params import FusionParams
 from racing.field.supervisor import SupervisedController, SupervisorParams
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -13,6 +13,28 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_post_s_preview_geometry(self):
+        args=dict(left=.176,right=.128,front=.81,stop=.616,entry=.90,
+                  angle=.18,distance=.45,confidence=.8,left_frames=2,
+                  normal=True,in_scope=True,candidate=0,turn=0,c6_active=False)
+        self.assertTrue(post_s_preview(**args))
+        for change in (dict(front=.64),dict(left_frames=1),dict(in_scope=False),
+                       dict(right=.08),dict(angle=-.18),dict(candidate=-1),
+                       dict(turn=1),dict(c6_active=True),dict(distance=None),
+                       dict(confidence=.3),dict(normal=False)):
+            self.assertFalse(post_s_preview(**dict(args,**change)))
+
+    def test_recenter_geometry(self):
+        args=dict(left=.195,right=.115,angle=.10,steer=.20,curvature=.5,
+                  distance=.6,heading=.1,normal=True,confidence=.8)
+        self.assertTrue(recenter_geometry(**args))
+        for change in (dict(right=.075),dict(angle=.3),dict(steer=.3),
+                       dict(distance=.25),dict(curvature=2.0),dict(normal=False),
+                       dict(confidence=.3),dict(heading=.3),dict(left=None)):
+            self.assertFalse(recenter_geometry(**dict(args,**change)))
+        with self.assertRaises(ValueError):
+            replace(Tuning(),preview_recenter=1).validate()
+
     def test_front_pace_margin_validation(self):
         self.assertEqual(Tuning().front_pace_margin_m,.15)
         self.assertEqual(Tuning().front_flow_margin_m,.10)
