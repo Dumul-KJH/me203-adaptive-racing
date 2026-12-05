@@ -517,6 +517,71 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(self.c.debug.mode,"FRONT_STOP")
 
+    def exam_exit_setup(self, opening=True):
+        self.start_path_trial()
+        self.c.cap_pct=30
+        self.c.path_strong_bend=True
+        self.c.opening_seen=opening
+        self.c.turn_yaw=1.4
+        self.c.turn_at=self.now-self.c.tune.turn_max_s
+
+    def test_exam_exit_uses_independent_fresh_corridor_evidence(self):
+        self.exam_exit_setup()
+        for kind in ("OPENING","BEND","OPENING"):
+            out=self.tick(kind=kind)
+            self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_CONFIRMED")
+        self.assertGreater(self.tick().motor_pwm,0.)
+
+    def test_exam_exit_requires_opening_history(self):
+        self.exam_exit_setup(False)
+        self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertTrue(self.c.failed)
+
+    def test_exam_exit_waits_for_wall_guard_release(self):
+        self.exam_exit_setup()
+        self.c.guard_right.active=True
+        for _ in range(5):
+            if self.c.corner==3:
+                break
+            self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
+        self.assertFalse(self.c.guard_right.active)
+        self.assertEqual(self.c.corner,3)
+
+    def test_exam_exit_front_danger_invalidates_evidence(self):
+        self.exam_exit_setup()
+        self.tick(kind="OPENING")
+        out=self.tick(kind="OPENING",f=.10)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.debug.mode,"FRONT_STOP")
+        self.assertEqual(self.c._exam_exit[2],0)
+
+    def test_exam_exit_invalid_echo_never_completes(self):
+        self.exam_exit_setup()
+        self.tick(kind="OPENING")
+        for _ in range(8):
+            out=self.tick(kind="OPENING",l=None)
+            self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertTrue(self.c.failed)
+
+    def test_exam_exit_rejects_duplicate_echo_timestamps(self):
+        self.exam_exit_setup()
+        self.tick(kind="OPENING")
+        stamp=self.now
+        sample=RangeSample(stamp,RangeStatus.OK,.15)
+        front=RangeSample(stamp,RangeStatus.OK,.9)
+        track=with_image_cue(TrackState(stamp,True,confidence=.8),ImageCue(0,False),"OPENING")
+        for _ in range(3):
+            out=self.c.step(SensorData(sample,front,sample),track,stamp+.02)
+            self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c._exam_exit[2],1)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
