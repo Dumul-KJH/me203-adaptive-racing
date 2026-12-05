@@ -44,7 +44,43 @@ class SPlanner:
                     points.append((x,y))
                 self.candidates.append((k0,k1,tuple(points)))
 
-    def plan(self, observations, previous=0., direction=0):
+    @staticmethod
+    def _side_cost(path, left, right):
+        # Raw side clearances projected by the controller over 150 ms.
+        # Score short-horizon lateral motion toward a close wall more
+        # strongly than motion away. This is not a body collision check.
+        y=path[min(2,len(path)-1)][1]
+        cost=0.
+        for gap,into in ((left,y),(right,-y)):
+            if gap is not None:
+                remaining=gap-max(0.,into)
+                if into>0. and remaining<.05:
+                    return math.inf
+                if into>0.:
+                    cost+=.009*max(0.,min(1.,(.13-remaining)/.08))*(into/.025)
+        return cost
+
+    def opening_probe(self, direction, left, right):
+        # A deliberately short directional exploration, not a fit to
+        # synthetic OPENING points. The caller certifies fresh evidence,
+        # keeps the guard active, and limits the probe to one brief window.
+        if direction not in (-1,1) or min(left,right)<.10:
+            return None
+        best=None
+        for k0,k1,path in self.candidates:
+            if not (.40*self.limit<=direction*k0<=.65*self.limit
+                    and .40*self.limit<=direction*k1<=.75*self.limit):
+                continue
+            steer=math.atan(self.wheelbase*k0)
+            if abs(steer)>self.maximum*.65:
+                continue
+            cost=self._side_cost(path,left,right)+.001*abs(k1-k0)
+            if math.isfinite(cost) and (best is None or cost<best[0]):
+                best=(cost,steer)
+        return None if best is None else best[1]
+
+    def plan(self, observations, previous=0., direction=0, *,
+             left=None, right=None, observed_direction=0):
         pts=tuple((x,y) for x,y in observations
                   if math.isfinite(x) and math.isfinite(y) and x>0.
                   and .15<=math.hypot(x,y)<=.85)
@@ -69,6 +105,16 @@ class SPlanner:
             cost=sum(min(e,.14**2) for e in errors)/len(errors)+.002*(steer-previous)**2
             if direction and direction*steer<0:
                 cost+=.003
-            if best is None or cost<best[0]:
+            cost+=self._side_cost(path,left,right)
+            # The image tracker already confirms its direction over
+            # distinct frames. Penalize near-straight and opposite fits
+            # only with adequate side clearance. Still allow a safer
+            # straight/away candidate when the inside wall is close.
+            if observed_direction in (-1,1):
+                inner=left if observed_direction>0 else right
+                if inner is not None and inner>=.08:
+                    weight=min(1.,max(0.,(inner-.08)/.04))
+                    cost+=.012*weight*max(0.,min(2.,(.12-observed_direction*steer)/.12))
+            if math.isfinite(cost) and (best is None or cost<best[0]):
                 best=(cost,SPath(path,steer,k0,k1,math.sqrt(med)))
         return best[1] if best else None
