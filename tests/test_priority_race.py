@@ -1516,6 +1516,146 @@ class PriorityRaceTests(unittest.TestCase):
         self.tick(path=((.20,-.012),(.35,-.025),(.50,-.04)),kind="BEND")
         self.assertAlmostEqual(self.c.turn_feedforward,-self.c.p.vehicle.max_steering_rad)
 
+    def integrated_s_setup(self):
+        from racing.field.s_curve import SPlanner
+        self.s_camera_reverse_setup()
+        self.c.tune=replace(self.c.tune,s_curve_path=True).validate()
+        self.c._begin(1,"camera",self.now-.5)
+        self.c._steer=0.
+        self.c.turn_yaw=0.
+        self.c.last_moving=True
+        planner=SPlanner(self.c.p.vehicle.wheelbase_m,
+                         self.c.p.vehicle.max_steering_rad,self.c.tune.lookahead_m)
+        self.s_left=planner.candidates[7*9+1][2][3::2]
+        self.s_right=planner.candidates[1*9+1][2][3::2]
+        self.s_straight=planner.candidates[4*9+4][2][3::2]
+        return planner
+
+    def test_s_lattice_can_fit_opposite_curvatures_on_one_path(self):
+        planner=self.integrated_s_setup()
+        plan=planner.plan(self.s_left,0.,1)
+        self.assertIsNotNone(plan)
+        self.assertGreater(plan.near_curvature,0.)
+        self.assertLess(plan.far_curvature,0.)
+        self.assertLessEqual(abs(plan.steering),planner.maximum)
+        self.assertLessEqual(max(abs(plan.near_curvature),abs(plan.far_curvature)),planner.limit)
+        self.assertLess(plan.error_m,.01)
+        self.assertIsNone(planner.plan(((.2,.05),(.4,.2))))
+        self.assertIsNone(planner.plan(((.65,.05),(.7,.15),(.75,.25))))
+
+    def test_s_integrated_reverses_without_yaw_gate_and_finishes_at_c6(self):
+        self.integrated_s_setup()
+        started=self.c.turn_at
+        for _ in range(3):
+            out=self.tick(path=self.s_left,kind="BEND",d=1)
+            self.assertGreater(self.c.requested,.08)
+            self.assertGreater(out.motor_pwm,0.)
+        self.assertTrue(self.c.s_left_seen)
+        for _ in range(3):
+            out=self.tick(path=self.s_right,kind="BEND",d=-1)
+            self.assertLess(self.c.requested,-.08)
+            self.assertGreater(out.motor_pwm,0.)
+            self.assertEqual(self.c.corner,4)
+            self.assertEqual(self.c.turn_at,started)
+        self.assertTrue(self.c.s_right_seen)
+        self.assertEqual(self.c.turn_yaw,0.)
+        for _ in range(5):
+            out=self.tick(path=self.s_straight,kind="STRAIGHT",curvature=0.,heading=0.,bilateral=True)
+        self.assertEqual(self.c.corner,6)
+        self.assertEqual(self.c.exit_evidence,"s_curve_observed_exit")
+        self.assertIsNone(self.c.turn_at)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_s_integrated_never_finishes_on_straight_before_right_leg(self):
+        self.integrated_s_setup()
+        for _ in range(3):
+            self.tick(path=self.s_left,kind="BEND",d=1)
+        for _ in range(7):
+            self.tick(path=self.s_straight,kind="STRAIGHT",curvature=0.,heading=0.)
+        self.assertTrue(self.c.s_left_seen)
+        self.assertFalse(self.c.s_right_seen)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_integrated_recorded_right_path_overrides_old_left_command(self):
+        self.integrated_s_setup()
+        self.c.s_left_seen=True
+        # 050015_race1, 22.215218932 s: the original requested
+        # steering was +21.25 degrees despite the observed right path.
+        path=((.426842,-.065123),(.467766,-.082181),(.511037,-.094701),
+              (.559710,-.120969),(.605358,-.153013),(.654659,-.183295))
+        self.c._steer=.30
+        out=self.tick(l=.117595,r=.189214,f=.762354,path=path,kind="BEND",d=-1)
+        self.assertLess(self.c.requested,0.)
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_S_CURVE")
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_s_integrated_duplicate_camera_frame_cannot_prove_right_leg(self):
+        self.integrated_s_setup()
+        self.c.s_left_seen=True
+        self.now+=.10
+        track=with_image_cue(TrackState(self.now,True,centerline=self.s_right,
+                                        confidence=.8),ImageCue(-1,False),"BEND")
+        for _ in range(5):
+            sample=RangeSample(self.now,RangeStatus.OK,.15)
+            out=self.c.step(SensorData(sample,RangeSample(self.now,RangeStatus.OK,.9),sample),
+                            track,self.now)
+            self.c.last_moving=out.motor_pwm>0.
+            self.now+=.02
+        self.assertEqual(self.c.s_right_frames,1)
+        self.assertFalse(self.c.s_right_seen)
+
+    def test_s_integrated_unknown_path_has_bounded_hold(self):
+        self.integrated_s_setup()
+        self.tick(path=self.s_left,kind="BEND",d=1)
+        original_stamp=self.c.s_plan_stamp
+        out=self.tick(kind="OPENING")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_S_PATH_HOLD")
+        self.assertGreater(out.motor_pwm,0.)
+        for _ in range(5):
+            out=self.tick(kind="OPENING")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_S_PATH_UNKNOWN")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.s_plan_stamp,original_stamp)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_integrated_front_and_contact_override_path(self):
+        self.integrated_s_setup()
+        self.tick(path=self.s_left,kind="BEND",d=1)
+        out=self.tick(f=.10,path=self.s_left,kind="BEND",d=1)
+        self.assertEqual(out.motor_pwm,0.)
+        out=self.tick(r=.025,path=self.s_left,kind="BEND",d=1)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.guard_right.contact)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_integrated_timeout_is_stop_not_c6(self):
+        self.integrated_s_setup()
+        self.c.turn_at=self.now-2*self.c.tune.turn_max_s
+        out=self.tick(path=self.s_left,kind="BEND",d=1)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.failed)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_integrated_far_entry_can_take_over_safe_alignment(self):
+        self.far_entry_setup()
+        self.c.corner=4
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04,s_curve_path=True).validate()
+        # Keep the prior alignment pending to isolate the priority gate,
+        # not to claim a dynamic replay of vehicle motion.
+        self.c.post_turn_dir=1
+        for i,path in enumerate(self.far_paths):
+            self.c.last_moving=False
+            out=self.far_entry_tick(l=.20,r=.11,path=path,kind="BEND",curvature=.4)
+            if i<2:
+                self.assertIsNone(self.c.turn_at)
+                self.assertEqual(self.c.post_turn_dir,1)
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.post_turn_dir,0)
+        self.assertEqual(self.c.source,"camera")
+        self.assertGreater(out.motor_pwm,0.)
+
     def test_s_reverse_recorded_c4_c5_handoff(self):
         self.s_camera_reverse_setup()
         self.c.turn_at=self.now-1.9
