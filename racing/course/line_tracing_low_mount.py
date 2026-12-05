@@ -87,7 +87,9 @@ CURVE_OUTSIDE_CM = 2.85
 # because the near row only sees about +-3.1 cm (log a02e0d72: the line was
 # still found at -2.7 cm). Note: in a RIGHT bend this reduces the outside
 # offset. 0 = off.
-APPROACH_RIGHT_CM = 2.0
+# 12/05: 0 again with the alignment dropped (it was for the alignment;
+# CURVE_OUTSIDE_CM 2.85 was tuned on the car without it).
+APPROACH_RIGHT_CM = 0.0
 TARGET_MAX_CM = 2.7
 # [CALIB] Lost line in a corner. The camera only sees about 6-15 cm ahead, so
 # in a sharp bend the line can leave the image before the car has turned
@@ -214,7 +216,9 @@ ALIGN_BAD_FRAMES = 3            # consecutive implausible frames before reverse 
 # forward to the line end again, and repeat. This happens before the final
 # stop (the TA may switch to green as soon as the car stops).
 # Side sensor pins are the existing wiring in racing/fusion/params.py.
-CENTER_ALIGN = True
+# 12/05: alignment dropped by team decision; the car stops at the line end
+# and waits for green. --center turns the centring moves back on.
+CENTER_ALIGN = False
 # Read and log all ultrasonics (left, right, front) every frame, not only near
 # the light (12/03: wanted in the log). Costs a few ms per frame.
 LOG_SONAR = True
@@ -1189,9 +1193,9 @@ def main(argv=None, on_green=None):
                     help="reverse-align with the camera after the first stop at the light")
     centre = ap.add_mutually_exclusive_group()
     centre.add_argument("--center", dest="center", action="store_true",
-                        help="centre between the side walls with the ultrasonics before stopping (default)")
+                        help="centre between the side walls with the ultrasonics before stopping")
     centre.add_argument("--no-center", dest="center", action="store_false",
-                        help="stop at the line end without centring")
+                        help="stop at the line end without centring (default)")
     ap.set_defaults(center=CENTER_ALIGN)
     sonar_log = ap.add_mutually_exclusive_group()
     sonar_log.add_argument("--log-sonar", dest="log_sonar", action="store_true",
