@@ -1435,9 +1435,15 @@ class PriorityRace(FusionController):
         dbg.turn_dir=d
         dbg.turn_source="s_curve"
         dbg.camera_steer=steer
-        # Lower both actual requested PWM and steering before moving.
+        # Stop on a steering reversal instead of driving with a command
+        # still pointing toward the known wall. The real servo may lag.
+        reverse=d*self._steer<0.
+        self._steer=_clamp(self._steer,-maximum*.65,maximum*.65)
         self._pwm=min(self._pwm,.25)
-        return self._emit(dbg,steer,25,"PRIORITY_S_SINGLE_SIDE",dt)
+        out=self._emit(dbg,steer,25,"PRIORITY_S_SINGLE_SIDE",dt)
+        if reverse or d*out.steering_rad<=0.:
+            return self._stop(dbg,"PRIORITY_SIDE_UNKNOWN")
+        return out
 
     def _s_curve_step(self,dbg,track,kind,now,dt,l,r,left_now,right_now,
                       raw_l,raw_r,f,front,pair,near,maximum,stop,
