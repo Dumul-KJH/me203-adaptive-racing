@@ -69,6 +69,7 @@ class Tuning:
     turn_max_s: float = 3.
     priority_straight_steer_frac: float = .45
     progressive_turn: bool = False
+    camera_immediate_turn: bool = False
     turn_rise_deg: float = 30.
     turn_release_deg: float = 55.
     turn_target_deg: float = 90.
@@ -115,6 +116,10 @@ class Tuning:
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.camera_immediate_turn) is not bool:
+            raise ValueError("camera_immediate_turn must be a boolean")
+        if self.camera_immediate_turn and not (self.priority_control and self.progressive_turn):
+            raise ValueError("camera_immediate_turn requires priority_control and progressive_turn")
         if type(self.progressive_turn) is not bool:
             raise ValueError("progressive_turn must be a boolean")
         if self.progressive_turn and not self.priority_control:

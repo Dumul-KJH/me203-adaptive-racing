@@ -28,5 +28,6 @@
   "turn_target_deg": 90,
   "turn_clearance_m": 0.12,
   "turn_clearance_kp": 6,
-  "turn_clearance_kd": 0.2
+  "turn_clearance_kd": 0.2,
+  "camera_immediate_turn": true
 }

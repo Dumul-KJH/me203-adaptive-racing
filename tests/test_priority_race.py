@@ -119,10 +119,44 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.corner,2)
         self.assertGreater(self.c.requested,0.)
 
-    def enable_progressive(self):
+    def enable_progressive(self,immediate=False):
         rows=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.02),
               dict(duty_pct=100,speed_mps=1.45,coast_stop_m=.025)]
-        self.c=PriorityRace(FusionParams(),100,replace(self.t,progressive_turn=True),rows)
+        self.c=PriorityRace(FusionParams(),100,replace(self.t,progressive_turn=True,
+                           camera_immediate_turn=immediate),rows)
+
+    def test_immediate_camera_turn_above_old_threshold(self):
+        self.enable_progressive(immediate=True)
+        self.arm()
+        self.tick(f=.93,d=1)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"camera")
+        self.assertEqual(self.c.front_count,0)
+        self.assertAlmostEqual(self.c.requested,.25*self.c.p.vehicle.max_steering_rad)
+        self.assertAlmostEqual(self.c.debug.target_pwm,.50)
+
+    def test_immediate_wrong_direction_still_rejected(self):
+        self.enable_progressive(immediate=True)
+        self.arm()
+        for _ in range(5): self.tick(f=.93,d=-1)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+
+    def test_immediate_retains_front_and_side_protection(self):
+        self.enable_progressive(immediate=True)
+        self.arm()
+        out=self.tick(f=.10,d=1)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"FRONT_STOP")
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.tick(r=.07,f=.93,d=1)
+        self.assertNotEqual(self.c.phase,"TURN")
+        self.tick(r=.07,f=.93,d=1)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_NEAR_RIGHT")
+        self.assertNotEqual(self.c.phase,"TURN")
+
+    def test_immediate_requires_progressive(self):
+        with self.assertRaises(ValueError):
+            replace(self.t,camera_immediate_turn=True).validate()
 
     def test_progressive_profile(self):
         def f(d): return progressive_fraction(math.radians(d),.25,1.,30.,55.,90.)

@@ -48,7 +48,7 @@ class PriorityRace(FusionController):
         if self.tune.progressive_turn and self.curve is None:
             raise ValueError("progressive turn requires the duty/speed estimate table")
         self.cap_pct=cap_pct
-        if self.tune.turn_start_m<=params.speed.front_stop_m+.05:
+        if not self.tune.camera_immediate_turn and self.tune.turn_start_m<=params.speed.front_stop_m+.05:
             raise ValueError("turn_start_m must exceed hard front stop by >5 cm")
         super().__init__(params)
 
@@ -312,14 +312,21 @@ class PriorityRace(FusionController):
                 # Preserve this tick's independently confirmed fallback.
             if self.armed_direction:
                 self.phase="PREPARE"
-                if front is not None and front<=t.turn_start_m and front>stop+.05:
-                    if f.captured_at_s>self.front_stamp:
-                        self.front_count+=1
-                        self.front_stamp=f.captured_at_s
+                if t.camera_immediate_turn:
+                    # The image tracker already confirms the direction in
+                    # two frames. No upper front-distance threshold or
+                    # repeated front echo gate in this experiment. Keep
+                    # valid front clearance and both-side safety evidence.
+                    ready=(front is not None and front>stop+.05)
                 else:
-                    self.front_count=0
-                if (self.front_count>=t.turn_front_samples
-                        and l is not None and r is not None and min(l,r)>near):
+                    if front is not None and front<=t.turn_start_m and front>stop+.05:
+                        if f.captured_at_s>self.front_stamp:
+                            self.front_count+=1
+                            self.front_stamp=f.captured_at_s
+                    else:
+                        self.front_count=0
+                    ready=self.front_count>=t.turn_front_samples
+                if ready and l is not None and r is not None and min(l,r)>near:
                     self._begin(self.armed_direction,"camera",now)
             else:
                 self.phase="STRAIGHT"
@@ -392,6 +399,10 @@ class PriorityRace(FusionController):
                     self.exit_pair=pair
             if self.exit_count>=t.turn_exit_pairs:
                 self._finish()
+                if t.camera_immediate_turn and dbg.camera_ok:
+                    # Never reuse the frame that completed the previous
+                    # turn as a fresh trigger for the next corner.
+                    self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
             elif self.phase=="RECOVER":
                 # Restore the straight-line objective while collecting exit
                 # pairs, rather than holding full lock during confirmation.
