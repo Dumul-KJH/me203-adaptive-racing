@@ -258,6 +258,7 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.debug.mode,"SIDE_ECHO_CHECK")
 
     def test_predictive_inner_wall_guard(self):
+        self.enable_progressive()
         self.arm()
         self.tick(f=.79,d=1)
         self.tick(f=.79)

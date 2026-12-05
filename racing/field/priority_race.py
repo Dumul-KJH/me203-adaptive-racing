@@ -324,7 +324,7 @@ class PriorityRace(FusionController):
         # distinct raw echoes. Limit the prediction to the 12 cm
         # clearance band so a distant/noisy echo cannot trigger it.
         # Do not alter the 8 cm hard guard or the straight 6 cm target.
-        if self.phase in ("TURN","RECOVER"):
+        if t.progressive_turn and self.phase in ("TURN","RECOVER"):
             inner_guard=self.guard_left if self._turn_dir>0 else self.guard_right
             inner_raw=raw_l if self._turn_dir>0 else raw_r
             if (inner_raw.fresh(now,.15) and inner_raw.distance_m<=t.turn_clearance_m
