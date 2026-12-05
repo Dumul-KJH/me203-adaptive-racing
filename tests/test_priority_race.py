@@ -1340,6 +1340,100 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.source,"camera_path")
         self.assertGreater(out.motor_pwm,0.)
 
+    def test_c4_far_entry_recorded_neutral_cue(self):
+        self.exam_s_entry_setup(corner=4)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04).validate()
+        for _ in range(3):
+            self.tick(l=.195,r=.105)
+        # 0523 race, 19.030663..19.156906 s; real path points and
+        # asynchronous measurements. No classified left-turn cue.
+        # This is input regression, not closed-loop replay.
+        origin=self.now+.10
+        trace=(
+            (0.,.194993,.789832,.104953,-.037469,-.005402,-.069539,-.029132,
+             ((.456532,-.336491),(.613373,.101449),(.613180,.123617))),
+            (.029952,.194993,.789832,.114846,-.037469,-.005402,.026667,.003299,
+             ((.517978,-.126914),(.615858,.114263),(.638186,.086807))),
+            (.062491,.202402,.789832,.114846,.058735,-.005402,.026667,.033901,
+             ((.543375,.019345),(.572730,-.023414),(.637082,.248466))),
+            (.096933,.202402,.914279,.114846,.058735,.090805,.026667,.065826,
+             ((.489419,.083073),(.416181,-.340055),(.542698,.005804),
+              (.600242,.133285),(.602446,.194502))),
+            (.126242,.202402,.914279,.125054,.058735,.090805,.122878,.100181,
+             ((.443323,.021537),(.584809,.056900),(.601619,.195142))))
+        for i,(at,l,f,r,lt,ft,rt,ct,path) in enumerate(trace):
+            self.now=origin+at
+            samples=SensorData(RangeSample(origin+lt,RangeStatus.OK,l),
+                               RangeSample(origin+ft,RangeStatus.OK,f),
+                               RangeSample(origin+rt,RangeStatus.OK,r))
+            track=with_image_cue(TrackState(origin+ct,True,centerline=path,
+                                           confidence=.6),ImageCue(),"BEND")
+            out=self.c.step(samples,track,self.now)
+            self.c.last_moving=out.motor_pwm>0.
+            if i<4:
+                self.assertIsNone(self.c.turn_at)
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"camera")
+        self.assertFalse(self.c.opening_seen)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_c4_far_entry_rejects_offset_and_wrong_direction(self):
+        for path in (((.25,.15),(.42,.15),(.53,.15),(.65,.15)),
+                     ((.25,-.03),(.42,-.08),(.53,-.15),(.65,-.22))):
+            self.exam_s_entry_setup(corner=4)
+            self.c.tune=replace(self.c.tune,priority_side_near_m=.04).validate()
+            for _ in range(5):
+                self.far_entry_tick(path=path,kind="BEND")
+            self.assertIsNone(self.c.turn_at)
+            self.assertEqual(self.c.corner,4)
+
+    def test_c4_far_entry_preserves_front_stop(self):
+        self.far_entry_setup()
+        self.c.corner=4
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04).validate()
+        for path in self.far_paths:
+            out=self.far_entry_tick(f=.10,path=path,kind="BEND")
+            self.assertEqual(out.motor_pwm,0.)
+            self.assertIsNone(self.c.turn_at)
+
+    def test_c4_far_entry_does_not_replace_legacy_without_uniform(self):
+        self.far_entry_setup()
+        self.c.corner=4
+        for path in self.far_paths:
+            self.far_entry_tick(path=path,kind="BEND")
+        self.assertIsNone(self.c.turn_at)
+
+    def test_c3_timeout_close_exit_enables_alignment(self):
+        self.uniform_exam_setup()
+        self.c.corner=3
+        self.c.turn_at=self.now-4.
+        # Seed the prior bend and opening via the standard fixture.
+        # Use the close-exit snapshot geometry from the C4 failure.
+        out=self.tick(l=.230864,r=.074300,f=.790398,kind="OPENING")
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.exit_evidence,"assumed_corridor_timeout")
+        self.assertEqual(self.c.post_turn_dir,1)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT_ALIGN")
+        self.assertGreater(out.steering_rad,0.)
+        self.assertGreater(out.motor_pwm,0.)
+        for _ in range(10):
+            self.tick(l=.15,r=.15,kind="OPENING")
+            if not self.c.post_turn_dir:
+                break
+        self.assertEqual(self.c.post_turn_dir,0)
+        self.assertEqual(self.c.corner,4)
+        self.assertIsNone(self.c.turn_at)
+
+    def test_c3_timeout_close_exit_keeps_front_stop(self):
+        self.uniform_exam_setup()
+        self.c.corner=3
+        self.c.turn_at=self.now-4.
+        out=self.tick(l=.230864,r=.074300,f=.10,kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.post_turn_dir,0)
+
     def s_camera_reverse_setup(self,cap=30,uniform=.04):
         self.exam_s_entry_setup(corner=4,cap=cap)
         self.c.tune=replace(self.c.tune,priority_side_near_m=uniform,
