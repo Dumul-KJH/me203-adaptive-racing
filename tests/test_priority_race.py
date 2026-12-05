@@ -575,7 +575,7 @@ class PriorityRaceTests(unittest.TestCase):
         stamp=self.now
         sample=RangeSample(stamp,RangeStatus.OK,.15)
         front=RangeSample(stamp,RangeStatus.OK,.9)
-        track=with_image_cue(TrackState(stamp,True,confidence=.8),ImageCue(0,False),"OPENING")
+        track=with_image_cue(TrackState(stamp,True,centerline=((.2,0.),),confidence=.8),ImageCue(0,False),"OPENING")
         for _ in range(3):
             out=self.c.step(SensorData(sample,front,sample),track,stamp+.02)
             self.assertEqual(out.motor_pwm,0.)
