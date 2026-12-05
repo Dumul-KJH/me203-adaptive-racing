@@ -175,9 +175,11 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
         shadow = StrategyShadow(resolved.fusion, resolved.supervisor, rec, dry)
     controller_cls = recording_controller_class(SupervisedController, rec, "supervised", clock)
     version = os.environ.get("ME203_SIDE_TURN")
-    hybrid = version in ("3", "4")
+    hybrid = version in ("3", "4", "5")
+    if resolved.profile.name.startswith("target-") and version != "5":
+        raise ValueError("target profile requires ME203_SIDE_TURN=5")
     if hybrid and (perception is None or trial is not None or shadow is not None):
-        raise ValueError("V3/V4 requires camera control without trial or shadow")
+        raise ValueError("V3/V4/target requires camera control without trial or shadow")
     if version == "4" and resolved.hw.max_duty > 30:
         raise ValueError("V4 is a low-speed C6 trial; requires measured cap <=30%")
     if perception is not None and not dry and not hybrid:
@@ -209,7 +211,10 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                 return command
         controller_cls = RawTrialController
     if hybrid:
-        if version == "4":
+        if version == "5":
+            from racing.field.target_race import TargetRace
+            inner = TargetRace(resolved.fusion, resolved.speed_table, resolved.hw.max_duty)
+        elif version == "4":
             from racing.field.side_turn_v4 import SideTurnV4
             inner = SideTurnV4(resolved.fusion, resolved.hw.max_duty / resolved.hw.duty_per_command)
         else:
@@ -231,7 +236,8 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
         inner = trial if trial is not None else FusionController(resolved.fusion)
     controller = controller_cls(inner, resolved.supervisor)
     adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max,
-                             mapped_observer=trial.mapped if trial is not None else
+                             mapped_observer=inner.mapped if version == "5" and not dry else
+                             trial.mapped if trial is not None else
                              shadow.mapped if shadow is not None else None)
     sonar = hardware.sonar if isinstance(hardware.sonar, RecordingSonar) else RecordingSonar(hardware.sonar, rec)
     camera = CameraLogger(camera_factory, rec, clock) if camera_factory is not None else None

@@ -743,7 +743,7 @@ def phase1(ctx: Ctx) -> bool:
     for duty in P.duties_to_measure(ctx.data, prof):
         if not ctx.step(f"speed:{duty:g}", lambda c, d=duty: step_speed(c, d)):
             return False
-    if (ctx.data.get("checks") or {}).get("stop_distance_measured") is not True:
+    if not prof.name.startswith("target-") and (ctx.data.get("checks") or {}).get("stop_distance_measured") is not True:
         cap = P.slow_duty(ctx.data) if prof.duty == "slow" else float(prof.duty)
         row = M.coast_row_at(M.get(ctx.data, "motor.speed_table") or [], cap) if cap else None
         if row is None or not confirm_existing(ctx, "stop_distance_measured",
@@ -949,10 +949,10 @@ def phase_race(ctx: Ctx) -> int:
     run_dir, end, a = race_once(ctx, res, True, args.dry_seconds, "dry")
     print_summary(ctx, a, end)
     problems = dry_problems(a)
-    hybrid = os.environ.get("ME203_SIDE_TURN") in ("3", "4")
-    if os.environ.get("ME203_SIDE_TURN") in ("2", "3", "4"):
+    hybrid = os.environ.get("ME203_SIDE_TURN") in ("3", "4", "5")
+    if os.environ.get("ME203_SIDE_TURN") in ("2", "3", "4", "5"):
         modes = a.get("modes", {})
-        if end.get("end_reason") != "max_run_s" or modes.get("US_ONLY", 0) < 10:
+        if end.get("end_reason") != "max_run_s" or sum(modes.get(m,0) for m in ("US_ONLY", "TARGET_STRAIGHT")) < 10:
             problems.append("V2 start not verified: align car in a straight, centred corridor and repeat dry run")
     if getattr(args, "camera_control", False):
         guidance = end.get("camera_guidance", {})

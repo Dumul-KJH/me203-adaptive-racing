@@ -37,6 +37,9 @@ PROFILES: Dict[str, Profile] = {p.name: p for p in (
     Profile("slow-10", 1.0, "slow", "full servo range (B 12/03); needs circle tests at +/-1.0"),
     Profile("base-10", 1.0, "34", "full servo range at 34 %; needs circle tests at +/-1.0"),
     Profile("fast-10", 1.0, "40", "40 % measured cap; V3 straight boost only on confirmed corridor"),
+    Profile("target-60", 1.0, "60", "target controller only; exact measured 60% speed/coast required"),
+    Profile("target-80", 1.0, "80", "target controller only; exact measured 80% speed/coast required"),
+    Profile("target-100", 1.0, "100", "target controller only; exact measured 100% speed/coast required"),
 )}
 DEFAULT_PROFILE = "slow-08"
 
@@ -53,6 +56,7 @@ class Resolved:
     blockers: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    speed_table: List[dict] = field(default_factory=list)
 
     def summary(self) -> dict:
         out = {"profile": asdict(self.profile), "duty_cap_pct": self.duty_cap,
@@ -78,6 +82,8 @@ def slow_duty(data: dict) -> Optional[float]:
 
 def duties_to_measure(data: dict, profile: Profile) -> List[float]:
     """Constant-duty runs this profile still needs (coast + speed at the cap)."""
+    if profile.name.startswith("target-"):
+        return []  # high-duty values are entered from an explicit separate probe
     if profile.duty == "slow":
         min_duty = M.get(data, "motor.min_moving_duty_pct")
         if min_duty is None:
@@ -98,6 +104,8 @@ def resolve(data: dict, name: str = DEFAULT_PROFILE, base_fusion=None, base_hw=N
         raise KeyError(f"unknown profile {name!r}; choose one of {', '.join(PROFILES)}")
     prof = PROFILES[name]
     res = Resolved(prof)
+    target = name.startswith("target-")
+    res.speed_table = M.get(data, "motor.speed_table") or []
     fusion = base_fusion or FusionParams()
     hw = base_hw or HardwareParams()
 
@@ -125,11 +133,17 @@ def resolve(data: dict, name: str = DEFAULT_PROFILE, base_fusion=None, base_hw=N
     if cap is None:
         res.blockers.append("no measured coast/speed at a duty >= max(30, min moving + 2) (step 'speed')")
     else:
-        cap = min(cap, DUTY_HARD_MAX, hw.max_duty)
+        cap = min(cap, 100.0) if target else min(cap, DUTY_HARD_MAX, hw.max_duty)
         if min_duty is not None and min_duty > cap:
             res.blockers.append(f"minimum moving duty {min_duty} % is above the profile cap {cap:g} %: the car "
                                 "could not move within the limit, so it does not start")
     res.duty_cap = cap
+    if target:
+        from racing.field.target_race import DutyCurve
+        try:
+            DutyCurve(res.speed_table, cap)
+        except (ValueError, TypeError, KeyError) as error:
+            res.blockers.append(str(error) + "; use target_probe record after measuring")
 
     # ---- stop distance at the cap (the same duty) -------------------------------
     stop_needed = None
@@ -154,6 +168,16 @@ def resolve(data: dict, name: str = DEFAULT_PROFILE, base_fusion=None, base_hw=N
     if front_stop != fusion.speed.front_stop_m:
         res.notes.append(f"speed.front_stop_m {fusion.speed.front_stop_m} -> {front_stop} (measured, only grows)")
         fusion.speed = replace(fusion.speed, front_stop_m=front_stop)
+    if target and stop_needed is not None:
+        # High-cap front clearance is conservative across all speed modes.
+        row = M.coast_row_at(res.speed_table, cap)
+        if row and row.get("speed_mps"):
+            delay = (M.get(data, "ultrasonic.cycle_period_s") or 0.) + (M.get(data, "ultrasonic.read_ms_p95") or 0.) / 1000.
+            front_stop = max(front_stop, 1.25 * (row["coast_stop_m"] + row["speed_mps"] * delay) + .05)
+            fusion.speed = replace(fusion.speed, front_stop_m=front_stop,
+                                   front_slow_m=max(fusion.speed.front_slow_m, front_stop+.15))
+            if fusion.speed.front_slow_m >= fusion.ultrasonic.max_range_m:
+                res.blockers.append("high-cap stopping/slow distance exceeds reliable front range")
     if front_stop >= fusion.speed.front_slow_m:
         res.blockers.append(f"stop distance {front_stop} m >= front_slow_m {fusion.speed.front_slow_m} m: "
                             "too fast for B's speed logic, use a lower duty profile")
