@@ -949,7 +949,8 @@ def phase_race(ctx: Ctx) -> int:
     run_dir, end, a = race_once(ctx, res, True, args.dry_seconds, "dry")
     print_summary(ctx, a, end)
     problems = dry_problems(a)
-    if os.environ.get("ME203_SIDE_TURN") == "2":
+    hybrid = os.environ.get("ME203_SIDE_TURN") == "3"
+    if os.environ.get("ME203_SIDE_TURN") in ("2", "3"):
         modes = a.get("modes", {})
         if end.get("end_reason") != "max_run_s" or modes.get("US_ONLY", 0) < 10:
             problems.append("V2 start not verified: align car in a straight, centred corridor and repeat dry run")
@@ -964,7 +965,7 @@ def phase_race(ctx: Ctx) -> int:
             problems.append("camera guidance usable in fewer than 90% of control steps or fewer than 10 steps")
         modes = a.get("modes", {})
         fused = sum(n for mode, n in modes.items() if mode.startswith(("FUSION", "CAMERA_ONLY")))
-        if fused < 10 or fused / max(1, sum(modes.values())) < 0.8:
+        if not hybrid and (fused < 10 or fused / max(1, sum(modes.values())) < 0.8):
             problems.append("camera-guided controller modes in fewer than 80% of dry steps or fewer than 10 steps")
         # A stationary camera may consistently request a turn on a bend, but
         # opposing large commands in the same stationary run are not acceptable.

@@ -174,7 +174,10 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
         from racing.field.strategy_shadow import StrategyShadow
         shadow = StrategyShadow(resolved.fusion, resolved.supervisor, rec, dry)
     controller_cls = recording_controller_class(SupervisedController, rec, "supervised", clock)
-    if perception is not None and not dry:
+    hybrid = os.environ.get("ME203_SIDE_TURN") == "3"
+    if hybrid and (perception is None or trial is not None or shadow is not None):
+        raise ValueError("V3 requires camera control without trial or shadow")
+    if perception is not None and not dry and not hybrid:
         class RequiredCameraController(controller_cls):
             def step(self, sensors, track, now_s):
                 command = super().step(sensors, track, now_s)
@@ -202,7 +205,11 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     trial.stop("supervised_stop_" + (self.debug.stop_reason or self.debug.mode))
                 return command
         controller_cls = RawTrialController
-    if os.environ.get("ME203_SIDE_TURN") in ("1", "2"):
+    if hybrid:
+        from racing.field.side_turn_v3 import SideTurnV3
+        inner = SideTurnV3(resolved.fusion, resolved.hw.max_duty / resolved.hw.duty_per_command)
+        rec.event("side_turn_experiment", {"enabled": True, "version": "3"})
+    elif os.environ.get("ME203_SIDE_TURN") in ("1", "2"):
         if perception is not None or trial is not None or shadow is not None:
             raise ValueError("side-turn field test requires ultrasonic-only mode")
         version = os.environ["ME203_SIDE_TURN"]
@@ -226,7 +233,7 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
     guidance = None
     if perception is not None:
         camera.perception, camera.fusion = perception, resolved.fusion
-        guidance = CameraGuidance(camera, resolved.fusion.camera, dry)
+        guidance = CameraGuidance(camera, resolved.fusion.camera, dry or hybrid)
     end = {"end_reason": "max_run_s", "dry": dry}
     rec.set_phase("RACE")
     rec.event("race_start", {"dry": dry, "max_run_s": max_run_s, "profile": resolved.profile.name})
@@ -236,7 +243,8 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
         if guidance is not None:
             hardware.car.drive(0)
             camera.ready.wait(timeout=5.0)
-            echo("Camera guidance enabled (background perception; live loss stops the run).")
+            echo("Camera assist enabled (V2 fallback on loss)." if hybrid else
+                 "Camera guidance enabled (background perception; live loss stops the run).")
         with patched(rc, to_car_command=adapter):
             rc.race(hardware.car, dry, sonar, controller, resolved.hw, max_run_s, clock=clock, camera=guidance,
                     log_path=Path(run_dir) / "b" / "race.csv", echo=echo, recorder=None)

@@ -36,6 +36,7 @@ PROFILES: Dict[str, Profile] = {p.name: p for p in (
     Profile("base-08", 0.8, "34", "measured +/-0.8 steering, B's straight duty 34 %"),
     Profile("slow-10", 1.0, "slow", "full servo range (B 12/03); needs circle tests at +/-1.0"),
     Profile("base-10", 1.0, "34", "full servo range at 34 %; needs circle tests at +/-1.0"),
+    Profile("fast-10", 1.0, "40", "40 % measured cap; V3 straight boost only on confirmed corridor"),
 )}
 DEFAULT_PROFILE = "slow-08"
 
