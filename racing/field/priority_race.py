@@ -421,7 +421,7 @@ class PriorityRace(FusionController):
                         and self.cue_direction in (0,self.expected)
                         and track.captured_at_s>self.cue_stamp)
         s_near_ready=False
-        if s_path_entry and t.s_curve_path:
+        if s_path_entry and t.s_curve_path and self.armed:
             if not (near_candidate and dbg.camera_ok
                     and 0<=now-track.captured_at_s<=.15):
                 self.path_entry_count=0
