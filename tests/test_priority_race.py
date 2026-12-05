@@ -817,6 +817,73 @@ class PriorityRaceTests(unittest.TestCase):
             self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
         self.assertEqual(self.c.corner,2)
 
+    def scene_turn_setup(self,l=.2341,r=.0954):
+        self.exam_timeout_setup(False)
+        for _ in range(4):
+            self.tick(l=l,r=r,path=self.bend,kind="BEND",
+                      curvature=2.,ls=0,rs=20,row=81.)
+        self.assertTrue(self.c.scene_wall_seen)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_scene_change_handover_without_straight_path(self):
+        self.scene_turn_setup()
+        for _ in range(4):
+            # Still classified BEND; no straight centerline required.
+            out=self.tick(l=.2341,r=.0954,f=.7279,path=self.bend,
+                          kind="BEND",curvature=2.,ls=13,rs=8,row=73.)
+            if self.c.corner==3:
+                break
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.exit_evidence,"assumed_corridor_scene_change")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT")
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_exam_scene_handover_restores_straight_wall_guard_same_tick(self):
+        self.scene_turn_setup(l=.24,r=.065)
+        for _ in range(4):
+            out=self.tick(l=.24,r=.065,path=self.bend,kind="BEND",
+                          curvature=2.,ls=13,rs=8,row=73.)
+            if self.c.corner==3:
+                break
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.exit_evidence,"assumed_corridor_scene_change")
+        self.assertTrue(self.c.guard_right.active)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_NEAR_RIGHT")
+        self.assertGreaterEqual(out.steering_rad,0.)
+
+    def test_exam_scene_change_without_one_sided_history_does_not_advance(self):
+        self.exam_timeout_setup(False)
+        for _ in range(4):
+            self.tick(path=self.bend,kind="BEND",curvature=2.,
+                      bilateral=True,ls=13,rs=8,row=73.)
+        self.assertEqual(self.c.corner,2)
+        self.assertFalse(self.c.scene_wall_seen)
+
+    def test_exam_scene_change_without_opening_does_not_advance(self):
+        self.scene_turn_setup()
+        self.c.opening_seen=False
+        for _ in range(4):
+            self.tick(path=self.bend,kind="BEND",curvature=2.,
+                      bilateral=True,ls=13,rs=8,row=73.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_scene_change_front_stop_has_priority(self):
+        self.scene_turn_setup()
+        for _ in range(4):
+            out=self.tick(f=.10,path=self.bend,kind="BEND",curvature=2.,
+                          bilateral=True,ls=13,rs=8,row=73.)
+            self.assertEqual(out.motor_pwm,0.)
+            self.assertEqual(self.c.debug.mode,"FRONT_STOP")
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_scene_change_does_not_enable_s_connector(self):
+        self.exam_timeout_setup(False)
+        self.c.corner=4
+        self.tick(path=self.bend,kind="BEND",curvature=2.,
+                  ls=0,rs=20,row=81.)
+        self.assertFalse(self.c.scene_wall_seen)
+        self.assertNotEqual(self.c.exit_evidence,"assumed_corridor_scene_change")
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
