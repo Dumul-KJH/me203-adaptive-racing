@@ -202,12 +202,17 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     trial.stop("supervised_stop_" + (self.debug.stop_reason or self.debug.mode))
                 return command
         controller_cls = RawTrialController
-    if os.environ.get("ME203_SIDE_TURN") == "1":
+    if os.environ.get("ME203_SIDE_TURN") in ("1", "2"):
         if perception is not None or trial is not None or shadow is not None:
             raise ValueError("side-turn field test requires ultrasonic-only mode")
-        from racing.field.side_turn import SideTurnFusion
-        inner = SideTurnFusion(resolved.fusion)
-        rec.event("side_turn_experiment", {"enabled": True})
+        version = os.environ["ME203_SIDE_TURN"]
+        if version == "2":
+            from racing.field.side_turn_v2 import SideTurnV2
+            inner = SideTurnV2(resolved.fusion)
+        else:
+            from racing.field.side_turn import SideTurnFusion
+            inner = SideTurnFusion(resolved.fusion)
+        rec.event("side_turn_experiment", {"enabled": True, "version": version})
     else:
         inner = trial if trial is not None else FusionController(resolved.fusion)
     controller = controller_cls(inner, resolved.supervisor)

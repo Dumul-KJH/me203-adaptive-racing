@@ -949,6 +949,10 @@ def phase_race(ctx: Ctx) -> int:
     run_dir, end, a = race_once(ctx, res, True, args.dry_seconds, "dry")
     print_summary(ctx, a, end)
     problems = dry_problems(a)
+    if os.environ.get("ME203_SIDE_TURN") == "2":
+        modes = a.get("modes", {})
+        if end.get("end_reason") != "max_run_s" or modes.get("US_ONLY", 0) < 10:
+            problems.append("V2 start not verified: align car in a straight, centred corridor and repeat dry run")
     if getattr(args, "camera_control", False):
         guidance = end.get("camera_guidance", {})
         camera = end.get("camera", {})
