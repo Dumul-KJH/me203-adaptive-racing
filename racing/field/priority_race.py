@@ -27,6 +27,32 @@ class EchoMedian:
         return median(v for _,v in self.history) if self.history else sample.distance_m
 
 
+class WallGuard:
+    """A close reading is not cleared by missing/invalid echoes."""
+    def __init__(self):
+        self.active=False
+        self.contact=False
+        self.stamp=-math.inf
+        self.clear_count=0
+
+    def observe(self,sample,now,near):
+        if not sample.fresh(now,.15):
+            self.clear_count=0
+            return
+        if sample.captured_at_s<=self.stamp:
+            return
+        self.stamp=sample.captured_at_s
+        if sample.distance_m<=near:
+            self.active=True
+            self.contact=self.contact or sample.distance_m<.03
+            self.clear_count=0
+        elif self.active:
+            self.clear_count=self.clear_count+1 if sample.distance_m>=near+.02 else 0
+            if self.clear_count>=2:
+                self.active=self.contact=False
+                self.clear_count=0
+
+
 def progressive_fraction(yaw_rad, initial, peak, rise_deg, release_deg, target_deg):
     """Smooth profile in estimated BODY heading change, not wheel angle."""
     deg=max(0.,math.degrees(yaw_rad))
@@ -91,6 +117,9 @@ class PriorityRace(FusionController):
         self.failed=False
         self.echo_left=SideEchoCheck()
         self.echo_right=SideEchoCheck()
+        self.guard_left=WallGuard()
+        self.guard_right=WallGuard()
+        self.camera_row=0.
         self.med_left=EchoMedian()
         self.med_right=EchoMedian()
         self.left_m=self.right_m=self.front_m=None
@@ -207,6 +236,8 @@ class PriorityRace(FusionController):
         self.requested=0.
         self.turn_feedforward=self.turn_feedback=0.
         raw_l,raw_r=sensors.left,sensors.right
+        self.guard_left.observe(raw_l,now,near)
+        self.guard_right.observe(raw_r,now,near)
         f=sensors.front
         l_sample,lp=self.echo_left.update(raw_l,now)
         r_sample,rp=self.echo_right.update(raw_r,now)
@@ -220,6 +251,7 @@ class PriorityRace(FusionController):
         cue=getattr(track,"image_cue",None)
         dbg.camera_ok=self._camera_ok(track,now) and cue is not None
         self.cue_direction=cue.direction if dbg.camera_ok else 0
+        self.camera_row=cue.center_row if dbg.camera_ok else 0.
         dbg.camera_corner=bool(self.cue_direction)
         pair=(l_sample.captured_at_s,r_sample.captured_at_s)
         normal=self._normal(l,r)
@@ -253,8 +285,8 @@ class PriorityRace(FusionController):
         # supervisor additionally checks actual contact and front bounds.
         left_now=l_sample.distance_m if dbg.left_ok else None
         right_now=r_sample.distance_m if dbg.right_ok else None
-        left_near=left_now is not None and left_now<=near
-        right_near=right_now is not None and right_now<=near
+        left_near=self.guard_left.active
+        right_near=self.guard_right.active
         # Observe distinct real opening echoes even while the near-wall
         # guard owns steering. Median filtering can hide a short opening.
         # The raw independent supervisor remains unchanged.
@@ -290,10 +322,22 @@ class PriorityRace(FusionController):
             self.last_rate=0.
             self.turn_pair=self.turn_error=None
             self.turn_error_rate=0.
-            return self._emit(dbg,d*maximum*p.corner.side_near_steer_frac,
-                              t.fallback_pct,"PRIORITY_NEAR_LEFT" if left_near else "PRIORITY_NEAR_RIGHT",dt)
+            # Do not restart into a wall after a contact or missing echo.
+            # Require fresh evidence on both sides before powered escape.
+            guard=self.guard_left if left_near else self.guard_right
+            mode="PRIORITY_NEAR_LEFT" if left_near else "PRIORITY_NEAR_RIGHT"
+            was_away=d*self._steer>0.
+            self._pwm=min(self._pwm,t.fallback_pct/100.)
+            out=self._emit(dbg,d*maximum*p.corner.side_near_steer_frac,
+                           t.fallback_pct,mode,dt)
+            if (guard.contact or not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15)
+                    or not was_away or d*out.steering_rad<=0.):
+                return self._stop(dbg,mode)
+            return out
         if l is None and r is None:
             return self._stop(dbg,"NO_GUIDANCE")
+        if self.phase in ("TURN","RECOVER") and (l is None or r is None):
+            return self._stop(dbg,"PRIORITY_SIDE_UNKNOWN")
 
         if self.phase not in ("TURN","RECOVER"):
             # Camera determines direction; only a distinct matching frame
@@ -318,6 +362,13 @@ class PriorityRace(FusionController):
                     # repeated front echo gate in this experiment. Keep
                     # valid front clearance and both-side safety evidence.
                     ready=(front is not None and front>stop+.05)
+                    if t.camera_turn_row_px>0:
+                        # center_row is a normalized image-space wall
+                        # ridge proxy, NOT a localized corner vertex.
+                        # Only a fresh matching directional cue qualifies.
+                        ready=(ready and dbg.camera_ok
+                               and self.cue_direction==self.armed_direction
+                               and self.camera_row>=t.camera_turn_row_px)
                 else:
                     if front is not None and front<=t.turn_start_m and front>stop+.05:
                         if f.captured_at_s>self.front_stamp:
@@ -331,6 +382,10 @@ class PriorityRace(FusionController):
             else:
                 self.phase="STRAIGHT"
             if self.phase not in ("TURN","RECOVER") and confirmed and front is not None and front>stop+.05:
+                if t.camera_turn_row_px>0:
+                    # This experiment requires pre-opening camera entry.
+                    # A missed visual gate is a failed trial, not late turn.
+                    return self._stop(dbg,"PRIORITY_CAMERA_GATE_MISSED")
                 self._begin(confirmed,"ultrasonic",now)
 
         # P3: one committed turn, no per-frame fight for authority.

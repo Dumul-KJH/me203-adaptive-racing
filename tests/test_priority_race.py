@@ -16,11 +16,11 @@ class PriorityRaceTests(unittest.TestCase):
                        turn_start_m=.80)
         self.c=PriorityRace(FusionParams(),100,self.t)
         self.now=1.
-    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False):
+    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False,row=0.):
         self.now+=.1
-        s=lambda x:RangeSample(self.now,RangeStatus.OK,x)
+        s=lambda x:RangeSample(self.now,RangeStatus.INVALID) if x is None else RangeSample(self.now,RangeStatus.OK,x)
         v=with_image_cue(TrackState(self.now,True,centerline=((.2,0.),),
-                                    confidence=.8),ImageCue(d,bilateral))
+                                    confidence=.8),ImageCue(d,bilateral,center_row=row))
         out=self.c.step(SensorData(s(l),s(f),s(r)),v,self.now)
         self.c.last_moving=out.motor_pwm>0
         return out
@@ -195,7 +195,7 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.phase,"TURN") # minimum turn elapsed
         for _ in range(3): self.tick(l=.15,r=.15,f=.85)
         self.assertEqual(self.c.phase,"RECOVER")
-        self.tick(l=.15,r=.15,f=.38)
+        self.tick(l=.15,r=.15,f=self.c.p.speed.front_stop_m+.10)
         self.assertEqual(self.c.phase,"RECOVER")
         self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_UNCERTAIN")
         self.assertEqual(self.c.corner,2)
@@ -210,6 +210,39 @@ class PriorityRaceTests(unittest.TestCase):
         for _ in range(6): self.tick(f=.85)
         self.assertEqual(self.c.corner,2)
         self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_CHECK")
+
+    def test_contact_invalid_cannot_resume_turn(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.tick(l=.02).motor_pwm,0.)
+        self.assertEqual(self.tick(l=None).motor_pwm,0.)
+        self.assertTrue(self.c.guard_left.contact)
+        self.assertEqual(self.tick(l=.15).motor_pwm,0.)
+        self.tick(l=.15)
+        self.assertFalse(self.c.guard_left.active)
+
+    def test_side_missing_during_turn_stops(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        self.assertEqual(self.tick(l=None).motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_SIDE_UNKNOWN")
+
+    def test_camera_row_gate(self):
+        self.enable_progressive(immediate=True)
+        self.c=PriorityRace(FusionParams(),100,
+                            replace(self.c.tune,camera_turn_row_px=80.),
+                            [dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.02),
+                             dict(duty_pct=100,speed_mps=1.45,coast_stop_m=.025)])
+        self.arm()
+        self.tick(f=.93,d=1,row=70.)
+        self.assertEqual(self.c.phase,"PREPARE")
+        self.tick(f=.93,d=0,row=85.)
+        self.assertEqual(self.c.phase,"PREPARE")
+        self.tick(f=.93,d=1,row=85.)
+        self.assertEqual(self.c.phase,"TURN")
 
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)

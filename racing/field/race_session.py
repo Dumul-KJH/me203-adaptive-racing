@@ -337,6 +337,11 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     turn_progress_peak_rad=self.inner.turn_progress_peak,
                     turn_feedforward_rad=self.inner.turn_feedforward,
                     turn_feedback_rad=self.inner.turn_feedback,
+                    camera_row_px=self.inner.camera_row,
+                    wall_guard_left=self.inner.guard_left.active,
+                    wall_guard_right=self.inner.guard_right.active,
+                    wall_contact_left=self.inner.guard_left.contact,
+                    wall_contact_right=self.inner.guard_right.contact,
                     mode=self.debug.mode,motor_pwm=command.motor_pwm,
                     steering_rad=command.steering_rad))
                 return command
