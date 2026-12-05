@@ -11,7 +11,7 @@
   "fallback_pct": 30,
   "center_kp": 3,
   "center_kd": 0.25,
-  "steer_rate": 3,
+  "steer_rate": 8,
   "accel_pwm_s": 3,
   "turn_start_m": 0.8,
   "turn_initial_frac": 0.25,
