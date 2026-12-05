@@ -1116,10 +1116,17 @@ class PriorityRace(FusionController):
                                    and f.fresh(now,.15) and front is not None
                                    and front>stop+.05)
                     if s_camera_path:
-                        path=self._observed_path_steer(track)
+                        # A distant bend preview is not yet a usable
+                        # immediate steering target. Keep the progressive
+                        # entry until compatible observations reach the
+                        # lookahead neighbourhood.
+                        points=[math.hypot(x,y) for x,y in track.centerline
+                                if x>0. and d*y>=0. and math.isfinite(x) and math.isfinite(y)]
+                        path=self._observed_path_steer(track) if (points and min(points)<=t.lookahead_m+.10) else None
                         if path is not None and d*path<=0.:
                             path=self._observed_path_steer(track,d)
-                        if path is not None and d*path>0.:
+                        s_camera_path=path is not None and d*path>0.
+                        if s_camera_path:
                             frac=_clamp(d*path/maximum,0.,1.)
                     # Clearance feedback is not a centerline estimate in a bend.
                     # Differentiate only distinct paired echoes with both sides.
