@@ -9,6 +9,7 @@ from dataclasses import asdict
 import csv
 import hashlib
 import json
+import math
 from pathlib import Path
 from queue import Empty, Queue
 from statistics import median
@@ -78,6 +79,18 @@ def summarize(rows, baseline, expected):
     return result
 
 
+def parse_known_pose(mark):
+    """Operator-measured rear-axle x/y in cm, heading left-positive in deg."""
+    fields=mark.split()
+    if len(fields)!=3:
+        raise ValueError("enter x_cm y_cm heading_deg")
+    x,y,h=map(float,fields)
+    if not all(math.isfinite(v) for v in (x,y,h)) or not (
+            -320<=x<=100 and -35<=y<=220 and -30<=h<=120):
+        raise ValueError("pose outside C2 local audit bounds")
+    return dict(x_m=x/100.,y_m=y/100.,yaw_rad=math.radians(h))
+
+
 def read_marks(queue):
     while True:
         try:
@@ -109,8 +122,12 @@ def collect(hw,worker,rec,run,args):
     i=0
     last_display=-float("inf")
     expected=-1 if args.corner==5 else 1
-    print("Place car on straight before corner; Enter=mark stationary position; q=finish.")
-    print("First mark is baseline (0 cm). Then move forward by %.1f cm per mark."%args.step_cm,flush=True)
+    if args.known_poses:
+        print("C2 known-pose mode: x_cm y_cm heading_deg (rear axle, +x incoming, +y left).")
+        print("Place and measure the car, type all three numbers, hold until MOVE. q=finish.",flush=True)
+    else:
+        print("Place car on straight before corner; Enter=mark stationary position; q=finish.")
+        print("First mark is baseline (0 cm). Then move forward by %.1f cm per mark."%args.step_cm,flush=True)
     with (run/"camera_samples.csv").open("w",newline="") as stream:
         writer=csv.DictWriter(stream,fieldnames=fields)
         writer.writeheader()
@@ -137,6 +154,17 @@ def collect(hw,worker,rec,run,args):
                     break
                 if active is not None:
                     print("Still sampling; wait for MOVE before the next mark.",flush=True)
+                elif args.known_poses:
+                    try:
+                        pose=parse_known_pose(mark)
+                    except ValueError as exc:
+                        print("Invalid pose:",exc,flush=True)
+                    else:
+                        station+=1
+                        active=dict(index=station,at=now+.25,rows=[],pose=pose)
+                        rec.event("station_start",dict(index=station,now_s=now,
+                                  sample_start_s=active["at"],pose=pose))
+                        print("HOLD still until MOVE.",flush=True)
                 elif mark:
                     print("Use Enter or q.",flush=True)
                 else:
@@ -170,13 +198,23 @@ def collect(hw,worker,rec,run,args):
                         print("WARNING: no stable bilateral baseline; repeat this run from a clear straight.",flush=True)
                     else:
                         result["row_delta"]=result["row_median"]-baseline
-                result.update(index=station,advance_cm=station*args.step_cm,baseline_row=baseline)
+                result.update(index=station,baseline_row=baseline)
+                if args.known_poses:
+                    result.update(pose=active["pose"],sample_start_s=active["at"],
+                                  sample_end_s=now,
+                                  sample_quality=(result["usable"]>=5 and
+                                      all(result[n+"_samples"]>=3 for n in ("left","right"))))
+                else:
+                    result["advance_cm"]=station*args.step_cm
                 results.append(result)
                 rec.event("station_result",result)
                 (run/"stations.json").write_text(json.dumps(results,indent=2,allow_nan=False)+"\n")
                 stream.flush()
                 print("\n"+json.dumps(result,ensure_ascii=False),flush=True)
-                print("MOVE %.1f cm, stop, then press Enter. At the corner limit type q."%args.step_cm,flush=True)
+                if args.known_poses:
+                    print("MOVE: place at next measured pose; type x_cm y_cm heading_deg, or q.",flush=True)
+                else:
+                    print("MOVE %.1f cm, stop, then press Enter. At the corner limit type q."%args.step_cm,flush=True)
                 active=None
     if active is not None:
         rec.event("station_incomplete",dict(index=active["index"],frames=len(active["rows"])))
@@ -186,6 +224,7 @@ def collect(hw,worker,rec,run,args):
 def main(argv=None):
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--corner",type=int,choices=range(1,7),default=2)
+    ap.add_argument("--known-poses",action="store_true",help="C2 operator-measured absolute rear-axle poses; no actuator")
     ap.add_argument("--condition",required=True,help="lighting/track/setup label")
     ap.add_argument("--step-cm",type=float,default=5.)
     ap.add_argument("--hold",type=float,default=1.)
@@ -199,6 +238,8 @@ def main(argv=None):
         ap.error("step-cm 1..20, hold .6..3 s, seconds 5..300")
     if not (-10<=args.offset_cm<=10 and .2<=args.tolerance_cm<=3):
         ap.error("offset-cm -10..10, tolerance-cm .2..3")
+    if args.known_poses and args.corner!=2:
+        ap.error("known-poses currently supports C2 only")
     raw=args.measurements.read_bytes()
     data=json.loads(raw)
     res=profiles.resolve(data,"target-100")
@@ -218,6 +259,8 @@ def main(argv=None):
         rec=RunRecorder(run,clock=hw.clock,video=True,video_every=2,video_fps=15.,
                         metadata=dict(tool="corner_calibrate",dry=True,actuator_opened=False,
                                       corner=args.corner,condition=args.condition,
+                                      known_poses=args.known_poses,
+                                      pose_convention="C2 incoming tangent origin; x forward, y left, yaw left positive; rear axle",
                                       step_cm=args.step_cm,hold_s=args.hold,
                                       target_offset_cm=args.offset_cm,tolerance_cm=args.tolerance_cm,
                                       frame_orientation="raw PiCam; pipeline rotates 180 deg",
