@@ -174,9 +174,12 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
         from racing.field.strategy_shadow import StrategyShadow
         shadow = StrategyShadow(resolved.fusion, resolved.supervisor, rec, dry)
     controller_cls = recording_controller_class(SupervisedController, rec, "supervised", clock)
-    hybrid = os.environ.get("ME203_SIDE_TURN") == "3"
+    version = os.environ.get("ME203_SIDE_TURN")
+    hybrid = version in ("3", "4")
     if hybrid and (perception is None or trial is not None or shadow is not None):
-        raise ValueError("V3 requires camera control without trial or shadow")
+        raise ValueError("V3/V4 requires camera control without trial or shadow")
+    if version == "4" and resolved.hw.max_duty > 30:
+        raise ValueError("V4 is a low-speed C6 trial; requires measured cap <=30%")
     if perception is not None and not dry and not hybrid:
         class RequiredCameraController(controller_cls):
             def step(self, sensors, track, now_s):
@@ -206,9 +209,13 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                 return command
         controller_cls = RawTrialController
     if hybrid:
-        from racing.field.side_turn_v3 import SideTurnV3
-        inner = SideTurnV3(resolved.fusion, resolved.hw.max_duty / resolved.hw.duty_per_command)
-        rec.event("side_turn_experiment", {"enabled": True, "version": "3"})
+        if version == "4":
+            from racing.field.side_turn_v4 import SideTurnV4
+            inner = SideTurnV4(resolved.fusion, resolved.hw.max_duty / resolved.hw.duty_per_command)
+        else:
+            from racing.field.side_turn_v3 import SideTurnV3
+            inner = SideTurnV3(resolved.fusion, resolved.hw.max_duty / resolved.hw.duty_per_command)
+        rec.event("side_turn_experiment", {"enabled": True, "version": version})
     elif os.environ.get("ME203_SIDE_TURN") in ("1", "2"):
         if perception is not None or trial is not None or shadow is not None:
             raise ValueError("side-turn field test requires ultrasonic-only mode")
