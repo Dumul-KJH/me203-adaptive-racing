@@ -526,8 +526,9 @@ class PriorityRaceTests(unittest.TestCase):
         self.c.turn_yaw=0.
         self.c.turn_at=self.now-(4. if overdue else .3)
 
-    def test_exam_before_timeout_path_loss_matches_baseline(self):
+    def test_exam_before_timeout_path_loss_without_exit_history_stops(self):
         self.exam_timeout_setup(False)
+        self.c.opening_seen=False
         self.c._steer=.2
         out=self.tick(kind="OPENING")
         self.assertEqual(out.motor_pwm,0.)
@@ -883,6 +884,96 @@ class PriorityRaceTests(unittest.TestCase):
                   ls=0,rs=20,row=81.)
         self.assertFalse(self.c.scene_wall_seen)
         self.assertNotEqual(self.c.exit_evidence,"assumed_corridor_scene_change")
+
+    def test_exam_exit_flow_moves_without_advancing_on_first_pair(self):
+        self.exam_timeout_setup(False)
+        self.c._steer=0.
+        out=self.tick(kind="OPENING")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_FLOW")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.tick(kind="OPENING")
+        self.assertEqual(self.c.corner,3)
+
+    def test_exam_exit_flow_budget_exhausted_stops_until_confirmation(self):
+        self.exam_timeout_setup(False)
+        self.c.exit_flow_at=self.now-.31
+        out=self.tick(kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_UNKNOWN")
+
+    def test_exam_exit_flow_scene_candidate_steers_away(self):
+        self.scene_turn_setup(l=.24,r=.065)
+        self.c._steer=.1
+        out=self.tick(l=.24,r=.065,kind="BEND",path=((.2,.05),(.3,.10)),
+                      ls=13,rs=8,row=73.)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_FLOW")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertGreaterEqual(out.steering_rad,0.)
+
+    def test_exam_exit_flow_below_five_cm_never_powers(self):
+        self.scene_turn_setup(l=.24,r=.065)
+        for _ in range(3):
+            out=self.tick(l=.26,r=.048,kind="BEND",
+                          path=((.2,.05),(.3,.10)),ls=13,rs=8,row=73.)
+            self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def exam_s_entry_setup(self,corner=4,cap=30):
+        self.enable_progressive(immediate=True)
+        self.c.tune=replace(self.c.tune,stable_straight=True,path_turn=True,
+                            camera_turn_row_px=65.,turn_drive_s=1.8).validate()
+        self.c.cap_pct=cap
+        self.c.corner=corner
+        self.arm()
+
+    def test_exam_c4_sonar_entry_without_camera_gate(self):
+        self.exam_s_entry_setup()
+        # Similar to the observed C4 opening in the field console.
+        self.tick(l=.735,r=.095,f=.902)
+        self.assertIsNone(self.c.turn_at)
+        for _ in range(3):
+            out=self.tick(l=.735,r=.095,f=.902)
+            if self.c.turn_at is not None:
+                break
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"ultrasonic")
+        self.assertTrue(self.c.opening_seen)
+        self.assertFalse(self.c.gate_failure)
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertGreater(out.steering_rad,0.)
+
+    def test_exam_c4_wrong_opening_still_latches_stop(self):
+        self.exam_s_entry_setup()
+        for _ in range(3):
+            out=self.tick(l=.12,r=.735,f=.902)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.gate_failure,"PRIORITY_CAMERA_GATE_MISSED")
+        self.assertIsNone(self.c.turn_at)
+
+    def test_exam_c4_missing_front_does_not_enter(self):
+        self.exam_s_entry_setup()
+        for _ in range(3):
+            out=self.tick(l=.735,r=.12,f=None)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertIsNone(self.c.turn_at)
+
+    def test_exam_c5_keeps_existing_entry_gate(self):
+        self.exam_s_entry_setup(corner=5)
+        for _ in range(3):
+            out=self.tick(l=.12,r=.735,f=.902)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.gate_failure,"PRIORITY_CAMERA_GATE_MISSED")
+
+    def test_high_cap_c4_keeps_existing_entry_gate(self):
+        self.exam_s_entry_setup(cap=100)
+        for _ in range(3):
+            out=self.tick(l=.735,r=.12,f=.902)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.gate_failure,"PRIORITY_CAMERA_GATE_MISSED")
 
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
