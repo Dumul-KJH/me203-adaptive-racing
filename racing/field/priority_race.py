@@ -141,6 +141,11 @@ class PriorityRace(FusionController):
         self.path_strong_bend=False
         self.handover_pair=None
         self.handover_at=-math.inf
+        self.handover_kind=""
+        self.scene_wall_seen=False
+        self.scene_peak_row=0.
+        self.scene_frame=-math.inf
+        self.scene_count=0
         self.med_left=EchoMedian()
         self.med_right=EchoMedian()
         self.left_m=self.right_m=self.front_m=None
@@ -234,6 +239,11 @@ class PriorityRace(FusionController):
         self.path_strong_bend=False
         self.handover_pair=None
         self.handover_at=-math.inf
+        self.handover_kind=""
+        self.scene_wall_seen=False
+        self.scene_peak_row=0.
+        self.scene_frame=-math.inf
+        self.scene_count=0
         self.opening_seen=source=="ultrasonic"
         self.turn_yaw=0.
         self.turn_progress_peak=0.
@@ -358,6 +368,7 @@ class PriorityRace(FusionController):
         # leave a toward-wall steering command in place while stopped.
         if lp or rp or (front is not None and front<=stop):
             self.handover_pair=None
+            self.scene_count=0
             if self.guard_left.active != self.guard_right.active:
                 d=-1 if self.guard_left.active else 1
                 self.requested=self._steer=d*maximum*p.corner.side_near_steer_frac
@@ -412,31 +423,74 @@ class PriorityRace(FusionController):
             # and two independently refreshed sonar pairs show a corridor.
             # Do not treat a rejected opposite bend as exit evidence.
             raw_pair=(raw_l.captured_at_s,raw_r.captured_at_s)
-            handover=(relaxed_bend and self.opening_seen and self.path_strong_bend
-                      and self.path_steer_rad is None and not path_direction_rejected
-                      and not self.cue_direction
-                      and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
-                      and f.fresh(now,.15) and front is not None
-                      and front>stop+.10 and normal and not opening and not observed_opening
-                      and self._normal(raw_l.distance_m,raw_r.distance_m)
-                      and not self._opening(raw_l.distance_m,raw_r.distance_m)
-                      and min(l,r,raw_l.distance_m,raw_r.distance_m)>straight_near
-                      and not left_near and not right_near
-                      and not self.guard_left.contact and not self.guard_right.contact
-                      and all(g.closing_mps<.10 or raw.distance_m-.15*g.closing_mps>near
-                              for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right))))
-            if not handover:
+            # Image-space transition: first see a one-sided bend,
+            # then the missing inner boundary returns and the ridge
+            # retreats or the existing bilateral-wall cue appears.
+            # This is scene evidence, not a fitted straight centerline.
+            scene_ok=False
+            if (relaxed_bend and dbg.camera_ok and 0<=now-track.captured_at_s<=.15
+                    and track.captured_at_s>=self.turn_at and cue.center_row>0):
+                if track.captured_at_s>self.scene_frame:
+                    if track.captured_at_s-self.scene_frame>.18:
+                        self.scene_count=0
+                    self.scene_frame=track.captured_at_s
+                    inner,outer=((cue.left_span,cue.right_span) if self._turn_dir>0
+                                 else (cue.right_span,cue.left_span))
+                    if inner<=3 and outer>=7:
+                        self.scene_wall_seen=True
+                        self.scene_peak_row=max(self.scene_peak_row,cue.center_row)
+                    changed=(self.scene_wall_seen and not cue.direction
+                             and min(inner,outer)>=7
+                             and (cue.bilateral or self.scene_peak_row-cue.center_row>=6.))
+                    self.scene_count=min(2,self.scene_count+1) if changed else 0
+                scene_ok=self.scene_count>=2 and track.captured_at_s==self.scene_frame
+            else:
+                self.scene_count=0
+            common=(relaxed_bend and self.opening_seen and self.path_strong_bend
+                    and not self.cue_direction
+                    and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                    and f.fresh(now,.15) and front is not None
+                    and front>stop+.10 and normal and not opening and not observed_opening
+                    and self._normal(raw_l.distance_m,raw_r.distance_m)
+                    and not self._opening(raw_l.distance_m,raw_r.distance_m)
+                    and not left_near and not right_near
+                    and not self.guard_left.contact and not self.guard_right.contact
+                    and all(g.closing_mps<.10 or raw.distance_m-.15*g.closing_mps>near
+                            for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right))))
+            # With a witnessed scene change, centering is the next
+            # controller's job. Keep the existing 5 cm powered escape
+            # floor; the straight 8 cm guard is restored before motion.
+            kind=""
+            if common:
+                clearance=min(l,r,raw_l.distance_m,raw_r.distance_m)
+                if scene_ok and clearance>max(near,.05):
+                    kind="assumed_corridor_scene_change"
+                elif (self.path_steer_rad is None and not path_direction_rejected
+                      and clearance>straight_near):
+                    kind="assumed_corridor_path_loss"
+            if not kind:
                 self.handover_pair=None
-            elif self.handover_pair is None or now-self.handover_at>.20:
+            elif (self.handover_pair is None or now-self.handover_at>.20
+                  or kind!=self.handover_kind):
                 self.handover_pair=raw_pair
                 self.handover_at=now
+                self.handover_kind=kind
             elif all(a>b for a,b in zip(raw_pair,self.handover_pair)):
                 self._finish()
-                self.exit_evidence="assumed_corridor_path_loss"
+                self.exit_evidence=kind
                 self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
                 self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
                 self.handover_pair=None
                 near=straight_near
+                # The guards already observed this echo with the turn
+                # threshold; explicitly activate the straight guard on
+                # the same tick, without clearing any contact latch.
+                for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right)):
+                    if raw.distance_m<=near:
+                        g.active=True
+                        g.clear_count=0
+                left_near=self.guard_left.active
+                right_near=self.guard_right.active
             if self.turn_at is not None and now-self.turn_at>t.turn_max_s:
                 # Exam-only recovery at the existing watchdog boundary.
                 # Before this point the baseline steering, path tracking,
