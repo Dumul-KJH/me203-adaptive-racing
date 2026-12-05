@@ -139,6 +139,8 @@ class PriorityRace(FusionController):
         self.path_entry_stamp=-math.inf
         self.path_steer_rad=None
         self.path_strong_bend=False
+        self.handover_pair=None
+        self.handover_at=-math.inf
         self.med_left=EchoMedian()
         self.med_right=EchoMedian()
         self.left_m=self.right_m=self.front_m=None
@@ -230,6 +232,8 @@ class PriorityRace(FusionController):
         self.turn_drive_s=0.
         self._mapped_turn_active=False
         self.path_strong_bend=False
+        self.handover_pair=None
+        self.handover_at=-math.inf
         self.opening_seen=source=="ultrasonic"
         self.turn_yaw=0.
         self.turn_progress_peak=0.
@@ -353,6 +357,7 @@ class PriorityRace(FusionController):
         # A raw close echo can be pending confirmation, but must not
         # leave a toward-wall steering command in place while stopped.
         if lp or rp or (front is not None and front<=stop):
+            self.handover_pair=None
             if self.guard_left.active != self.guard_right.active:
                 d=-1 if self.guard_left.active else 1
                 self.requested=self._steer=d*maximum*p.corner.side_near_steer_frac
@@ -402,7 +407,37 @@ class PriorityRace(FusionController):
         if self.turn_at is not None:
             if confirmed==self._turn_dir:
                 self.opening_seen=True
-            if now-self.turn_at>t.turn_max_s:
+            # Before the deadline, hand off a witnessed bend to the
+            # existing straight controller when the camera path is lost
+            # and two independently refreshed sonar pairs show a corridor.
+            # Do not treat a rejected opposite bend as exit evidence.
+            raw_pair=(raw_l.captured_at_s,raw_r.captured_at_s)
+            handover=(relaxed_bend and self.opening_seen and self.path_strong_bend
+                      and self.path_steer_rad is None and not path_direction_rejected
+                      and not self.cue_direction
+                      and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                      and f.fresh(now,.15) and front is not None
+                      and front>stop+.10 and normal and not opening and not observed_opening
+                      and self._normal(raw_l.distance_m,raw_r.distance_m)
+                      and not self._opening(raw_l.distance_m,raw_r.distance_m)
+                      and min(l,r,raw_l.distance_m,raw_r.distance_m)>straight_near
+                      and not left_near and not right_near
+                      and not self.guard_left.contact and not self.guard_right.contact
+                      and all(g.closing_mps<.10 or raw.distance_m-.15*g.closing_mps>near
+                              for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right))))
+            if not handover:
+                self.handover_pair=None
+            elif self.handover_pair is None or now-self.handover_at>.20:
+                self.handover_pair=raw_pair
+                self.handover_at=now
+            elif all(a>b for a,b in zip(raw_pair,self.handover_pair)):
+                self._finish()
+                self.exit_evidence="assumed_corridor_path_loss"
+                self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
+                self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
+                self.handover_pair=None
+                near=straight_near
+            if self.turn_at is not None and now-self.turn_at>t.turn_max_s:
                 # Exam-only recovery at the existing watchdog boundary.
                 # Before this point the baseline steering, path tracking,
                 # and exit behavior are unchanged. Never extend powered
