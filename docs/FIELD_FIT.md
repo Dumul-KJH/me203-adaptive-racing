@@ -126,3 +126,35 @@ S자 이후 전체 구간을 관찰하려면 기존 정해진 출발 위치/방�
 실패 시 Ctrl+C, 전원 차단 등 기존 연습 안전 절차를 따른다. 공식 평가용이 아니다.
 shadow 진단의 추가 계산은 지연을 유발할 수 있으므로 Pi timing 확인 필수.
 새 전략을 모터에 직접 연결하는 것은 여전히 HOLD. CI 미확인 SHA 실행 금지.
+
+### 7. 12/05: 첫 코너 실패 및 별도 C1 한정 시험
+
+정지 센서 gate PASS: 311 tick, camera 100%, compute p95 0.825ms, loop p95 35.11ms.
+실제 기존 제어 shadow 주행 첫 코너 실패 (20261205_140851_race1, 201 control rows).
+원인은 카메라 경로점의 불연속 및 부호 뒤집힘과 코너 대응의 불안정성.
+새 `CoursePathGuard`는 분리된 경로 후보의 연속성, 예상 회전 부호,
+독립적인 최신 관측, 최대 0.15s 기억, command yaw 기반 탈출 가설을 사용한다.
+정확한 위치/실제 yaw/통과는 증명되지 않았다.
+
+로컬 핵심 모듈과 GitHub blob 49c06dfe9424c522b30d47257c38d7ad85054568 일치.
+기록 재생 201 tick: 3.120s 활성화, 활성 좌회전 중 반대 조향 11 -> 0
+(0.08rad 임계, moving only), 조향 차이 >0.05rad 16 tick, 새 정지 8,
+기존 정지 해제 0. 이전 4개 partial 기록은 known_start=False로 변경 0;
+잘못 known_start=True를 주면 기존 S 통과 기록에서 각각 71/58 새 정지
+(독립적인 전체 트랙 회귀 검증 아님). 시작 위치 가설을 강제 적용하지 않는다.
+C1 한정 모드는 고정 기록에서 첫 추가 terminal 4.078s (left timeout);
+실제 새로운 궤적의 결과는 알 수 없다.
+
+```sh
+python3 -m racing.field.experiment --resume --profile slow-08 --camera-control --camera-fixed-pitch --camera-lookahead-m 0.55 --camera-side-near-m 0.10 --record-video --video-every 2 --max-run-s 8 --first-corner-trial
+```
+
+이는 기존 전체 통합 전략의 LIVE HOLD를 해제하지 않는 별도 실험이다.
+최신 코드 CI 성공 후, 기존 레이싱 출발 위치/방향이 맞고 트랙/배선/비상 정지
+확인 및 기존 dry gate PASS인 경우에만 사용자가 GO로 1회 실행한다.
+기존 안전 supervisor, 조향 제한/변화율, duty cap <=30%, 카메라 필수 유지.
+실제 C1 경로 선택이 출력에 반영되며 기존 shadow와 다르다.
+최대 8초, 첫 코너 탈출 후보/관측 불확실/near wall/안전 정지 시 종료.
+실험 중 위험 시 즉시 Ctrl+C, 재시도 없이 로그 확인. 완료/공식 평가/고속 승인 아님.
+logs의 first_corner_tick, first_corner_terminal, summary.first_corner_trial을 분석한다.
+라이트/라인/공식 main 및 카메라 하드웨어는 변경하지 않는다.
