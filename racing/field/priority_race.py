@@ -266,10 +266,13 @@ class PriorityRace(FusionController):
         self.s_loss_frames=0
         self.s_loss_direction=0
         self.s_loss_bound=None
+        self.s_path_direction=1
+        self.s_path_reverse_frames=0
 
     def _begin(self,d,source,now):
         self._reset_s_path()
         self.s_left_seen=self.corner==5 and d==-1
+        self.s_path_direction=-1 if self.s_left_seen else 1
         self.s_reverse_frames=0
         self.s_reverse_stamp=-math.inf
         self.post_turn_dir=0
@@ -1371,6 +1374,7 @@ class PriorityRace(FusionController):
         self.s_probe_frames=self.s_probe_pairs=0
         self.s_probe_pair=None
         self.s_loss_bound=None
+        self.s_path_reverse_frames=0
         def reject():
             self.s_loss_frames=0
             self.s_loss_direction=0
@@ -1448,10 +1452,10 @@ class PriorityRace(FusionController):
     def _s_curve_step(self,dbg,track,kind,now,dt,l,r,left_now,right_now,
                       raw_l,raw_r,f,front,pair,near,maximum,stop,
                       normal,opening,observed_opening,confirmed):
-        """One observed-horizon path tracker for the full S connector.
+        """Observed-horizon tracker with evidence-gated S reversal.
 
-        Progress evidence is used ONLY to certify the exit, never to
-        force a steering sign or a command-integrated 55 degree handoff.
+        No command-integrated yaw gate or invented opposite turn. A
+        transient opposite fit triggers a compatible refit or hold/stop.
         """
         t=self.tune
         if now-self.turn_at>2*t.turn_max_s:
@@ -1472,6 +1476,7 @@ class PriorityRace(FusionController):
             self.s_left_frames=self.s_right_frames=0
             self.s_probe_frames=self.s_probe_pairs=0
             self.s_probe_pair=None
+            self.s_path_reverse_frames=0
             return self._stop(dbg,"PRIORITY_S_PATH_UNKNOWN")
 
         if confirmed==1:
@@ -1491,14 +1496,33 @@ class PriorityRace(FusionController):
             if stamp>self.s_observed_stamp:
                 if stamp-self.s_observed_stamp>.15:
                     self.s_left_frames=self.s_right_frames=0
+                    self.s_path_reverse_frames=0
                 self.s_observed_stamp=stamp
-                direction=(-1 if self.s_left_seen and
-                           (self.s_right_seen or self.cue_direction==-1) else 1)
+                direction=self.s_path_direction
                 observed_direction=(self.cue_direction if
                     kind=="BEND" and (self.cue_direction==1 or self.s_left_seen) else 0)
-                plan=self._s_planner.plan(track.centerline,self._steer,direction,
-                                         left=predicted_l,right=predicted_r,
-                                         observed_direction=observed_direction)
+                kwargs=dict(left=predicted_l,right=predicted_r,
+                            observed_direction=observed_direction,
+                            preview=(kind=="BEND" and self.cap_pct<=30))
+                plan=self._s_planner.plan(track.centerline,self._steer,direction,**kwargs)
+                if direction==1 and not self.s_right_seen and kind=="BEND":
+                    opposite=(plan is not None and plan.steering<-.08
+                              and self.s_left_seen and self.cue_direction!=1)
+                    self.s_path_reverse_frames=(min(3,self.s_path_reverse_frames+1)
+                                                if opposite else 0)
+                    # ImageCornerTracker already requires distinct frames
+                    # for its direction. Otherwise require three distinct
+                    # compatible metric fits. Never force a right command.
+                    reverse_ok=(opposite and
+                        (self.cue_direction==-1 or confirmed==-1 or
+                         self.s_path_reverse_frames>=3))
+                    if reverse_ok:
+                        self.s_path_direction=-1
+                    elif plan is not None and plan.steering<0.:
+                        plan=self._s_planner.plan(track.centerline,self._steer,1,
+                            **{**kwargs,"observed_direction":0,"allowed_sign":1})
+                else:
+                    self.s_path_reverse_frames=0
                 if plan is not None:
                     self.s_plan=plan
                     self.s_plan_stamp=stamp
@@ -1519,6 +1543,7 @@ class PriorityRace(FusionController):
         elif stamp>self.s_observed_stamp:
             self.s_observed_stamp=stamp
             self.s_left_frames=self.s_right_frames=0
+            self.s_path_reverse_frames=0
 
         # Completion is not an internal C4/C5 transition. Require a
         # witnessed right leg, a real aligned straight image and fresh
@@ -1596,6 +1621,7 @@ class PriorityRace(FusionController):
             steer=plan.steering
         elif probe is not None:
             steer=probe
+            self.s_path_direction=-1
             mode="PRIORITY_S_OPENING_PROBE"
         else:
             predicted=min(predicted_l,predicted_r)
@@ -1784,7 +1810,10 @@ class PriorityRace(FusionController):
         self.requested=steer
         dbg.mode=mode
         dbg.target_pwm=min(self.cap_pct,pct)/100.
-        self._steer+=_clamp(steer-self._steer,-self.tune.steer_rate*dt,self.tune.steer_rate*dt)
+        rate=self.tune.steer_rate
+        if mode=="PRIORITY_S_CURVE" and self.cap_pct<=30:
+            rate=max(rate,12.)
+        self._steer+=_clamp(steer-self._steer,-rate*dt,rate*dt)
         # Immediate hard stop lives in _stop/supervisor; ordinary targets
         # retain the previous acceleration and deceleration limits.
         self._pwm+=_clamp(dbg.target_pwm-self._pwm,
