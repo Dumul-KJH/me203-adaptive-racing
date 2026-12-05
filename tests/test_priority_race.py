@@ -1382,6 +1382,7 @@ class PriorityRaceTests(unittest.TestCase):
     def test_c4_camera_feedforward_fallback_rejects_invalid_paths(self):
         for path,kind,d in (
                 (((.20,.03),(.35,.12)), "BEND",0),
+                (((.55,.01),(.58,.03),(.65,.12)), "BEND",0),
                 (((.20,.03),(.35,.12),(.50,.20)), "OPENING",0),
                 (((.20,-.03),(.35,-.12),(.50,-.20)), "BEND",0),
                 (((.20,.03),(.35,.12),(.50,.20)), "BEND",-1)):
