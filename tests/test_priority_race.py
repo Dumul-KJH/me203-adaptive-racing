@@ -16,11 +16,11 @@ class PriorityRaceTests(unittest.TestCase):
                        turn_start_m=.80)
         self.c=PriorityRace(FusionParams(),100,self.t)
         self.now=1.
-    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False,row=0.,ls=0,rs=0):
+    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False,row=0.,ls=0,rs=0,curvature=None):
         self.now+=.1
         s=lambda x:RangeSample(self.now,RangeStatus.INVALID) if x is None else RangeSample(self.now,RangeStatus.OK,x)
         v=with_image_cue(TrackState(self.now,True,centerline=((.2,0.),),
-                                    confidence=.8),ImageCue(d,bilateral,left_span=ls,right_span=rs,center_row=row))
+                                    confidence=.8,curvature_inv_m=curvature),ImageCue(d,bilateral,left_span=ls,right_span=rs,center_row=row))
         out=self.c.step(SensorData(s(l),s(f),s(r)),v,self.now)
         self.c.last_moving=out.motor_pwm>0
         return out
@@ -341,6 +341,43 @@ class PriorityRaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(self.t,priority_control=False,camera_corner_control=True,
                     race_line_offset_m=.06).validate()
+
+    def start_row_return_trial(self):
+        self.enable_progressive(immediate=True)
+        self.c.tune=replace(self.c.tune,camera_turn_row_px=65.)
+        self.arm()
+        self.tick(d=1,row=65.)
+        self.tick(d=1,row=65.)
+        self.assertEqual(self.c.phase,"TURN")
+        self.tick(row=79.,curvature=1.5)
+        self.c.turn_yaw=math.radians(73.)
+        for _ in range(3):
+            self.tick(row=79.,curvature=.2)
+
+    def test_ridge_return_without_bilateral_or_opening(self):
+        self.start_row_return_trial()
+        for _ in range(3):
+            self.tick(l=.175,r=.15,row=66.,curvature=.2,rs=18)
+        self.assertEqual(self.c.phase,"RECOVER")
+        self.assertEqual(self.c.exit_evidence,"ridge_return")
+        self.assertFalse(self.c.opening_seen)
+        for _ in range(3):
+            self.tick(l=.175,r=.15,row=66.,curvature=.2,rs=18)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+
+    def test_ridge_return_rejects_yaw_only_and_high_curvature(self):
+        self.start_row_return_trial()
+        for _ in range(4):
+            self.tick(row=66.,curvature=1.5)
+        self.assertEqual(self.c.phase,"TURN")
+        for _ in range(3):
+            self.tick(row=79.,curvature=.2)
+        self.assertEqual(self.c.phase,"TURN")
+        self.c.turn_yaw=math.radians(45.)
+        for _ in range(3):
+            self.tick(row=66.,curvature=.2)
+        self.assertEqual(self.c.phase,"TURN")
 
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)

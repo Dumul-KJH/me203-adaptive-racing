@@ -335,6 +335,8 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     exit_evidence=self.inner.exit_evidence,exit_count=self.inner.exit_count,
                     turn_yaw_est_rad=self.inner.turn_yaw,straight_frames=self.inner.straight_frames,
                     turn_progress_peak_rad=self.inner.turn_progress_peak,
+                    turn_row_peak_px=self.inner.turn_row_peak,
+                    ridge_exit_frames=self.inner.ridge_exit_frames,
                     turn_feedforward_rad=self.inner.turn_feedforward,
                     turn_feedback_rad=self.inner.turn_feedback,
                     camera_row_px=self.inner.camera_row,

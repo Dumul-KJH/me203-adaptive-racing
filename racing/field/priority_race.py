@@ -104,6 +104,9 @@ class PriorityRace(FusionController):
         self.opening_seen=False
         self.turn_yaw=0.
         self.turn_progress_peak=0.
+        self.turn_row_peak=0.
+        self.ridge_exit_frames=0
+        self.ridge_exit_stamp=-math.inf
         self.turn_feedforward=0.
         self.turn_feedback=0.
         self.turn_pair=None
@@ -159,6 +162,7 @@ class PriorityRace(FusionController):
             self.exit_pair=None
             self.straight_frames=0
             self.straight_frame=None
+            self.ridge_exit_frames=0
             if not dry:
                 self._pwm=0.
 
@@ -214,6 +218,9 @@ class PriorityRace(FusionController):
         self.opening_seen=source=="ultrasonic"
         self.turn_yaw=0.
         self.turn_progress_peak=0.
+        self.turn_row_peak=0.
+        self.ridge_exit_frames=0
+        self.ridge_exit_stamp=-math.inf
         self.turn_feedforward=self.turn_feedback=0.
         self.turn_pair=self.turn_error=None
         self.turn_error_rate=0.
@@ -513,7 +520,37 @@ class PriorityRace(FusionController):
             # Never use elapsed time or estimated rotation alone.
             image_exit=(self.source=="camera" and self.turn_yaw>=.95
                         and self.straight_frames>=2)
-            evidence="opening" if self.opening_seen else "image_yaw" if image_exit else ""
+            # A single-wall view may remain valid after a corner. For
+            # row-gated camera entry, use a retreat of the observed ridge,
+            # low curvature, signed progress and *both* fresh normal side
+            # ranges together. Neither a lone opening echo nor yaw alone
+            # can complete a turn. Thresholds are experimental.
+            ridge_mode=(t.progressive_turn and t.camera_turn_row_px>0
+                        and self.source=="camera" and self.corner not in (4,5))
+            if ridge_mode and dbg.camera_ok and track.captured_at_s>=self.turn_at:
+                self.turn_row_peak=max(self.turn_row_peak,self.camera_row)
+            ridge_shape=(ridge_mode and corridor and min(left_now,right_now,l,r)>=near+.02
+                         and self.turn_yaw>=math.radians(max(70.,t.turn_release_deg))
+                         and dbg.camera_ok and track.captured_at_s>=self.turn_at
+                         and not cue.direction and self.camera_row>0
+                         and self.turn_row_peak-self.camera_row>=8.
+                         and track.curvature_inv_m is not None
+                         and abs(track.curvature_inv_m)<=.6)
+            if not ridge_shape:
+                self.ridge_exit_frames=0
+            elif track.captured_at_s>self.ridge_exit_stamp:
+                self.ridge_exit_frames+=1
+                self.ridge_exit_stamp=track.captured_at_s
+            ridge_exit=self.ridge_exit_frames>=3
+            # Preserve qualified evidence during straight recovery, but
+            # still require fresh normal corridor pairs and neutral camera
+            # on every counted pair. Bad echoes stop rather than re-turn.
+            ridge_recover=(ridge_mode and self.phase=="RECOVER"
+                           and self.exit_evidence=="ridge_return"
+                           and corridor and dbg.camera_ok and not cue.direction
+                           and self.camera_row>0)
+            evidence=("opening" if self.opening_seen else "image_yaw" if image_exit
+                      else "ridge_return" if ridge_exit or ridge_recover else "")
             if t.progressive_turn:
                 self.turn_progress_peak=max(self.turn_progress_peak,self.turn_yaw)
             # A widened-then-normal corridor alone can occur too early.
@@ -549,8 +586,17 @@ class PriorityRace(FusionController):
                 # C4->C5 connector does not get an outside bias.
                 if t.progressive_turn and not corridor:
                     return self._stop(dbg,"PRIORITY_EXIT_UNCERTAIN")
+                # A row-return exit starts centering gently, not chasing
+                # the full outside bias before the corner is confirmed.
                 steer=self._line_steer(l,r,pair,near,maximum,
-                                      offset=0. if self.corner==4 else t.race_line_offset_m)
+                                      offset=0. if self.corner==4 or self.exit_evidence=="ridge_return" else t.race_line_offset_m)
+                if self.exit_evidence=="ridge_return":
+                    if raw_r.fresh(now,.15) and raw_r.distance_m<=near+.02:
+                        steer=max(0.,steer)
+                        self._steer=max(0.,self._steer)
+                    if raw_l.fresh(now,.15) and raw_l.distance_m<=near+.02:
+                        steer=min(0.,steer)
+                        self._steer=min(0.,self._steer)
                 pct=t.approach_pct if exit_ok else t.fallback_pct
                 return self._emit(dbg,steer,pct,"PRIORITY_EXIT_RECOVER",dt)
             else:
