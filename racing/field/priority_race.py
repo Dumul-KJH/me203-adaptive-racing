@@ -1102,12 +1102,38 @@ class PriorityRace(FusionController):
                             "PRIORITY_TIMED_ALIGN" if timed else "PRIORITY_EXIT_CHECK",dt)
                     frac=progressive_fraction(self.turn_progress_peak,t.turn_initial_frac,
                            t.turn_full_frac,t.turn_rise_deg,t.turn_release_deg,t.turn_target_deg)
+                    # On C4 in the measured exam profile, use a genuine
+                    # compatible observed bend instead of the yaw-based
+                    # feedforward. Keep the original progressive fallback
+                    # and sonar trim; never invent a path or reverse here.
+                    s_camera_path=(self.corner==4 and d==1 and uniform_near
+                                   and t.path_turn and self.cap_pct<=30
+                                   and path_kind=="BEND" and dbg.camera_ok
+                                   and self.cue_direction in (0,d)
+                                   and track.captured_at_s>=self.turn_at
+                                   and 0<=now-track.captured_at_s<=.15
+                                   and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                                   and f.fresh(now,.15) and front is not None
+                                   and front>stop+.05)
+                    if s_camera_path:
+                        path=self._observed_path_steer(track)
+                        if path is not None and d*path<=0.:
+                            path=self._observed_path_steer(track,d)
+                        if path is not None and d*path>0.:
+                            frac=_clamp(d*path/maximum,0.,1.)
                     # Clearance feedback is not a centerline estimate in a bend.
                     # Differentiate only distinct paired echoes with both sides.
                     trim=self._turn_clearance_feedback(inner,outer,pair)
                     self.turn_feedforward=d*maximum*frac
                     self.turn_feedback=d*maximum*trim
                     steer=d*maximum*_clamp(frac+trim,0.,1.)
+                    if s_camera_path:
+                        # Even a valid image must not steer into the inner
+                        # soft clearance band. Existing raw guards and the
+                        # independent supervisor still outrank this branch.
+                        if raw_l.distance_m<=near+.02:
+                            steer=min(0.,steer)
+                            self._steer=min(0.,self._steer)
                 else:
                     frac=t.turn_initial_frac+(t.turn_full_frac-t.turn_initial_frac)*min(1.,elapsed/t.turn_ramp_s)
                     trim=_clamp((.12-outer)*2.,0.,.12)
