@@ -28,7 +28,9 @@ class EchoMedian:
 
 
 class PriorityRace(FusionController):
-    def __init__(self,params,cap_pct,tuning):
+    def __init__(self,params,cap_pct,tuning,rows=None):
+        from racing.field.target_race import DutyCurve
+        self.curve=DutyCurve(rows,cap_pct) if rows is not None else None
         self.tune=tuning.validate()
         self.cap_pct=cap_pct
         if self.tune.turn_start_m<=params.speed.front_stop_m+.05:
@@ -52,6 +54,11 @@ class PriorityRace(FusionController):
         self.open_count=0
         self.turn_at=None
         self.opening_seen=False
+        self.turn_yaw=0.
+        self._mapped_previous=None
+        self.straight_frames=0
+        self.straight_frame=None
+        self.exit_evidence=""
         self.exit_count=0
         self.exit_pair=None
         self.start_count=0
@@ -74,14 +81,26 @@ class PriorityRace(FusionController):
         return DIRECTIONS[self.corner-1] if self.corner else 0
 
     def mapped(self,now,duty,wheel):
-        # No speed integration or dead reckoning in this experiment.
-        pass
+        # Command-derived turn amount only, NOT measured yaw or localization.
+        # Integrate the PREVIOUS mapped command, including zero duty and
+        # signed recovery steering. Dry runs have no mapped observer.
+        previous=self._mapped_previous
+        if self.curve is not None and self.turn_at is not None and previous is not None:
+            at,pwm,angle=previous
+            dt=now-max(at,self.turn_at)
+            if 0<dt<=.15 and pwm>0 and angle is not None:
+                self.turn_yaw+=self._turn_dir*self.curve.speed(pwm)*math.tan(angle)*dt/self.p.vehicle.wheelbase_m
+        self._mapped_previous=(now,duty,wheel)
 
     def observe_supervised(self,command,dbg,now,dry):
         self.last_moving=not dry and command.motor_pwm>0
         if not self.last_moving:
             self.exit_count=0
             self.exit_pair=None
+            self.straight_frames=0
+            self.straight_frame=None
+            if not dry:
+                self._pwm=0.
 
     def _normal(self,l,r):
         if l is None or r is None:
@@ -118,6 +137,10 @@ class PriorityRace(FusionController):
         self._turn_dir=d
         self.turn_at=now
         self.opening_seen=source=="ultrasonic"
+        self.turn_yaw=0.
+        self.straight_frames=0
+        self.straight_frame=None
+        self.exit_evidence=""
         self.exit_count=0
         self.exit_pair=None
         self.last_pair=self.last_error=None
@@ -136,6 +159,9 @@ class PriorityRace(FusionController):
         self.source=""
         self.turn_at=None
         self.opening_seen=False
+        self.turn_yaw=0.
+        self.straight_frames=0
+        self.straight_frame=None
         self.exit_count=0
         self.exit_pair=None
         self.last_pair=self.last_error=None
@@ -203,6 +229,27 @@ class PriorityRace(FusionController):
         right_now=r_sample.distance_m if dbg.right_ok else None
         left_near=left_now is not None and left_now<=near
         right_near=right_now is not None and right_now<=near
+        # Observe distinct real opening echoes even while the near-wall
+        # guard owns steering. Median filtering can hide a short opening.
+        # The raw independent supervisor remains unchanged.
+        observed_opening=self._opening(left_now,right_now)
+        if observed_opening:
+            stamp=l_sample.captured_at_s if observed_opening>0 else r_sample.captured_at_s
+            if observed_opening!=self.open_dir:
+                self.open_dir,self.open_count,self.open_stamp=observed_opening,0,-math.inf
+            if stamp>self.open_stamp:
+                self.open_count+=1
+                self.open_stamp=stamp
+        else:
+            self.open_dir=self.open_count=0
+            self.open_stamp=-math.inf
+        confirmed=self.open_dir if self.open_count>=2 else 0
+        if self.turn_at is not None:
+            if confirmed==self._turn_dir:
+                self.opening_seen=True
+            if now-self.turn_at>t.turn_max_s:
+                self.failed=True
+                return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
         if left_near and right_near:
             return self._stop(dbg,"PRIORITY_BOTH_NEAR")
         if left_near or right_near:
@@ -220,21 +267,7 @@ class PriorityRace(FusionController):
         if l is None and r is None:
             return self._stop(dbg,"NO_GUIDANCE")
 
-        # Distinct ultrasonic opening evidence is a fallback, not the
-        # normal trigger. The supervisor still validates sonar-only turns.
-        if opening:
-            stamp=l_sample.captured_at_s if opening>0 else r_sample.captured_at_s
-            if opening!=self.open_dir:
-                self.open_dir,self.open_count,self.open_stamp=opening,0,-math.inf
-            if stamp>self.open_stamp:
-                self.open_count+=1
-                self.open_stamp=stamp
-        else:
-            self.open_dir=self.open_count=0
-            self.open_stamp=-math.inf
-        confirmed=self.open_dir if self.open_count>=2 else 0
-
-        if self.phase!="TURN":
+        if self.phase not in ("TURN","RECOVER"):
             # Camera determines direction; only a distinct matching frame
             # may arm/refresh it. One contradictory frame does not cancel
             # the short-lived known-direction hypothesis.
@@ -246,7 +279,7 @@ class PriorityRace(FusionController):
                 self.cue_stamp=track.captured_at_s
                 self.cue_at=track.captured_at_s
                 self.armed_direction=self.expected
-            if now-self.cue_at>t.turn_cue_hold_s:
+            if self.armed_direction and now-self.cue_at>t.turn_cue_hold_s:
                 self._clear_approach()
                 # Preserve this tick's independently confirmed fallback.
             if self.armed_direction:
@@ -262,11 +295,11 @@ class PriorityRace(FusionController):
                     self._begin(self.armed_direction,"camera",now)
             else:
                 self.phase="STRAIGHT"
-            if self.phase!="TURN" and confirmed and front is not None and front>stop+.05:
+            if self.phase not in ("TURN","RECOVER") and confirmed and front is not None and front>stop+.05:
                 self._begin(confirmed,"ultrasonic",now)
 
         # P3: one committed turn, no per-frame fight for authority.
-        if self.phase=="TURN":
+        if self.phase in ("TURN","RECOVER"):
             d=self._turn_dir
             elapsed=now-self.turn_at
             if elapsed>t.turn_max_s:
@@ -285,17 +318,47 @@ class PriorityRace(FusionController):
             inner=l if d>0 else r
             if outer is None:
                 return self._stop(dbg,"NO_GUIDANCE")
-            exit_ok=(self.last_moving and self.opening_seen and elapsed>=.35
-                     and normal and min(l,r)>=.10 and abs(l-r)<=.10
-                     and not opening and front is not None and front>=stop+.15)
+            # A normal corridor may be off-centre. It must not require
+            # centring before the controller is allowed to steer straight.
+            corridor=(normal and self._normal(left_now,right_now)
+                      and min(l,r)>near and not opening and not observed_opening
+                      and front is not None and front>=stop+.15)
+            bilateral=(dbg.camera_ok and cue.bilateral and not cue.direction
+                       and track.captured_at_s>=self.turn_at)
+            if bilateral and corridor:
+                if self.straight_frame is None or track.captured_at_s>self.straight_frame:
+                    self.straight_frames+=1
+                    self.straight_frame=track.captured_at_s
+            else:
+                self.straight_frames=0
+                self.straight_frame=None
+            # Secondary evidence only: camera-led turn with estimated
+            # signed rotation >= 0.95 rad and two fresh straight cues.
+            # Never use elapsed time or estimated rotation alone.
+            image_exit=(self.source=="camera" and self.turn_yaw>=.95
+                        and self.straight_frames>=2)
+            evidence="opening" if self.opening_seen else "image_yaw" if image_exit else ""
+            exit_ok=(self.last_moving and elapsed>=.35 and corridor and bool(evidence))
             if not exit_ok:
                 self.exit_count=0
                 self.exit_pair=None
-            elif self._pair_new(pair,self.exit_pair):
-                self.exit_count+=1
-                self.exit_pair=pair
+                self.phase="TURN"
+                self.exit_evidence=""
+            else:
+                self.phase="RECOVER"
+                self.exit_evidence=evidence
+                if self._pair_new(pair,self.exit_pair):
+                    self.exit_count+=1
+                    self.exit_pair=pair
             if self.exit_count>=t.turn_exit_pairs:
                 self._finish()
+            elif self.phase=="RECOVER":
+                # Restore the straight-line objective while collecting exit
+                # pairs, rather than holding full lock during confirmation.
+                # C4->C5 connector does not get an outside bias.
+                steer=self._line_steer(l,r,pair,near,maximum,
+                                      offset=0. if self.corner==4 else t.race_line_offset_m)
+                return self._emit(dbg,steer,t.approach_pct,"PRIORITY_EXIT_RECOVER",dt)
             else:
                 frac=t.turn_initial_frac+(t.turn_full_frac-t.turn_initial_frac)*min(1.,elapsed/t.turn_ramp_s)
                 # Same profile throughout the turn; side feedback only
@@ -316,20 +379,8 @@ class PriorityRace(FusionController):
         # derivative only on a distinct complete pair; never differentiate
         # jumps between one-wall and two-wall geometry.
         if normal:
-            target=min(t.race_line_offset_m,max(0.,(l+r)/2-(near+.03)))
-            self.target_offset=0. if self.corner==5 else target
-            error=(l-r)/2-self.target_offset
-            if self._pair_new(pair,self.last_pair):
-                if self.last_pair is not None and self.last_error is not None:
-                    interval=max(pair)-max(self.last_pair)
-                    if 0<interval<=.30:
-                        self.last_rate=.5*self.last_rate+.5*_clamp((error-self.last_error)/interval,-.5,.5)
-                    else:
-                        self.last_rate=0.
-                self.last_pair,self.last_error=pair,error
-            steer=_clamp(t.center_kp*error+t.center_kd*self.last_rate,
-                         -maximum*t.priority_straight_steer_frac,
-                          maximum*t.priority_straight_steer_frac)
+            steer=self._line_steer(l,r,pair,near,maximum,
+                                  offset=0. if self.corner==5 else t.race_line_offset_m)
             pct=t.straight_pct
             if front is None or front<=stop+.10:
                 pct=min(pct,t.fallback_pct)
@@ -344,6 +395,22 @@ class PriorityRace(FusionController):
         else:
             steer=maximum*.25 if r<.12 else 0.
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
+
+    def _line_steer(self,l,r,pair,near,maximum,offset):
+        t=self.tune
+        self.target_offset=min(offset,max(0.,(l+r)/2-(near+.03)))
+        error=(l-r)/2-self.target_offset
+        if self._pair_new(pair,self.last_pair):
+            if self.last_pair is not None and self.last_error is not None:
+                interval=max(pair)-max(self.last_pair)
+                if 0<interval<=.30:
+                    self.last_rate=.5*self.last_rate+.5*_clamp((error-self.last_error)/interval,-.5,.5)
+                else:
+                    self.last_rate=0.
+            self.last_pair,self.last_error=pair,error
+        return _clamp(t.center_kp*error+t.center_kd*self.last_rate,
+                      -maximum*t.priority_straight_steer_frac,
+                      maximum*t.priority_straight_steer_frac)
 
     def _emit(self,dbg,steer,pct,mode,dt):
         self.requested=steer

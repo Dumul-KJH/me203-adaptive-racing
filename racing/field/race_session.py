@@ -257,7 +257,7 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                 tuning = load_tuning(os.environ["ME203_TARGET_TUNE_FILE"])
                 if tuning.priority_control:
                     from racing.field.priority_race import PriorityRace
-                    inner=PriorityRace(resolved.fusion,resolved.hw.max_duty,tuning)
+                    inner=PriorityRace(resolved.fusion,resolved.hw.max_duty,tuning,resolved.speed_table)
                 else:
                     inner = TunedTargetRace(resolved.fusion, resolved.speed_table, resolved.hw.max_duty, tuning)
                 rec.event("target_tuning", asdict(tuning))
@@ -332,6 +332,8 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     front_m=self.inner.front_m,side_left_m=self.inner.left_m,
                     side_right_m=self.inner.right_m,target_offset_m=self.inner.target_offset,
                     requested_rad=self.inner.requested,opening_seen=self.inner.opening_seen,
+                    exit_evidence=self.inner.exit_evidence,exit_count=self.inner.exit_count,
+                    turn_yaw_est_rad=self.inner.turn_yaw,straight_frames=self.inner.straight_frames,
                     mode=self.debug.mode,motor_pwm=command.motor_pwm,
                     steering_rad=command.steering_rad))
                 return command

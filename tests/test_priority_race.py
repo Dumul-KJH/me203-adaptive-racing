@@ -15,11 +15,11 @@ class PriorityRaceTests(unittest.TestCase):
                        turn_start_m=.80)
         self.c=PriorityRace(FusionParams(),100,self.t)
         self.now=1.
-    def tick(self,l=.15,r=.15,f=.9,d=0):
+    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False):
         self.now+=.1
         s=lambda x:RangeSample(self.now,RangeStatus.OK,x)
         v=with_image_cue(TrackState(self.now,True,centerline=((.2,0.),),
-                                    confidence=.8),ImageCue(d))
+                                    confidence=.8),ImageCue(d,bilateral))
         out=self.c.step(SensorData(s(l),s(f),s(r)),v,self.now)
         self.c.last_moving=out.motor_pwm>0
         return out
@@ -80,6 +80,44 @@ class PriorityRaceTests(unittest.TestCase):
         for _ in range(6): self.tick(l=.15,r=.15,f=.85)
         self.assertEqual(self.c.corner,3)
         self.assertEqual(self.c.phase,"STRAIGHT")
+    def test_off_center_exit_restores_right_target(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        for _ in range(4): self.tick(l=.35,r=.13,f=.85)
+        self.assertTrue(self.c.opening_seen)
+        for _ in range(3): self.tick(l=.095,r=.211,f=.85)
+        self.assertEqual(self.c.phase,"RECOVER")
+        self.assertGreater(self.c.target_offset,0.)
+        self.assertLess(self.c.requested,0.)
+        for _ in range(4): self.tick(l=.095,r=.211,f=.85)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertLess(self.c.requested,0.)
+
+    def test_image_exit_needs_rotation_and_fresh_bilateral(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        for _ in range(6): self.tick(l=.095,r=.211,f=.85,bilateral=True)
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.phase,"TURN")
+        self.c.turn_yaw=1.1
+        for _ in range(3): self.tick(l=.095,r=.211,f=.85)
+        self.assertEqual(self.c.phase,"TURN")
+        for _ in range(5): self.tick(l=.095,r=.211,f=.85,bilateral=True)
+        self.assertEqual(self.c.corner,3)
+
+    def test_near_guard_records_opening_and_keeps_authority(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        for _ in range(4): self.tick(l=.35,r=.07,f=.85)
+        self.assertTrue(self.c.opening_seen)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_NEAR_RIGHT")
+        self.assertEqual(self.c.corner,2)
+        self.assertGreater(self.c.requested,0.)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
