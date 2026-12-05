@@ -312,7 +312,16 @@ class PriorityRace(FusionController):
         path_mode=t.path_turn and self.corner in (1,2,3,6)
         row_gate=t.camera_turn_row_px>0 and not path_mode
         path_kind=getattr(track,"perception_mode","")
-        self.path_steer_rad=(self._observed_path_steer(track) if path_mode and dbg.camera_ok else None)
+        # A known ordinary corner constrains camera bend candidates.
+        # Keep straight observations, S connector and high-cap trials unchanged.
+        path_direction=(self._turn_dir or self.expected) if path_mode and self.cap_pct<=30 else 0
+        raw_path_steer=(self._observed_path_steer(track) if path_mode and dbg.camera_ok else None)
+        self.path_steer_rad=raw_path_steer
+        path_direction_rejected=(path_kind=="BEND" and path_direction
+                                 and raw_path_steer is not None
+                                 and path_direction*raw_path_steer<0.)
+        if path_direction_rejected:
+            self.path_steer_rad=self._observed_path_steer(track,path_direction)
         dbg.camera_corner=bool(self.cue_direction)
         pair=(l_sample.captured_at_s,r_sample.captured_at_s)
         normal=self._normal(l,r)
@@ -400,8 +409,10 @@ class PriorityRace(FusionController):
                 # turning past the deadline or infer a measured pose.
                 eligible=(path_mode and self.cap_pct<=30
                           and (self.path_strong_bend or self.opening_seen))
-                weak_path=(self.path_steer_rad is None
-                           or abs(self.path_steer_rad)<=.10)
+                # Rejecting a contradictory path is not exit evidence.
+                weak_path=(not (path_direction_rejected and self.path_steer_rad is None)
+                           and (self.path_steer_rad is None
+                                or abs(self.path_steer_rad)<=.10))
                 corridor=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
                           and f.fresh(now,.15) and front is not None
                           and front>stop+.10 and normal and not opening
@@ -887,13 +898,16 @@ class PriorityRace(FusionController):
             steer=_clamp(steer,-maximum*.20,maximum*.20)
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
 
-    def _observed_path_steer(self,track):
+    def _observed_path_steer(self,track,direction=0):
         # Same rear-axle Pure Pursuit geometry as FusionController.
         # Only real wall-fit paths, never the OPENING synthetic arc.
         if (getattr(track,"perception_mode","") not in ("BEND","STRAIGHT")
                 or track.confidence<.6):
             return None
-        points=sorted((math.hypot(x,y),x,y) for x,y in track.centerline if x>0)
+        # Direction-constrained retry uses only observed same-side points.
+        # No reflection, invented arc, or relaxation of the point-count gate.
+        points=sorted((math.hypot(x,y),x,y) for x,y in track.centerline
+                      if x>0 and (not direction or direction*y>=0.))
         if len(points)<3 or points[-1][0]<.75*self.tune.lookahead_m:
             return None
         target=self.tune.lookahead_m
