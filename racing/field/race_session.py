@@ -196,7 +196,10 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
         class RawTrialController(controller_cls):
             def step(self, sensors, track, now_s):
                 trial.observe_raw(sensors, now_s)
-                return super().step(sensors, track, now_s)
+                command = super().step(sensors, track, now_s)
+                if trial.intervened and command.motor_pwm <= 0:
+                    trial.stop("supervised_stop_" + (self.debug.stop_reason or self.debug.mode))
+                return command
         controller_cls = RawTrialController
     controller = controller_cls(trial if trial is not None else FusionController(resolved.fusion), resolved.supervisor)
     adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max,
