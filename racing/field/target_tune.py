@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 
 from racing.field.target_race import TargetRace
+from racing.interfaces import ControlCommand, RangeStatus, SensorData
 from racing.field import measurements as M
 
 TUNE_FILE = Path("config/target_tune.local.json")
@@ -148,6 +149,41 @@ class ExitRecovery:
         return self.count>=1
 
 
+class SideEchoCheck:
+    """Confirm a sudden near-wall echo before using it for steering.
+
+    Only the inner target controller sees the previous sample, with its
+    original timestamp. Pending confirmation inhibits motor output.
+    The outer supervisor receives the unchanged raw readings.
+    """
+    def __init__(self):
+        self.last = None
+        self.pending = None
+
+    def update(self, sample, now):
+        if not sample.fresh(now, .15):
+            self.last = self.pending = None
+            return sample, False
+        if self.pending is not None:
+            if sample.captured_at_s == self.pending.captured_at_s:
+                return self.last, True
+            # A genuinely persistent close wall is accepted on the next
+            # distinct echo. A recovered reading is accepted as well.
+            self.pending = None
+            self.last = sample
+            return sample, False
+        old = self.last
+        if (old is not None and old.fresh(now,.15)
+                and sample.captured_at_s > old.captured_at_s
+                and old.distance_m >= .12
+                and .03 <= sample.distance_m <= .08
+                and old.distance_m-sample.distance_m >= .05):
+            self.pending = sample
+            return old, True
+        self.last = sample
+        return sample, False
+
+
 class TunedTargetRace(TargetRace):
     def __init__(self, params, rows, cap_pct, tuning):
         self.tune = tuning.validate()
@@ -172,6 +208,22 @@ class TunedTargetRace(TargetRace):
         self._flow_dir = 0
         self._flow_until = -math.inf
         self._exit = ExitRecovery()
+        self._echo_left = SideEchoCheck()
+        self._echo_right = SideEchoCheck()
+
+    def step(self, sensors, track, now_s):
+        left, lp = self._echo_left.update(sensors.left, now_s)
+        right, rp = self._echo_right.update(sensors.right, now_s)
+        cmd = super().step(SensorData(left, sensors.front, right), track, now_s)
+        if lp or rp:
+            self._pwm = 0.
+            self._fast_count, self._fast_pair, self._fast_last_good = 0, None, None
+            self._flow_dir, self._flow_until = 0, -math.inf
+            self._exit.clear_trend()
+            self.debug.target_pwm = 0.
+            self.debug.mode = "SIDE_ECHO_CHECK"
+            return ControlCommand(0.,cmd.steering_rad)
+        return cmd
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
         steer = super()._ultrasonic_only_steer(now_s, front, left, right, offset, opening, us_steer)

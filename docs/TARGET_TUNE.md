@@ -49,3 +49,7 @@ Set `corner_flow_pct` above 30 (suggested 45) to enable a bounded corner pace an
 ## Exit acceleration
 
 Optional `exit_pct` (default 30, disabled; suggested 60) and `exit_window_s` (default 1.8, range 0.5..2.0 s). TARGET_EXIT permits graduated acceleration during recentering after a recent observed turn, only with fresh distinct side pairs showing recovering outer gap, normal corridor width, non-opposing correction, clear front, and straight-looking camera evidence. Near-wall, contradictory, stale or missing observations do not authorize acceleration. The independent supervisor and steering policy are unchanged. C6 is excluded. Keep existing local entry tuning. Do not change multiple parameters after the first comparison.
+
+## Side echo confirmation
+
+The stationary pre-S log at 3865.153623 / 3865.185693 s contained consecutive opposite-side short echoes (right 0.0747 m, left 0.0687 m), each recovered on the next sample. For the target tuning mode only, a fresh sudden drop from at least 0.12 m by at least 0.05 m to 0.03..0.08 m is checked against the next distinct echo. During confirmation the motor command is zero; previous sample timestamps are retained for steering, and actual contact (<0.03 m) is never filtered. The outer supervisor receives raw measurements, and the dry-run gate is unchanged. Persistent close walls are accepted on the next sample. This is a narrow hypothesis for the observed transient, not general proof of sensor health.

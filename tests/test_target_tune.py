@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from dataclasses import replace
-from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery
+from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck
 from racing.fusion.params import FusionParams
 from racing.field.supervisor import SupervisedController, SupervisorParams
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -13,6 +13,26 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_side_echo_confirmation(self):
+        f=SideEchoCheck()
+        def sample(t,d):
+            return RangeSample(t,RangeStatus.OK,d)
+        normal=sample(1.,.142)
+        short=sample(1.096,.0747)
+        self.assertEqual(f.update(normal,1.003),(normal,False))
+        self.assertEqual(f.update(short,1.1),(normal,True))
+        self.assertEqual(f.update(short,1.13),(normal,True))
+        recovered=sample(1.192,.1423)
+        self.assertEqual(f.update(recovered,1.196),(recovered,False))
+        short2=sample(1.288,.075)
+        self.assertEqual(f.update(short2,1.292),(recovered,True))
+        confirmed=sample(1.384,.070)
+        self.assertEqual(f.update(confirmed,1.388),(confirmed,False))
+        f=SideEchoCheck()
+        f.update(normal,1.003)
+        contact=sample(1.096,.02)
+        self.assertEqual(f.update(contact,1.1),(contact,False))
+
     def test_exit_recovery_requires_new_improving_pairs(self):
         e=ExitRecovery()
         self.assertFalse(e.observe(1.,1,.27,.08,(1.,1.),False,1.8))
