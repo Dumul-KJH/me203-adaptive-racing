@@ -1545,34 +1545,46 @@ class PriorityRace(FusionController):
             self.s_left_frames=self.s_right_frames=0
             self.s_path_reverse_frames=0
 
-        # Completion is not an internal C4/C5 transition. Require a
-        # witnessed right leg, a real aligned straight image and fresh
-        # independent normal corridor pairs. An opening/yaw/time alone
-        # cannot jump the corner counter to C6.
+        # As for the ordinary-corner scene handover, the straight
+        # controller owns centering once the exit scene is observed.
+        # Do not wait for a fitted trajectory, heading alignment, or
+        # simultaneous camera/sonar confirmation counters.
         corridor=(normal and self._normal(left_now,right_now)
                   and self._normal(raw_l.distance_m,raw_r.distance_m)
                   and not opening and not observed_opening and front>stop+.15
                   and min(l,r,raw_l.distance_m,raw_r.distance_m)>.06)
-        aligned=(self.s_right_seen and camera and kind=="STRAIGHT"
-                 and plan is not None and not self.cue_direction and corridor
-                 and track.heading_error_rad is not None and abs(track.heading_error_rad)<=.20
-                 and track.curvature_inv_m is not None and abs(track.curvature_inv_m)<=.25
-                 and abs(plan.steering)<=.15)
-        if aligned and self.last_moving:
-            if self.straight_frame is None or stamp>self.straight_frame:
-                self.straight_frames+=1
-                self.straight_frame=stamp
-            if self.straight_frames>=3 and self._pair_new(pair,self.exit_pair):
-                self.exit_count+=1
-                self.exit_pair=pair
-        else:
-            self.straight_frames=self.exit_count=0
-            self.straight_frame=self.exit_pair=None
-        if self.exit_count>=t.turn_exit_pairs:
+        cue=getattr(track,"image_cue",None)
+        scene_camera=(dbg.camera_ok and cue is not None
+                      and track.confidence>=.6 and 0<=now-stamp<=.15
+                      and stamp>=self.turn_at)
+        # Witness the missing right boundary during the right leg.
+        # The return of both boundaries is visual scene evidence even
+        # if the metric perception label briefly changes to OPENING.
+        if (self.s_right_seen and scene_camera and stamp>self.scene_frame
+                and cue.center_row>0):
+            self.scene_frame=stamp
+            if cue.right_span<=3 and cue.left_span>=7 and not cue.bilateral:
+                self.scene_wall_seen=True
+                self.scene_peak_row=max(self.scene_peak_row,cue.center_row)
+        scene_changed=(scene_camera and self.scene_wall_seen
+                       and cue.center_row>0 and min(cue.left_span,cue.right_span)>=7
+                       and (cue.bilateral or self.scene_peak_row-cue.center_row>=6.)
+                       and kind in ("STRAIGHT","OPENING"))
+        straight_scene=scene_camera and kind=="STRAIGHT"
+        safe_handover=(normal and self._normal(left_now,right_now)
+                       and self._normal(raw_l.distance_m,raw_r.distance_m)
+                       and not opening and not observed_opening
+                       and not self._opening(raw_l.distance_m,raw_r.distance_m)
+                       and front>stop+.10
+                       and min(l,r,raw_l.distance_m,raw_r.distance_m)>.05
+                       and min(predicted_l,predicted_r)>.05)
+        if (self.s_right_seen and not self.cue_direction and safe_handover
+                and (straight_scene or scene_changed)):
             self.corner=5
             self._turn_dir=-1
             self._finish()
-            self.exit_evidence="s_curve_observed_exit"
+            self.exit_evidence=("s_curve_observed_exit" if straight_scene
+                                else "s_curve_scene_change")
             self.cue_stamp=max(self.cue_stamp,stamp)
             self.path_entry_stamp=max(self.path_entry_stamp,stamp)
             self.post_turn_dir=-1
