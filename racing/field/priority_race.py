@@ -384,9 +384,7 @@ class PriorityRace(FusionController):
         if self.turn_at is not None:
             if confirmed==self._turn_dir:
                 self.opening_seen=True
-            due=now-self.turn_at>t.turn_max_s
-            # Preserve the original watchdog outside low-speed path corners.
-            if due and not (path_mode and self.cap_pct<=30):
+            if now-self.turn_at>t.turn_max_s:
                 self.failed=True
                 return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
         # During an active bend, anticipate the inner wall using
@@ -403,40 +401,6 @@ class PriorityRace(FusionController):
                 inner_guard.clear_count=0
                 left_near=self.guard_left.active
                 right_near=self.guard_right.active
-        # Exam handover is a control-mode decision, not proof of pose.
-        # Keep the raw/filtered corridor, freshness and wall safety gates.
-        # Do not demand a symmetric position, exact yaw, a STRAIGHT label
-        # or a separate stationary exit-verification sequence.
-        handover=False
-        if (path_mode and self.cap_pct<=30
-                and self.phase in ("TURN","RECOVER")
-                and self.turn_at is not None):
-            elapsed=now-self.turn_at
-            # The opening is preferred evidence. If it was missed, a
-            # witnessed strong bend and a short dwell avoid immediate
-            # handover on an entry-frame dropout. Time alone never exits.
-            history=(self.opening_seen and elapsed>=.6
-                     or self.path_strong_bend and elapsed>=2.)
-            weak_path=(self.path_steer_rad is None
-                       or path_kind=="STRAIGHT"
-                       or self._turn_dir*self.path_steer_rad<=.10)
-            corridor=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
-                      and f.fresh(now,.15) and front is not None
-                      and front>stop+.10 and normal and not opening
-                      and self._normal(raw_l.distance_m,raw_r.distance_m)
-                      and not self._opening(raw_l.distance_m,raw_r.distance_m)
-                      and min(raw_l.distance_m,raw_r.distance_m)>near
-                      and not left_near and not right_near)
-            handover=history and weak_path and corridor
-            if elapsed>t.turn_max_s and not handover:
-                # Remain stopped; the supervisor's persistent-stop
-                # watchdog still ends a genuinely unresolved turn.
-                if left_near != right_near:
-                    self._steer=(-1 if left_near else 1)*maximum*p.corner.side_near_steer_frac
-                elif left_near and right_near:
-                    self._steer=0.
-                return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
-
         if left_near and right_near:
             self.requested=self._steer=0.
             return self._stop(dbg,"PRIORITY_BOTH_NEAR")
@@ -486,12 +450,7 @@ class PriorityRace(FusionController):
         if self.phase in ("TURN","RECOVER") and (l is None or r is None):
             return self._stop(dbg,"PRIORITY_SIDE_UNKNOWN")
 
-        if handover:
-            self._finish()
-            self.exit_evidence="assumed_corridor"
-            self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
-            self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
-        elif path_mode and self.phase not in ("TURN","RECOVER"):
+        if path_mode and self.phase not in ("TURN","RECOVER"):
             # An observed bend, not a ridge pixel or a PWM/yaw estimate,
             # sets the entry point. Expected course direction is a gate,
             # not a substitute for visual path evidence.
@@ -588,9 +547,11 @@ class PriorityRace(FusionController):
                 self.straight_frame=None
                 self.exit_count=0
                 self.exit_pair=None
+                self._steer=0.
                 return self._stop(dbg,"PRIORITY_PATH_UNKNOWN")
             if path_kind=="BEND":
                 if d*steer<-.08:
+                    self._steer=0.
                     self.exit_count=0
                     self.exit_pair=None
                     self.straight_frames=0
