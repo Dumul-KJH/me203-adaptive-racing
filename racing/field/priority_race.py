@@ -135,6 +135,10 @@ class PriorityRace(FusionController):
         self.row_count=0
         self.row_stamp=-math.inf
         self.gate_failure=""
+        self.path_entry_count=0
+        self.path_entry_stamp=-math.inf
+        self.path_steer_rad=None
+        self.path_strong_bend=False
         self.med_left=EchoMedian()
         self.med_right=EchoMedian()
         self.left_m=self.right_m=self.front_m=None
@@ -214,6 +218,7 @@ class PriorityRace(FusionController):
         self.front_stamp=-math.inf
         self.open_dir=self.open_count=0
         self.open_stamp=-math.inf
+        self.path_entry_count=0
 
     def _begin(self,d,source,now):
         self.phase="TURN"
@@ -224,6 +229,7 @@ class PriorityRace(FusionController):
         self.turn_at=now
         self.turn_drive_s=0.
         self._mapped_turn_active=False
+        self.path_strong_bend=False
         self.opening_seen=source=="ultrasonic"
         self.turn_yaw=0.
         self.turn_progress_peak=0.
@@ -293,6 +299,11 @@ class PriorityRace(FusionController):
         dbg.camera_ok=self._camera_ok(track,now) and cue is not None
         self.cue_direction=cue.direction if dbg.camera_ok else 0
         self.camera_row=cue.center_row if dbg.camera_ok else 0.
+        # First rollout: ordinary corners only; preserve S-connector policy.
+        path_mode=t.path_turn and self.corner in (1,2,3,6)
+        row_gate=t.camera_turn_row_px>0 and not path_mode
+        path_kind=getattr(track,"perception_mode","")
+        self.path_steer_rad=(self._observed_path_steer(track) if path_mode and dbg.camera_ok else None)
         dbg.camera_corner=bool(self.cue_direction)
         pair=(l_sample.captured_at_s,r_sample.captured_at_s)
         normal=self._normal(l,r)
@@ -304,7 +315,7 @@ class PriorityRace(FusionController):
         # Track a missed visual gate from distinct fresh raw opening
         # echoes even while SideEchoCheck is withholding a sudden close
         # side reading. The first echo alone can never authorize motion.
-        if self.armed and t.camera_turn_row_px>0 and self.turn_at is None:
+        if self.armed and (row_gate or path_mode) and self.turn_at is None:
             raw_opening=self._opening(
                 raw_l.distance_m if raw_l.fresh(now,.15) else None,
                 raw_r.distance_m if raw_r.fresh(now,.15) else None)
@@ -356,11 +367,11 @@ class PriorityRace(FusionController):
         observed_opening=self._opening(left_now,right_now)
         # Pre-entry row-gate evidence was already updated from fresh
         # raw samples above. Do not overwrite it with a held sample.
-        if t.camera_turn_row_px>0 and self.turn_at is None:
+        if (row_gate or path_mode) and self.turn_at is None:
             confirmed=self.open_dir if self.open_count>=2 else 0
         else:
             confirmed=self._observe_opening(observed_opening,l_sample,r_sample)
-        if t.camera_turn_row_px>0 and self.turn_at is None and confirmed:
+        if (row_gate or path_mode) and self.turn_at is None and confirmed:
             # Never continue straight after a verified opening if the
             # visual entry gate was missed, even when a near guard owns
             # this tick. This is a failed trial, not a late turn.
@@ -401,6 +412,10 @@ class PriorityRace(FusionController):
             # A recovery never counts as corner completion.
             self.exit_count=0
             self.exit_pair=None
+            if path_mode:
+                self.path_entry_count=0
+                self.straight_frames=0
+                self.straight_frame=None
             self.last_pair=self.last_error=None
             self.last_rate=0.
             self.turn_pair=self.turn_error=None
@@ -435,7 +450,29 @@ class PriorityRace(FusionController):
         if self.phase in ("TURN","RECOVER") and (l is None or r is None):
             return self._stop(dbg,"PRIORITY_SIDE_UNKNOWN")
 
-        if self.phase not in ("TURN","RECOVER"):
+        if path_mode and self.phase not in ("TURN","RECOVER"):
+            # An observed bend, not a ridge pixel or a PWM/yaw estimate,
+            # sets the entry point. Expected course direction is a gate,
+            # not a substitute for visual path evidence.
+            direction=self.expected
+            candidate=(self.path_steer_rad is not None and path_kind=="BEND"
+                       and direction*self.path_steer_rad>=t.path_entry_rad
+                       and track.curvature_inv_m is not None
+                       and direction*track.curvature_inv_m>=.6
+                       and self.cue_direction in (0,direction)
+                       and track.captured_at_s>self.cue_stamp)
+            if not candidate:
+                self.path_entry_count=0
+            elif track.captured_at_s>self.path_entry_stamp:
+                self.path_entry_stamp=track.captured_at_s
+                self.path_entry_count+=1
+            self.phase="PREPARE" if candidate else "STRAIGHT"
+            if (candidate and self.path_entry_count>=2
+                    and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                    and f.fresh(now,.15) and min(l,r)>near and front>stop+.05):
+                self._begin(direction,"camera_path",now)
+                self._pwm=min(self._pwm,t.approach_pct/100.)
+        elif self.phase not in ("TURN","RECOVER"):
             # Camera determines direction; only a distinct matching frame
             # may arm/refresh it. One contradictory frame does not cancel
             # the short-lived known-direction hypothesis.
@@ -498,7 +535,87 @@ class PriorityRace(FusionController):
                     return self._stop(dbg,"PRIORITY_CAMERA_GATE_MISSED")
                 self._begin(confirmed,"ultrasonic",now)
 
-        # P3: one committed turn, no per-frame fight for authority.
+        if path_mode and self.phase in ("TURN","RECOVER"):
+            d=self._turn_dir
+            steer=self.path_steer_rad
+            dbg.turn_dir=d
+            dbg.turn_source="camera_path"
+            # No synthetic OPENING arc, guessed full-lock, or timed exit.
+            # Preserve all preceding hard guards and the wall-clock watchdog.
+            if steer is None or not f.fresh(now,.15) or not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15):
+                self.straight_frames=0
+                self.straight_frame=None
+                self.exit_count=0
+                self.exit_pair=None
+                self._steer=0.
+                return self._stop(dbg,"PRIORITY_PATH_UNKNOWN")
+            if path_kind=="BEND":
+                if d*steer<-.08:
+                    self._steer=0.
+                    self.exit_count=0
+                    self.exit_pair=None
+                    self.straight_frames=0
+                    self.straight_frame=None
+                    return self._stop(dbg,"PRIORITY_PATH_OPPOSED")
+                if d*steer>=.22:
+                    self.path_strong_bend=True
+            # Exit is independent of estimated yaw and powered time.
+            # A normal corridor alone is not enough: require a witnessed
+            # bend/opening followed by an observed aligned straight.
+            corridor=(normal and self._normal(left_now,right_now)
+                      and min(l,r,left_now,right_now)>near
+                      and not opening and not observed_opening
+                      and front>stop+.10)
+            aligned=(path_kind=="STRAIGHT" and track.heading_error_rad is not None
+                     and abs(track.heading_error_rad)<=.20
+                     and track.curvature_inv_m is not None and abs(track.curvature_inv_m)<=.25
+                     and not self.cue_direction and corridor
+                     and (self.path_strong_bend or self.opening_seen))
+            if not aligned:
+                self.straight_frames=0
+                self.straight_frame=None
+                self.exit_count=0
+                self.exit_pair=None
+            elif self.straight_frame is None or track.captured_at_s>self.straight_frame:
+                self.straight_frames+=1
+                self.straight_frame=track.captured_at_s
+            if aligned and self.straight_frames>=3 and self.last_moving:
+                self.phase="RECOVER"
+                self.exit_evidence="observed_path"
+                if self._pair_new(pair,self.exit_pair):
+                    self.exit_count+=1
+                    self.exit_pair=pair
+            if self.exit_count>=t.turn_exit_pairs:
+                self._finish()
+                self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
+                self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
+            else:
+                self.phase="RECOVER" if aligned and self.straight_frames>=3 else "TURN"
+                # Signed bounded clearance correction; outer and inner
+                # distances constrain the target without inventing a yaw.
+                self.turn_feedforward=_clamp(steer,-maximum,maximum)
+                self.turn_feedback=0.
+                for away,raw,guard in ((-1,raw_l,self.guard_left),(1,raw_r,self.guard_right)):
+                    if raw.distance_m<=near+.06:
+                        predicted=raw.distance_m-.12*min(guard.closing_mps,.5)
+                        amount=_clamp((near+.04-predicted)/.04,0.,1.)
+                        self.turn_feedback+=away*maximum*.25*amount
+                steer=_clamp(self.turn_feedforward+self.turn_feedback,-maximum,maximum)
+                # Never steer toward a side inside its soft clearance band.
+                if raw_l.distance_m<=near+.02:
+                    steer=min(0.,steer)
+                    self._steer=min(0.,self._steer)
+                if raw_r.distance_m<=near+.02:
+                    steer=max(0.,steer)
+                    self._steer=max(0.,self._steer)
+                dbg.camera_steer=self.turn_feedforward
+                pct=t.curve_pct if path_kind=="BEND" else t.approach_pct
+                if min(left_now,right_now)<near+.04 or front<=stop+.10:
+                    pct=min(pct,t.fallback_pct)
+                return self._emit(dbg,steer,pct,
+                    "PRIORITY_PATH_RECOVER" if self.phase=="RECOVER" else "PRIORITY_PATH_TURN",dt)
+
+        # P3: legacy committed turn (including S connector).
         if self.phase in ("TURN","RECOVER"):
             d=self._turn_dir
             elapsed=now-self.turn_at
@@ -707,6 +824,26 @@ class PriorityRace(FusionController):
             # The existing uncertain-geometry duty limit still applies.
             steer=_clamp(steer,-maximum*.20,maximum*.20)
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
+
+    def _observed_path_steer(self,track):
+        # Same rear-axle Pure Pursuit geometry as FusionController.
+        # Only real wall-fit paths, never the OPENING synthetic arc.
+        if (getattr(track,"perception_mode","") not in ("BEND","STRAIGHT")
+                or track.confidence<.6):
+            return None
+        points=sorted((math.hypot(x,y),x,y) for x,y in track.centerline if x>0)
+        if len(points)<3 or points[-1][0]<.75*self.tune.lookahead_m:
+            return None
+        target=self.tune.lookahead_m
+        r,x,y=points[-1]
+        for i,(r,x,y) in enumerate(points):
+            if r>=target:
+                if i and r>points[i-1][0]:
+                    r0,x0,y0=points[i-1]
+                    f=_clamp((target-r0)/(r-r0),0.,1.)
+                    x,y=x0+f*(x-x0),y0+f*(y-y0)
+                break
+        return math.atan2(2*self.p.vehicle.wheelbase_m*y,x*x+y*y)
 
     def _stable_line_steer(self,l,r,pair,near,maximum,offset,raw_l,raw_r,now):
         # Advisory outside line: reserve 3 cm above the hard near limit.

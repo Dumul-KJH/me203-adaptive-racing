@@ -120,7 +120,7 @@ class CameraLogger:
                         snapshot = calibration_snapshot(self.sonar_snapshot,captured)
                     track = pipeline(captured, snapshot)
                     if self.image_corner and image_cue is not None:
-                        track=with_image_cue(track,image_cue)
+                        track=with_image_cue(track,image_cue,pipeline.perception.debug.mode)
                         self.rec.event("image_corner",dict(
                             captured_at_s=captured,direction=image_cue.direction,
                             bilateral=image_cue.bilateral,left_span=image_cue.left_span,
@@ -338,6 +338,10 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     turn_progress_peak_rad=self.inner.turn_progress_peak,
                     turn_row_peak_px=self.inner.turn_row_peak,
                     ridge_exit_frames=self.inner.ridge_exit_frames,
+                    perception_mode=getattr(track,"perception_mode",""),
+                    path_steer_rad=self.inner.path_steer_rad,
+                    path_entry_count=self.inner.path_entry_count,
+                    path_strong_bend=self.inner.path_strong_bend,
                     turn_feedforward_rad=self.inner.turn_feedforward,
                     turn_feedback_rad=self.inner.turn_feedback,
                     camera_row_px=self.inner.camera_row,

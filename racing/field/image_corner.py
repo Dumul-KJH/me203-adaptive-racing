@@ -18,11 +18,12 @@ class ImageCue:
 @dataclass(frozen=True)
 class ImageTrackState(TrackState):
     image_cue: ImageCue = ImageCue()
+    perception_mode: str = ""
 
 
-def with_image_cue(track, cue):
+def with_image_cue(track, cue, perception_mode=""):
     return ImageTrackState(**{f.name:getattr(track,f.name) for f in fields(TrackState)},
-                           image_cue=cue)
+                           image_cue=cue,perception_mode=perception_mode)
 
 
 class ImageCornerTracker:

@@ -16,11 +16,13 @@ class PriorityRaceTests(unittest.TestCase):
                        turn_start_m=.80)
         self.c=PriorityRace(FusionParams(),100,self.t)
         self.now=1.
-    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False,row=0.,ls=0,rs=0,curvature=None):
+    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False,row=0.,ls=0,rs=0,curvature=None,
+             path=None,kind="",heading=None):
         self.now+=.1
         s=lambda x:RangeSample(self.now,RangeStatus.INVALID) if x is None else RangeSample(self.now,RangeStatus.OK,x)
-        v=with_image_cue(TrackState(self.now,True,centerline=((.2,0.),),
-                                    confidence=.8,curvature_inv_m=curvature),ImageCue(d,bilateral,left_span=ls,right_span=rs,center_row=row))
+        v=with_image_cue(TrackState(self.now,True,centerline=path or ((.2,0.),),
+                                    confidence=.8,curvature_inv_m=curvature,
+                                    heading_error_rad=heading),ImageCue(d,bilateral,left_span=ls,right_span=rs,center_row=row),kind)
         out=self.c.step(SensorData(s(l),s(f),s(r)),v,self.now)
         self.c.last_moving=out.motor_pwm>0
         return out
@@ -472,6 +474,48 @@ class PriorityRaceTests(unittest.TestCase):
         out=self.tick(l=.28,r=.02)
         self.assertEqual(out.motor_pwm,0.)
         self.assertTrue(self.c.guard_right.contact)
+
+    def start_path_trial(self):
+        self.enable_progressive(immediate=True)
+        self.c.tune=replace(self.c.tune,stable_straight=True,path_turn=True,
+                            camera_turn_row_px=65.,turn_drive_s=1.8).validate()
+        self.arm()
+        self.bend=((.20,.04),(.30,.10),(.40,.18))
+        for _ in range(2):
+            self.tick(path=self.bend,kind="BEND",curvature=2.,row=30.)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"camera_path")
+
+    def test_path_turn_no_row_or_timer_dependence(self):
+        self.start_path_trial()
+        self.c.turn_drive_s=2.
+        self.c.turn_yaw=math.pi/2
+        out=self.tick(path=self.bend,kind="BEND",curvature=2.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertGreater(out.steering_rad,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_path_exit_observed_straight_distinct_pairs(self):
+        self.start_path_trial()
+        self.c.path_strong_bend=True
+        for _ in range(7):
+            self.tick(path=((.2,0.),(.35,0.),(.5,0.)),kind="STRAIGHT",curvature=0.,heading=0.)
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+
+    def test_path_unknown_synthetic_arc_stops(self):
+        self.start_path_trial()
+        out=self.tick(path=self.bend,kind="OPENING",curvature=2.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_UNKNOWN")
+        self.assertEqual(self.c.corner,2)
+
+    def test_path_hard_front_stop_unchanged(self):
+        self.start_path_trial()
+        out=self.tick(path=self.bend,kind="BEND",curvature=2.,f=.10)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"FRONT_STOP")
 
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)

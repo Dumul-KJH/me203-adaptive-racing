@@ -70,6 +70,8 @@ class Tuning:
     turn_drive_s: float = 0.
     priority_straight_steer_frac: float = .45
     stable_straight: bool = False
+    path_turn: bool = False
+    path_entry_rad: float = .12
     progressive_turn: bool = False
     camera_immediate_turn: bool = False
     camera_turn_row_px: float = 0.
@@ -108,6 +110,7 @@ class Tuning:
             "turn_exit_pairs": (2,4),
             "turn_max_s": (1.,4.),
             "turn_drive_s": (0.,3.),
+            "path_entry_rad": (.06,.24),
             "priority_straight_steer_frac": (.20,.65),
             "camera_turn_row_px": (0.,239.),
             "turn_rise_deg": (10.,50.),
@@ -138,6 +141,9 @@ class Tuning:
             raise ValueError("progressive_turn requires priority_control")
         if not self.turn_rise_deg<self.turn_release_deg<self.turn_target_deg:
             raise ValueError("require turn_rise_deg < turn_release_deg < turn_target_deg")
+        if type(self.path_turn) is not bool or (self.path_turn and not (
+                self.priority_control and self.stable_straight and self.image_corner)):
+            raise ValueError("path_turn requires priority_control, stable_straight and image_corner")
         if type(self.stable_straight) is not bool or (self.stable_straight and not self.priority_control):
             raise ValueError("stable_straight requires priority_control and a boolean flag")
         if type(self.priority_control) is not bool:
