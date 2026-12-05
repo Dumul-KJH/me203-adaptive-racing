@@ -762,6 +762,61 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_OPPOSED")
 
+    def test_exam_early_corridor_handover_after_path_loss(self):
+        self.exam_timeout_setup(False)
+        # Recorded C2 loss snapshot, with fresh independently renewed pairs.
+        # This exercises controller handover, not a closed-loop replay.
+        for _ in range(5):
+            out=self.tick(l=.2341,r=.0954,f=.7279,
+                          path=((.2,.05),(.3,.10)),kind="BEND")
+            if self.c.corner==3:
+                break
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertGreaterEqual(out.steering_rad,0.)
+        self.assertEqual(self.c.exit_evidence,"assumed_corridor_path_loss")
+
+    def test_exam_early_handover_needs_both_histories(self):
+        self.exam_timeout_setup(False)
+        self.c.opening_seen=False
+        for _ in range(3):
+            self.assertEqual(self.tick(kind="OPENING").motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_early_handover_front_stop_clears_confirmation(self):
+        self.exam_timeout_setup(False)
+        self.tick(kind="OPENING")
+        self.assertIsNotNone(self.c.handover_pair)
+        out=self.tick(kind="OPENING",f=.10)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertIsNone(self.c.handover_pair)
+        self.tick(kind="OPENING")
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_early_handover_rejects_opposite_bend(self):
+        self.exam_timeout_setup(False)
+        for _ in range(3):
+            out=self.tick(path=((.28,-.17),(.32,-.21),(.5,.20)),
+                          kind="BEND",curvature=2.)
+            self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_early_handover_keeps_straight_clearance(self):
+        self.exam_timeout_setup(False)
+        for _ in range(3):
+            self.tick(l=.24,r=.065,kind="OPENING")
+        self.assertEqual(self.c.corner,2)
+        self.assertIsNone(self.c.handover_pair)
+
+    def test_exam_early_handover_does_not_interrupt_valid_bend(self):
+        self.exam_timeout_setup(False)
+        for _ in range(3):
+            out=self.tick(path=self.bend,kind="BEND",curvature=2.)
+            self.assertGreater(out.motor_pwm,0.)
+            self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
+        self.assertEqual(self.c.corner,2)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
