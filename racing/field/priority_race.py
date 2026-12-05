@@ -550,7 +550,11 @@ class PriorityRace(FusionController):
 
     def _line_steer(self,l,r,pair,near,maximum,offset):
         t=self.tune
-        self.target_offset=min(offset,max(0.,(l+r)/2-(near+.03)))
+        # The opt-in 6 cm target trades 2 cm of the former 3 cm
+        # clearance reserve for a wider corner approach. Never reduce
+        # the actual near-wall guard; shrink the target in narrow lanes.
+        reserve=max(.01,.03-max(0.,offset-.04))
+        self.target_offset=min(offset,max(0.,(l+r)/2-(near+reserve)))
         error=(l-r)/2-self.target_offset
         if self._pair_new(pair,self.last_pair):
             if self.last_pair is not None and self.last_error is not None:

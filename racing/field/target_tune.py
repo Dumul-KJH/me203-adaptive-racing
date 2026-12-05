@@ -95,7 +95,7 @@ class Tuning:
             "front_pace_margin_m": (.10,.20),
             "front_flow_margin_m": (.075,.15),
             "c6_recenter_pct": (30,50),
-            "race_line_offset_m": (0,.04),
+            "race_line_offset_m": (0,.06),
             "camera_entry_steer_frac": (0,.45),
             "turn_start_m": (.45,.95),
             "turn_initial_frac": (.10,.75),
@@ -140,6 +140,8 @@ class Tuning:
             raise ValueError("turn sample counts must be integers")
         if 0<self.camera_entry_steer_frac<.15:
             raise ValueError("camera_entry_steer_frac must be 0 (legacy) or .15..45")
+        if self.race_line_offset_m>.04 and not self.priority_control:
+            raise ValueError("offset above 4 cm requires priority_control")
         if (self.race_line_offset_m or self.camera_entry_steer_frac) and not (self.camera_corner_control or self.priority_control):
             raise ValueError("racing line/entry angle requires camera_corner_control")
         if type(self.camera_corner_control) is not bool:

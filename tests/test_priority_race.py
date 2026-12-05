@@ -244,6 +244,18 @@ class PriorityRaceTests(unittest.TestCase):
         self.tick(f=.93,d=1,row=85.)
         self.assertEqual(self.c.phase,"TURN")
 
+    def test_six_cm_offset_and_narrow_corridor_limit(self):
+        self.c=PriorityRace(FusionParams(),100,replace(self.t,race_line_offset_m=.06))
+        self.arm()
+        self.assertAlmostEqual(self.c.target_offset,.06)
+        for _ in range(4): self.tick(l=.13,r=.13)
+        self.assertAlmostEqual(self.c.target_offset,.04)
+
+    def test_offset_above_four_requires_priority(self):
+        with self.assertRaises(ValueError):
+            replace(self.t,priority_control=False,camera_corner_control=True,
+                    race_line_offset_m=.06).validate()
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):

@@ -3,7 +3,7 @@
   "image_corner": true,
   "camera_sonar_fusion": true,
   "course_prior_start": 2,
-  "race_line_offset_m": 0.04,
+  "race_line_offset_m": 0.06,
   "straight_pct": 80,
   "curve_pct": 60,
   "approach_pct": 50,
