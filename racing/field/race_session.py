@@ -153,12 +153,20 @@ class CameraGuidance:
 
 def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float,
              camera_factory: Optional[Callable] = None, echo=print, full_lock_at_max: bool = True,
-             perception=None, strategy_shadow=False) -> dict:
+             perception=None, strategy_shadow=False, first_corner_trial=False) -> dict:
     """Run B's race() once with the supervisor; returns how it ended. Motor 0 on every exit."""
     from racing.fusion import run_course as rc
     from racing.fusion.controller import FusionController
     clock = hardware.clock
     shadow = None
+    trial = None
+    if first_corner_trial:
+        if (dry or strategy_shadow or perception is None or hardware.fake
+                or resolved.profile.name != "slow-08" or resolved.hw.max_duty > 30
+                or not 0 < max_run_s <= 8):
+            raise ValueError("C1 trial requires real camera, slow-08 <=30%, <=8s, no shadow")
+        from racing.field.first_corner_trial import FirstCornerTrial
+        trial = FirstCornerTrial(resolved.fusion, rec)
     if strategy_shadow:
         if perception is None or resolved.profile.name != "slow-08" or resolved.hw.max_duty > 30:
             raise ValueError("strategy shadow requires camera guidance and measured slow-08 <=30%")
@@ -184,9 +192,16 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                 shadow.compare(sensors, track, now_s, baseline)
                 return baseline
         controller_cls = ObservedController
-    controller = controller_cls(FusionController(resolved.fusion), resolved.supervisor)
+    if trial is not None:
+        class RawTrialController(controller_cls):
+            def step(self, sensors, track, now_s):
+                trial.observe_raw(sensors, now_s)
+                return super().step(sensors, track, now_s)
+        controller_cls = RawTrialController
+    controller = controller_cls(trial if trial is not None else FusionController(resolved.fusion), resolved.supervisor)
     adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max,
-                             mapped_observer=shadow.mapped if shadow is not None else None)
+                             mapped_observer=trial.mapped if trial is not None else
+                             shadow.mapped if shadow is not None else None)
     sonar = hardware.sonar if isinstance(hardware.sonar, RecordingSonar) else RecordingSonar(hardware.sonar, rec)
     camera = CameraLogger(camera_factory, rec, clock) if camera_factory is not None else None
     if perception is not None and camera is None:
@@ -231,5 +246,7 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
             end["commands"] = adapter.calls
             if shadow is not None:
                 end["strategy_shadow"] = shadow.summary()
+            if trial is not None:
+                end["first_corner_trial"] = trial.summary()
             rec.event("race_end", end)
     return end
