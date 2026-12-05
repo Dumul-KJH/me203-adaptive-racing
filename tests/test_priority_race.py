@@ -1797,6 +1797,68 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(self.c.corner,4)
 
+    def test_s_preview_tightening_curvature_respects_observed_horizon(self):
+        planner=self.integrated_s_setup()
+        k0,k1=planner.limit*.5,planner.limit
+        old=math.atan(planner.wheelbase*k0)
+        full=planner.preview_steering(k0,k1,old,.65,.22,.12)
+        short=planner.preview_steering(k0,k1,old,.37,.22,.12)
+        self.assertGreater(full,short)
+        self.assertGreater(short,old)
+        self.assertLessEqual(full,planner.maximum)
+        self.assertAlmostEqual(full,math.atan(planner.wheelbase*(.4*k0+.6*k1)))
+        self.assertEqual(planner.preview_steering(k0,k1,old,.20,.22,.12),old)
+        self.assertEqual(planner.preview_steering(k0,k1,old,.65,.08,.22),old)
+        self.assertEqual(planner.preview_steering(k0,-k1,old,.65,.22,.22),old)
+
+    def test_s_recorded_transient_opposite_fit_does_not_reverse(self):
+        self.integrated_s_setup()
+        # Real centreline snapshots: 0609 race, 9.183 and 9.415 s.
+        # The latter fit previously requested -22 degrees with cue=0.
+        left_path=((.409204,-.054143),(.443825,.088569),(.514082,.113170),
+                   (.540502,.203033),(.562012,.264103))
+        wrong_path=((.262197,.021092),(.317239,.089797),(.343674,.135651),
+                    (.352300,-.056637),(.391020,-.311356),(.398699,-.310898))
+        for _ in range(3):
+            self.tick(l=.218174,r=.125691,f=.897406,path=left_path,kind="BEND")
+        self.assertTrue(self.c.s_left_seen)
+        out=self.tick(l=.242247,r=.112060,f=.921543,path=wrong_path,kind="BEND")
+        self.assertGreaterEqual(out.steering_rad,0.)
+        self.assertGreaterEqual(self.c.requested,0.)
+        self.assertEqual(self.c.s_path_direction,1)
+        self.assertFalse(self.c.s_right_seen)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_unconfirmed_reversal_needs_distinct_compatible_frames(self):
+        self.integrated_s_setup()
+        for _ in range(3):
+            self.tick(path=self.s_left,kind="BEND",d=1)
+        self.assertTrue(self.c.s_left_seen)
+        for i in range(3):
+            out=self.tick(path=self.s_right,kind="BEND")
+            if i<2:
+                self.assertGreaterEqual(out.steering_rad,0.)
+                self.assertEqual(self.c.s_path_direction,1)
+        self.assertEqual(self.c.s_path_direction,-1)
+        self.assertLess(self.c.requested,0.)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_preview_command_side_cost_does_not_ignore_close_wall(self):
+        planner=self.integrated_s_setup()
+        self.assertTrue(math.isinf(planner._command_side_cost(planner.maximum,.05,.20)))
+        self.assertEqual(planner._command_side_cost(-planner.maximum,.05,.20),0.)
+
+    def test_s_fast_slew_is_only_normal_integrated_path(self):
+        from racing.fusion.controller import StepDebug
+        self.integrated_s_setup()
+        maximum=self.c.p.vehicle.max_steering_rad
+        self.c._steer=0.
+        out=self.c._emit(StepDebug(),maximum,30,"PRIORITY_S_CURVE",.02)
+        self.assertAlmostEqual(out.steering_rad,min(maximum,.24))
+        self.c._steer=0.
+        out=self.c._emit(StepDebug(),maximum,30,"PRIORITY_PATH_TURN",.02)
+        self.assertAlmostEqual(out.steering_rad,min(maximum,self.c.tune.steer_rate*.02))
+
     def test_s_integrated_timeout_is_stop_not_c6(self):
         self.integrated_s_setup()
         self.c.turn_at=self.now-2*self.c.tune.turn_max_s
