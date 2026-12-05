@@ -1340,6 +1340,112 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.source,"camera_path")
         self.assertGreater(out.motor_pwm,0.)
 
+    def s_camera_reverse_setup(self,cap=30,uniform=.04):
+        self.exam_s_entry_setup(corner=4,cap=cap)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=uniform,
+                            turn_max_s=4.).validate()
+        self.c._begin(1,"camera",self.now-.5)
+        self.c.turn_yaw=math.radians(60.)
+        self.c._steer=.20
+
+    def test_s_reverse_recorded_c4_c5_handoff(self):
+        self.s_camera_reverse_setup()
+        self.c.turn_at=self.now-1.9
+        origin=self.now+.20
+        # 050015_race1, 21.956605..22.119421 s: distinct camera
+        # frames, raw asynchronous sonar samples and command-derived yaw.
+        # Initialize the witnessed C4 turn; not a closed-loop replay.
+        trace=(
+            (0.,.158697,.867338,.169244,-.067881,-.035791,-.003695,-.036983,.847710),
+            (.031882,.142021,.867338,.169244,.028391,-.035791,-.003695,-.005783,.868934),
+            (.064272,.142021,.501826,.169244,.028391,.060470,-.003695,.025752,.891661),
+            (.096403,.142021,.501826,.204557,.028391,.060470,.092554,.058261,.914833),
+            (.128137,.125278,.501826,.204557,.124738,.060470,.092554,.088492,.937609),
+            (.162816,.125278,.879397,.204557,.124738,.156829,.092554,.119944,.960212))
+        for i,(at,l,f,r,lt,ft,rt,ct,yaw) in enumerate(trace):
+            self.now=origin+at
+            self.c.turn_yaw=yaw
+            samples=SensorData(RangeSample(origin+lt,RangeStatus.OK,l),
+                               RangeSample(origin+ft,RangeStatus.OK,f),
+                               RangeSample(origin+rt,RangeStatus.OK,r))
+            # Only the recorded direction cue and confidence are used by
+            # this gate, not any fabricated path or assumed sonar opening.
+            track=with_image_cue(TrackState(origin+ct,True,centerline=(),
+                                            confidence=.6),ImageCue(-1,False),"BEND")
+            out=self.c.step(samples,track,self.now)
+            self.c.last_moving=out.motor_pwm>0
+            self.assertGreater(out.motor_pwm,0.)
+            self.assertEqual(self.c.corner,4 if i<5 else 5)
+            self.assertFalse(self.c.opening_seen)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"camera")
+        self.assertEqual(self.c._turn_dir,-1)
+        self.assertEqual(self.c.turn_yaw,0.)
+        self.assertLess(self.c.requested,0.)
+
+    def test_s_reverse_requires_distinct_camera_frames(self):
+        self.s_camera_reverse_setup()
+        self.now+=.10
+        sample=RangeSample(self.now,RangeStatus.OK,.15)
+        samples=SensorData(sample,RangeSample(self.now,RangeStatus.OK,.9),sample)
+        track=with_image_cue(TrackState(self.now,True,centerline=(),confidence=.6),
+                             ImageCue(-1,False),"BEND")
+        for _ in range(4):
+            self.c.step(samples,track,self.now)
+            self.now+=.02
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.s_reverse_frames,1)
+        self.tick(d=-1,kind="BEND")
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_reverse_requires_consecutive_right_cues(self):
+        self.s_camera_reverse_setup()
+        for d in (-1,-1,0,-1,-1):
+            self.tick(d=d,kind="BEND")
+            self.assertEqual(self.c.corner,4)
+        self.tick(d=-1,kind="BEND")
+        self.assertEqual(self.c.corner,5)
+
+    def test_s_reverse_expires_old_frames(self):
+        self.s_camera_reverse_setup()
+        self.tick(d=-1,kind="BEND")
+        self.tick(d=-1,kind="BEND")
+        self.now+=.20
+        self.tick(d=-1,kind="BEND")
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.s_reverse_frames,1)
+
+    def test_s_reverse_keeps_front_and_wall_safety(self):
+        self.s_camera_reverse_setup()
+        for _ in range(3):
+            out=self.tick(d=-1,kind="BEND",f=.10)
+            self.assertEqual(out.motor_pwm,0.)
+            self.assertEqual(self.c.corner,4)
+        for _ in range(4):
+            out=self.tick(d=-1,kind="BEND",l=.035,r=.27)
+            self.assertEqual(out.motor_pwm,0.)
+            self.assertEqual(self.c.corner,4)
+        self.assertTrue(self.c.guard_left.active)
+
+    def test_s_reverse_retains_original_sonar_handoff(self):
+        self.s_camera_reverse_setup()
+        self.c.opening_seen=True
+        for _ in range(4):
+            out=self.tick(l=.12,r=.735,d=0)
+            if self.c.corner==5:
+                break
+        self.assertEqual(self.c.corner,5)
+        self.assertEqual(self.c.source,"ultrasonic")
+        self.assertTrue(self.c.opening_seen)
+        self.assertLess(self.c.requested,0.)
+
+    def test_s_camera_reverse_not_enabled_at_high_cap(self):
+        self.s_camera_reverse_setup(cap=100,uniform=0.)
+        for _ in range(5):
+            self.tick(d=-1,kind="BEND")
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c._turn_dir,1)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
