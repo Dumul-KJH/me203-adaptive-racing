@@ -1087,36 +1087,44 @@ class PriorityRaceTests(unittest.TestCase):
             self.c.last_moving=out.motor_pwm>0
             self.assertGreater(out.motor_pwm,0.,msg=str(i))
             self.assertGreaterEqual(out.steering_rad,0.,msg=str(i))
-            self.assertEqual(self.c.phase,"EXIT")
-            self.assertEqual(self.c.corner,2)
-        # Do not advance on the first normal-width pair. With genuine
-        # stable central clearance the same committed exit still completes.
+            self.assertIn(self.c.phase,("STRAIGHT","PREPARE"))
+            self.assertEqual(self.c.corner,3)
+            self.assertEqual(self.c.post_turn_dir,1)
+        # Once handover is qualified, the new corner is counted exactly
+        # once. Centering can continue through residual camera flicker.
         for _ in range(8):
             out=self.tick(l=.15,r=.15,kind="OPENING")
-            if self.c.corner==3:
+            if not self.c.post_turn_dir:
                 break
         self.assertEqual(self.c.phase,"STRAIGHT")
         self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.post_turn_dir,0)
         self.assertEqual(self.c.exit_evidence,"assumed_corridor_path_loss")
 
-    def test_uniform_exit_front_stop_does_not_reenter_turn(self):
+    def test_uniform_straight_alignment_front_stop_does_not_reenter_turn(self):
         self.uniform_exam_setup()
         self.tick(l=.24,r=.09,kind="OPENING")
-        self.assertEqual(self.c.phase,"EXIT")
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertEqual(self.c.corner,3)
         out=self.tick(l=.24,r=.09,f=.10,path=self.bend,kind="BEND")
         self.assertEqual(out.motor_pwm,0.)
-        self.assertEqual(self.c.phase,"EXIT")
-        self.assertIsNone(self.c.handover_pair)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertIsNone(self.c.turn_at)
+        self.assertEqual(self.c.corner,3)
 
-    def test_uniform_exit_timeout_never_restarts_turn(self):
+    def test_uniform_straight_alignment_has_no_exit_timeout(self):
         self.uniform_exam_setup()
         self.tick(l=.24,r=.09,kind="OPENING")
-        self.assertEqual(self.c.phase,"EXIT")
-        self.c.exit_flow_at=self.now-self.c.tune.exit_window_s-.1
-        out=self.tick(l=.24,r=.09,path=self.bend,kind="BEND")
-        self.assertEqual(out.motor_pwm,0.)
-        self.assertEqual(self.c.phase,"EXIT")
-        self.assertEqual(self.c.debug.mode,"PRIORITY_EXIT_UNCERTAIN")
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        start=self.now
+        for _ in range(35):
+            out=self.tick(l=.21,r=.09,kind="OPENING")
+            self.assertGreater(out.motor_pwm,0.)
+            self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT_ALIGN")
+            self.assertEqual(self.c.corner,3)
+            self.assertIsNone(self.c.turn_at)
+        self.assertGreater(self.now-start,self.c.tune.exit_window_s)
+        self.assertEqual(self.c.post_turn_dir,1)
 
     def test_uniform_side_clearance_straight_and_s_connector(self):
         for corner in (1,2,3,4,5,6):
@@ -1243,53 +1251,94 @@ class PriorityRaceTests(unittest.TestCase):
                                            curvature_inv_m=k),ImageCue(),kind)
             out=self.c.step(samples,track,self.now)
             self.c.last_moving=out.motor_pwm>0
-            self.assertEqual(self.c.phase,"EXIT")
-            self.assertEqual(self.c.corner,2)
+            self.assertIn(self.c.phase,("STRAIGHT","PREPARE"))
+            self.assertEqual(self.c.corner,3)
+            self.assertEqual(self.c.post_turn_dir,1)
             self.assertGreater(out.motor_pwm,0.)
             self.assertAlmostEqual(self.c.requested,self.c.p.vehicle.max_steering_rad*.65)
             self.assertGreater(out.steering_rad,self.c.p.vehicle.max_steering_rad*.20)
-        self.assertEqual(self.c.exit_count,0)
+        self.assertEqual(self.c.post_turn_count,0)
 
-    def test_uniform_exit_needs_stable_distinct_pairs(self):
+    def test_uniform_straight_alignment_needs_stable_distinct_pairs(self):
         self.uniform_exam_setup()
         self.tick(l=.24,r=.09,kind="OPENING")
-        self.assertEqual(self.c.phase,"EXIT")
+        self.assertEqual(self.c.phase,"STRAIGHT")
         for _ in range(5):
             self.tick(l=.225,r=.075,kind="OPENING")
-        self.assertEqual(self.c.phase,"EXIT")
-        self.assertEqual(self.c.exit_count,0)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.post_turn_count,0)
         for _ in range(9):
             out=self.tick(l=.15,r=.15,kind="OPENING")
-            if self.c.corner==3:
+            if not self.c.post_turn_dir:
                 break
         self.assertEqual(self.c.corner,3)
         self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertEqual(self.c.post_turn_dir,0)
         self.assertGreater(out.motor_pwm,0.)
 
-    def test_uniform_exit_does_not_finish_with_strong_camera_bend(self):
+    def test_uniform_alignment_residual_bend_cannot_double_count_corner(self):
         self.uniform_exam_setup()
         self.tick(l=.24,r=.09,kind="OPENING")
-        self.assertEqual(self.c.phase,"EXIT")
         for _ in range(6):
-            out=self.tick(l=.15,r=.15,path=self.bend,kind="BEND",curvature=2.)
-        self.assertEqual(self.c.phase,"EXIT")
-        self.assertEqual(self.c.corner,2)
-        self.assertEqual(self.c.exit_count,0)
+            out=self.tick(l=.21,r=.09,path=self.bend,kind="BEND",curvature=2.)
+        self.assertIn(self.c.phase,("STRAIGHT","PREPARE"))
+        self.assertEqual(self.c.corner,3)
+        self.assertIsNone(self.c.turn_at)
+        self.assertEqual(self.c.post_turn_dir,1)
+        self.assertGreaterEqual(self.c.path_entry_count,2)
         self.assertGreater(out.steering_rad,self.c.p.vehicle.max_steering_rad*.20)
 
-    def test_uniform_exit_predictive_floor_and_hard_guard_preserved(self):
+    def test_uniform_straight_alignment_predictive_floor_and_hard_guard_preserved(self):
         self.uniform_exam_setup()
         self.tick(l=.24,r=.09,kind="OPENING")
-        self.assertEqual(self.c.phase,"EXIT")
+        self.assertEqual(self.c.phase,"STRAIGHT")
         out=self.tick(l=.24,r=.055,kind="OPENING")
         self.assertEqual(out.motor_pwm,0.)
-        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.corner,3)
         out=self.tick(l=.26,r=.035,kind="OPENING")
         self.assertEqual(out.motor_pwm,0.)
         self.assertTrue(self.c.guard_right.active)
         out=self.tick(l=.27,r=.025,kind="OPENING")
         self.assertEqual(out.motor_pwm,0.)
         self.assertTrue(self.c.guard_right.contact)
+
+    def test_uniform_alignment_releases_on_sonar_despite_camera_flicker(self):
+        self.uniform_exam_setup()
+        self.tick(l=.24,r=.09,kind="OPENING")
+        # 043823_race1 had two successive stable sonar pairs near
+        # L=.182/R=.112, followed by camera BEND/OPENING flicker.
+        # Use recorded clearance and alternating camera labels; this is
+        # a controller regression, not a closed-loop replay.
+        for _ in range(5):
+            out=self.tick(l=.182,r=.112,kind="OPENING")
+            if not self.c.post_turn_dir:
+                break
+        self.assertEqual(self.c.post_turn_dir,0)
+        self.assertEqual(self.c.corner,3)
+        self.assertIsNone(self.c.turn_at)
+        for i in range(6):
+            out=self.tick(l=.165,r=.142,kind="BEND" if i%2 else "OPENING",
+                          path=((.49,.04),(.62,.045)),curvature=1.7)
+            self.assertGreater(out.motor_pwm,0.)
+            self.assertEqual(self.c.corner,3)
+            self.assertEqual(self.c.phase,"STRAIGHT")
+
+    def test_uniform_alignment_next_corner_entry_after_release(self):
+        self.uniform_exam_setup()
+        self.tick(l=.24,r=.09,kind="OPENING")
+        for _ in range(8):
+            self.tick(l=.15,r=.15,kind="OPENING")
+            if not self.c.post_turn_dir:
+                break
+        self.assertEqual(self.c.post_turn_dir,0)
+        self.assertEqual(self.c.corner,3)
+        for _ in range(2):
+            out=self.tick(path=self.bend,kind="BEND",curvature=2.)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.source,"camera_path")
+        self.assertGreater(out.motor_pwm,0.)
 
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
