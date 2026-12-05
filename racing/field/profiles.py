@@ -106,6 +106,8 @@ def resolve(data: dict, name: str = DEFAULT_PROFILE, base_fusion=None, base_hw=N
     res = Resolved(prof)
     target = name.startswith("target-")
     res.speed_table = M.get(data, "motor.speed_table") or []
+    if data.get("target_pilot"):
+        res.notes.append("PILOT: speed/coast rows are post-repair estimates, not measurements")
     fusion = base_fusion or FusionParams()
     hw = base_hw or HardwareParams()
 

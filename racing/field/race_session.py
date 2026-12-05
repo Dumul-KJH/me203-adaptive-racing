@@ -213,7 +213,15 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
     if hybrid:
         if version == "5":
             from racing.field.target_race import TargetRace
-            inner = TargetRace(resolved.fusion, resolved.speed_table, resolved.hw.max_duty)
+            if os.environ.get("ME203_TARGET_TUNE_FILE"):
+                from racing.field.target_tune import TunedTargetRace, load_tuning
+                from dataclasses import asdict
+                tuning = load_tuning(os.environ["ME203_TARGET_TUNE_FILE"])
+                inner = TunedTargetRace(resolved.fusion, resolved.speed_table, resolved.hw.max_duty, tuning)
+                rec.event("target_tuning", asdict(tuning))
+                echo("Target tuning: " + str(asdict(tuning)))
+            else:
+                inner = TargetRace(resolved.fusion, resolved.speed_table, resolved.hw.max_duty)
         elif version == "4":
             from racing.field.side_turn_v4 import SideTurnV4
             inner = SideTurnV4(resolved.fusion, resolved.hw.max_duty / resolved.hw.duty_per_command)

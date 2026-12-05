@@ -1,0 +1,57 @@
+import tempfile
+import unittest
+import json
+from pathlib import Path
+from dataclasses import replace
+from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning
+from racing.fusion.params import FusionParams
+from racing.field.supervisor import SupervisedController, SupervisorParams
+from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
+
+ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
+      dict(duty_pct=100,speed_mps=1.45,coast_stop_m=.25)]
+
+
+class TuneTests(unittest.TestCase):
+    def test_invalid(self):
+        for t in (replace(Tuning(),straight_pct=101),
+                  replace(Tuning(),straight_pairs=1),replace(Tuning(),entry_diff_m=float("nan")),
+                  replace(Tuning(),approach_pct=60)):
+            with self.assertRaises(ValueError):t.validate()
+
+    def test_prepare_keeps_original_and_does_not_claim_measured(self):
+        with tempfile.TemporaryDirectory() as d:
+            b,p,t=[Path(d)/n for n in ("base.json","pilot.json","tune.json")]
+            b.write_text(json.dumps({"schema":"me203-field-measurements/1",
+                "motor":{"speed_table":[{"duty_pct":30}]},
+                "checks":{"stop_distance_measured":True}}))
+            old=b.read_bytes()
+            prepare(b,p,t)
+            data=json.loads(p.read_text())
+            self.assertEqual(b.read_bytes(),old)
+            self.assertFalse(data["checks"]["stop_distance_measured"])
+            self.assertEqual(data["target_pilot"]["previous_speed_table"],[{"duty_pct":30}])
+            self.assertEqual(load_tuning(t),Tuning())
+            p.write_text("keep")
+            prepare(b,p,t)
+            self.assertEqual(p.read_text(),"keep")
+
+    def test_straight_and_loss(self):
+        c=TunedTargetRace(FusionParams(),ROWS,80,Tuning())
+        sup=SupervisedController(c,SupervisorParams(.20,1.5,1.0))
+        def tick(now,front=.9,valid=True,left=.15,right=.15):
+            def s(x):return RangeSample(now,RangeStatus.OK,x)
+            track=TrackState(now,True,centerline=((.3,0),(.55,0)),confidence=.8,
+                             curvature_inv_m=0.,corner_distance_m=.9) if valid else TrackState(now)
+            return sup.step(SensorData(s(left),s(front),s(right)),track,now)
+        for i in range(10):tick(1+i*.1)
+        self.assertEqual(c.debug.mode,"TARGET_STRAIGHT")
+        self.assertAlmostEqual(c.debug.target_pwm,.8)
+        tick(2.,valid=False)
+        self.assertLessEqual(c.debug.target_pwm,.30)
+        self.assertEqual(tick(2.1,front=.1).motor_pwm,0)
+        self.assertEqual(tick(2.2,left=.02).motor_pwm,0)
+
+
+if __name__=="__main__":
+    unittest.main()

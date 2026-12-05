@@ -768,9 +768,16 @@ def phase1(ctx: Ctx) -> bool:
 def gate(data: dict, profile: str, dry: bool):
     res = P.resolve(data, profile)
     rep = M.check(data, res.profile.steer_limit)
-    blockers = [f"checks.{k} is not true (step '{CHECK_STEP.get(k, k)}')" for k in rep["open_checks"]]
+    pilot = data.get("target_pilot", {}).get("kind") == "post-repair-estimate-v1"
+    opted_in = profile.startswith("target-") and os.environ.get("ME203_TARGET_TUNE_FILE") and pilot
+    blockers = [f"checks.{k} is not true (step '{CHECK_STEP.get(k, k)}')" for k in rep["open_checks"]
+                if not (opted_in and k == "stop_distance_measured")]
+    if pilot and not opted_in:
+        blockers.append("pilot estimates must only be used with explicit target_tune run")
     blockers += rep["blocking"] + res.blockers
     warnings = res.warnings + rep["warnings"]
+    if opted_in:
+        warnings.append("PILOT ONLY: post-repair speed/coast are estimates, not verified stop measurements; independent supervisor retained.")
     return res, blockers, warnings
 
 

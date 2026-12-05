@@ -1,0 +1,39 @@
+# Target field tuning (post-repair pilot)
+
+Use `python3 -m racing.field.target_tune prepare` once, then edit
+`config/target_tune.local.json` and run
+`python3 -m racing.field.target_tune run --cap 80 --seconds 8`.
+The original measurements remain untouched. The pilot copy explicitly marks
+speed/coast estimates as unverified and excludes the old gear-slip curve.
+The supervisor, physical steering limits, side contact and sensor/loop fault
+stops remain active. This is a bounded practice mode, not a validated race.
+No standalone map localization is claimed.
+
+Change one field at a time with the motor off. Begin on a centred straight;
+use clear track and Ctrl+C for a collision or unexpected behavior. A higher
+profile cap enlarges the fixed front-stop envelope; if this stops at corners,
+do not lower the envelope. Brake/turn earlier or use the lower cap.
+
+| Parameter | If this happens | Change |
+|---|---|---|
+| straight_pct | straight overshoot / contact near entry | -5 to -10 |
+| curve_pct | outside wall in confirmed turn | -5 to -10 |
+| approach_pct | runs wide before turn / oscillates on entry | -5 |
+| c6_pct | C6 fails during turn | -5 |
+| center_kp | slow correction on straight / oscillation | +0.3 / -0.3 |
+| center_kd | oscillation on straight / noisy rapid correction | +0.05 / -0.05 |
+| lookahead_m | twitchy steering / insufficient curve anticipation | +0.05 / inspect camera geometry |
+| steer_rate | steering response slow / abrupt | +1 / -1 |
+| accel_pwm_s | abrupt launch or oscillation on acceleration | -0.5 |
+| entry_m | camera and side evidence present but steering too late | +0.05 |
+| entry_diff_m | corroborated cue too late / false turn | -0.01 / +0.01 |
+| entry_fraction | front/outside wall / inside wall on entry | +0.05 / -0.05 |
+| straight_distance_m | accelerates too early near turn | +0.05 |
+| straight_angle_rad | straight boost too readily engages | -0.02 |
+| straight_pairs | false straight boost | +1 |
+| c6_exit_yaw | C6 resets early / holds too long | +0.1 / -0.1 |
+
+The fallback is capped at 30% independent of the editable setting. Steering
+and speed changes are bounded by validation. Actual duty/mode are recorded.
+The V5 camera/side-turn policy remains an experiment; no performance guarantee.
+If a repeated failure persists after two targeted edits, save the run archive.

@@ -83,7 +83,7 @@ class TargetRace(SideTurnV4):
         if old is None and self._c6_since is not None:
             self._yaw=0.
         # A momentary pair of normal side distances is not proof of a completed turn.
-        if old is not None and self._c6_since is None and self._yaw<.9:
+        if old is not None and self._c6_since is None and self._yaw<getattr(self, 'c6_exit_yaw', .9):
             self._c6_since=old
             self._c6_exit_count=0
             self._c6_exit_pair=None

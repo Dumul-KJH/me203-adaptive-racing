@@ -1,0 +1,241 @@
+"""Explicit opt-in field tuning on a separate post-repair pilot calibration.
+
+No changes to the original calibration, independent supervisor, or actuator limits.
+Speed/coast values in the pilot copy are estimates, not verified measurements.
+Change one parameter between runs, not while the motor is powered.
+"""
+import argparse
+from dataclasses import asdict, dataclass, replace
+import json
+import math
+import os
+from pathlib import Path
+
+from racing.field.target_race import TargetRace
+from racing.field import measurements as M
+
+TUNE_FILE = Path("config/target_tune.local.json")
+PILOT_FILE = Path("config/field_target_pilot.json")
+BASE_FILE = Path("config/field_measurements.json")
+
+
+@dataclass(frozen=True)
+class Tuning:
+    straight_pct: float = 80
+    curve_pct: float = 55
+    approach_pct: float = 45
+    c6_pct: float = 35
+    fallback_pct: float = 30
+    center_kp: float = 3.0
+    center_kd: float = .25
+    lookahead_m: float = .35
+    steer_rate: float = 8.
+    accel_pwm_s: float = 2.5
+    entry_m: float = .85
+    entry_diff_m: float = .045
+    entry_fraction: float = .65
+    straight_distance_m: float = .55
+    straight_angle_rad: float = .14
+    straight_pairs: int = 2
+    c6_exit_yaw: float = .9
+
+    def validate(self):
+        ranges = {
+            "straight_pct": (30,100), "curve_pct": (25,85),
+            "approach_pct": (25,65), "c6_pct": (25,55), "fallback_pct": (25,40),
+            "center_kp": (1,6), "center_kd": (0,.8),
+            "lookahead_m": (.30,.60), "steer_rate": (3,12),
+            "accel_pwm_s": (.5,4), "entry_m": (.50,.95),
+            "entry_diff_m": (.025,.10), "entry_fraction": (.30,.90),
+            "straight_distance_m": (.40,.90), "straight_angle_rad": (.07,.20),
+            "straight_pairs": (2,5), "c6_exit_yaw": (.70,1.30),
+        }
+        for key, (lo, hi) in ranges.items():
+            v = getattr(self,key)
+            if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
+                raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.straight_pairs) is not int:
+            raise ValueError("straight_pairs must be an integer")
+        if not self.fallback_pct <= self.approach_pct <= self.curve_pct <= self.straight_pct:
+            raise ValueError("require fallback <= approach <= curve <= straight")
+        if not self.fallback_pct <= self.c6_pct <= self.curve_pct:
+            raise ValueError("require fallback <= c6 <= curve")
+        return self
+
+
+def load_tuning(path=TUNE_FILE):
+    return Tuning(**json.loads(Path(path).read_text())).validate()
+
+
+class TunedTargetRace(TargetRace):
+    def __init__(self, params, rows, cap_pct, tuning):
+        self.tune = tuning.validate()
+        self.cap_pct = cap_pct
+        self.c6_exit_yaw = tuning.c6_exit_yaw
+        params.steering = replace(params.steering, k_center=tuning.center_kp,
+                                  k_center_d=tuning.center_kd,
+                                  lookahead_m=tuning.lookahead_m,
+                                  max_rate_rad_s=tuning.steer_rate)
+        params.speed = replace(params.speed, max_accel_per_s=tuning.accel_pwm_s)
+        super().__init__(params, rows, cap_pct)
+
+    def reset(self):
+        super().reset()
+        self._early_dir = 0
+        self._early_count = 0
+        self._early_stamp = None
+        self._early_active = False
+        self._fast_count = 0
+        self._fast_pair = None
+
+    def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
+        steer = super()._ultrasonic_only_steer(now_s, front, left, right, offset, opening, us_steer)
+        self._early_active = False
+        t, v = self.tune, self._vision
+        angle = self._camera_steer(v) if v is not None and self._camera_ok(v,now_s) else None
+        direction = 0
+        if (self._armed and steer is not None and not self._turn_dir and self._c6_since is None
+                and left is not None and right is not None and min(left,right)>=.09
+                and front is not None and self.p.speed.front_stop_m+.05 < front <= t.entry_m
+                and angle is not None and v.confidence>=.6 and abs(angle)>=.12
+                and v.corner_distance_m is not None and v.corner_distance_m<=t.entry_m):
+            delta = left-right
+            if abs(delta)>=t.entry_diff_m and max(left,right)>=.19 and delta*angle>0:
+                direction = 1 if angle>0 else -1
+        if not direction:
+            self._early_dir = self._early_count = 0
+            self._early_stamp = None
+        else:
+            if direction != self._early_dir:
+                self._early_dir, self._early_count, self._early_stamp = direction,0,None
+            if self._early_stamp is None or v.captured_at_s>self._early_stamp:
+                self._early_count += 1
+                self._early_stamp = v.captured_at_s
+            if self._early_count>=2:
+                # A provisional, corroborated steering bias, not a committed
+                # ultrasonic turn. The base side-wall guard still runs after this.
+                self._early_active = True
+                self._assist = True
+                self._slow_until = now_s+.25
+                amount = min(self.p.vehicle.max_steering_rad,
+                             max(abs(angle), t.entry_fraction*self.p.vehicle.max_steering_rad))
+                return direction*max(direction*steer, amount)
+        return steer
+
+    def _target_pwm(self, sensors, track, dbg, front, steer):
+        baseline = super()._target_pwm(sensors, track, dbg, front, steer)
+        if baseline is None or not self._armed:
+            self._fast_count, self._fast_pair = 0, None
+            return baseline
+        t, v = self.tune, self._vision
+        def pwm(pct):
+            return min(self.cap_pct, pct)/100.
+        l = sensors.left.distance_m if dbg.left_ok else None
+        r = sensors.right.distance_m if dbg.right_ok else None
+        angle = self._camera_steer(v) if v is not None and self._camera_ok(v,self._prev_now) else None
+        vision = angle is not None and v.confidence>=.4
+        clear = front is not None and front>=self.p.speed.front_stop_m+.15
+        sides = l is not None and r is not None and min(l,r)>=.10
+        straight = (clear and sides and vision and self._normal(l,r)
+                    and abs(l-r)<=.06 and abs(angle)<t.straight_angle_rad
+                    and abs(steer)<t.straight_angle_rad and abs(v.curvature_inv_m or 0.)<.9
+                    and v.corner_distance_m is not None and v.corner_distance_m>=t.straight_distance_m
+                    and not dbg.near_wall and not self._candidate and not self._turn_dir
+                    and not self._uncertain and not self._assist and self._c6_since is None
+                    and self._prev_now>=self._slow_until)
+        stamp = (sensors.left.captured_at_s,sensors.right.captured_at_s)
+        if not straight:
+            self._fast_count,self._fast_pair=0,None
+        elif self._fast_pair is None or all(a>b for a,b in zip(stamp,self._fast_pair)):
+            self._fast_count+=1
+            self._fast_pair=stamp
+        # Do not let the parent's boost leak into an unconfirmed situation.
+        self._pace_mode = ""
+        if self._fast_count>=t.straight_pairs:
+            self._pace_mode = "TARGET_STRAIGHT"
+            return pwm(t.straight_pct)
+        if clear and sides and vision and not dbg.near_wall:
+            if self._c6_since is not None and self._turn_dir==1 and angle>.10 and v.confidence>=.6:
+                self._pace_mode = "TARGET_C6"
+                return pwm(t.c6_pct)
+            if self._c6_since is None and self._turn_dir and self._turn_dir*angle>.10 and v.confidence>=.6:
+                self._pace_mode = "TARGET_CURVE"
+                return pwm(t.curve_pct)
+            if self._early_active or (self._normal(l,r) and not self._uncertain
+                    and v.confidence>=.6 and v.corner_distance_m is not None
+                    and v.corner_distance_m<=t.entry_m):
+                self._pace_mode = "TARGET_APPROACH"
+                return pwm(t.approach_pct)
+        # A lost/contradictory camera, near wall, missing echo or uncertain
+        # geometry must not inherit the high-speed command.
+        return min(baseline,pwm(t.fallback_pct),.30)
+
+
+def prepare(base=BASE_FILE, pilot=PILOT_FILE, tuning=TUNE_FILE):
+    data = M.load(base)
+    data["target_pilot"] = {
+        "kind": "post-repair-estimate-v1",
+        "basis": "operator 1-second probes: 80%=0.945m, 100%=1.260m total; speed/coast not separately verified",
+        "warning": "provisional upper design margins, not verified upper bounds; bounded practice only",
+        "previous_speed_table": data["motor"].get("speed_table", []),
+        "previous_stop_check": data["checks"].get("stop_distance_measured"),
+    }
+    # Keep the historical values outside the active curve. Never label
+    # them post-repair measurements. The higher coast values are engineering margins.
+    data["motor"]["speed_table"] = [
+        {"duty_pct":80,"speed_mps":1.10,"coast_stop_m":.20,"runs":0,
+         "source":"estimate: post-repair 80% probe; provisional, not measured speed/coast"},
+        {"duty_pct":100,"speed_mps":1.45,"coast_stop_m":.25,"runs":0,
+         "source":"estimate: post-repair 100% probe; provisional, not measured speed/coast"},
+    ]
+    data["checks"]["stop_distance_measured"] = False
+    data.setdefault("sources",{})["motor.speed_table"] = "estimate: target pilot only, old gear-slip data archived"
+    for path, value in ((Path(pilot),data),(Path(tuning),asdict(Tuning()))):
+        if path.exists():
+            print(f"Kept existing {path}")
+        else:
+            path.write_text(json.dumps(value,indent=2,ensure_ascii=False)+"\n",encoding="utf-8")
+            print(f"Created {path}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="cmd",required=True)
+    sub.add_parser("prepare")
+    r = sub.add_parser("run")
+    r.add_argument("--cap",type=int,choices=(80,100),default=80)
+    r.add_argument("--seconds",type=float,default=8)
+    r.add_argument("--dry",action="store_true")
+    r.add_argument("--no-video",action="store_true")
+    r.add_argument("--tune",type=Path,default=TUNE_FILE)
+    r.add_argument("--measurements",type=Path,default=PILOT_FILE)
+    args = p.parse_args(argv)
+    if args.cmd=="prepare":
+        prepare()
+        return 0
+    if not 0<args.seconds<=35:
+        p.error("pilot run duration must be in (0,35] seconds")
+    try:
+        tuning=load_tuning(args.tune)
+        data=M.load(args.measurements)
+    except (OSError,ValueError,TypeError) as e:
+        p.error(str(e))
+    if data.get("target_pilot",{}).get("kind")!="post-repair-estimate-v1":
+        p.error("run prepare first; this entry point is only for the separate pilot copy")
+    if tuning.straight_pct>args.cap:
+        p.error("straight_pct exceeds --cap")
+    print("PILOT estimates, NOT verified speed/coast. Keep track clear; Ctrl+C ends the run.")
+    print(json.dumps(asdict(tuning),indent=2))
+    os.environ["ME203_TARGET_TUNE_FILE"]=str(args.tune.resolve())
+    os.environ["ME203_SIDE_TURN"]="5"
+    from racing.field.experiment import main as experiment
+    cmd=["--resume","--profile",f"target-{args.cap}","--measurements",str(args.measurements),
+         "--battery-v","11.9","--camera-control","--camera-fixed-pitch","--dry-seconds","3",
+         "--max-run-s",str(args.seconds),"--video-every","2"]
+    if not args.no_video:cmd.append("--record-video")
+    if args.dry:cmd.append("--dry")
+    return experiment(cmd)
+
+
+if __name__=="__main__":
+    raise SystemExit(main())
