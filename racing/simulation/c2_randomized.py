@@ -238,6 +238,9 @@ def benchmark(seed=42,stress=True,speed=.55,mode='guarded',near_start=False):
     truth=np.array([cfg['x'],cfg['y'],cfg['yaw']])
     f=(AdaptiveFilter if mode.startswith('adaptive') else C2Filter)(seed,count=600,start=(-.9,-.3) if near_start else (-1.3,-.7))
     events=[]; pending=[]; seq=0
+    if mode in ('local_geometry','local_geometry_diagnostic'):
+        from racing.simulation.c2_local_geometry import LocalGeometry
+        local=LocalGeometry(PTS,ARC,MAX_STEER,U)
     duty=steer=actual_steer=velocity=0.; commands=[]; reasons=Counter()
     errors=[]; widths=[]; minimum=gap(truth,r,w); end='time_limit'; narrow=0; moving=0
     # Fixed-lag fusion: never consume observations before their delivery or
@@ -288,6 +291,9 @@ def benchmark(seed=42,stress=True,speed=.55,mode='guarded',near_start=False):
         if t<.6 or est is None:duty=0.;reasons['warmup']+=1
         elif mode=='oracle':steer=pursuit(truth);reasons['oracle']+=1
         elif mode in ('filter','adaptive'):steer=pursuit(est);reasons['ungated']+=1
+        elif mode in ('local_geometry','local_geometry_diagnostic'):
+            duty,steer,reason=local.select(last_observed,t,speed)
+            reasons[reason]+=1
         elif mode in ('ensemble','ensemble_diagnostic'):
             from racing.simulation.c2_ensemble import select
             duty,steer,reason=select(f.p,f.w,t,f.now,f.duty,f.steer,commands,speed,PTS,ARC,MAX_STEER)
@@ -304,7 +310,7 @@ def benchmark(seed=42,stress=True,speed=.55,mode='guarded',near_start=False):
         # Conservative simulated proximity guard; not the live Supervisor.
         # Oracle and ungated filter are deliberately exempt: isolated
         # geometric and localization diagnostics, NOT safety candidates.
-        if mode in ('guarded','adaptive_guarded','ensemble') and t>=.6:
+        if mode in ('guarded','adaptive_guarded','ensemble','local_geometry') and t>=.6:
             def fresh_range(n):
                 a=last_observed.get(n)
                 return a[1] if a and t-a[0]<=.16 else None
@@ -332,7 +338,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seeds',type=int,nargs='+',default=[7,19,42])
     p.add_argument('--speeds',type=float,nargs='+',default=[.35,.55,.8])
-    p.add_argument('--modes',nargs='+',choices=['oracle','filter','guarded','adaptive','adaptive_guarded','ensemble','ensemble_diagnostic'],default=['oracle','filter','guarded','adaptive','adaptive_guarded'])
+    p.add_argument('--modes',nargs='+',choices=['oracle','filter','guarded','adaptive','adaptive_guarded','ensemble','ensemble_diagnostic','local_geometry','local_geometry_diagnostic'],default=['oracle','filter','guarded','adaptive','adaptive_guarded'])
     p.add_argument('--nominal',action='store_true')
     p.add_argument('--near-start',action='store_true')
     a=p.parse_args()
