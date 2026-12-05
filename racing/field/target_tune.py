@@ -49,6 +49,7 @@ class Tuning:
     front_pace_margin_m: float = .15
     front_flow_margin_m: float = .10
     preview_recenter: bool = False
+    c6_recenter_pct: float = 30
 
     def validate(self):
         ranges = {
@@ -66,6 +67,7 @@ class Tuning:
             "transition_pct": (30,55),
             "front_pace_margin_m": (.10,.20),
             "front_flow_margin_m": (.075,.15),
+            "c6_recenter_pct": (30,50),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
@@ -81,6 +83,8 @@ class Tuning:
             raise ValueError("require fallback <= c6 <= curve")
         if self.corner_flow_pct > self.curve_pct:
             raise ValueError("corner_flow_pct must not exceed curve_pct")
+        if self.c6_recenter_pct > 30 and self.c6_recenter_pct > min(self.approach_pct,self.exit_pct):
+            raise ValueError("c6_recenter_pct must not exceed approach_pct or exit_pct when enabled")
         if self.front_flow_margin_m > self.front_pace_margin_m:
             raise ValueError("front_flow_margin_m must not exceed front_pace_margin_m")
         if self.transition_pct > self.curve_pct and self.transition_pct > 30:
@@ -463,6 +467,18 @@ class TunedTargetRace(TargetRace):
                 self._pace_mode = "TARGET_CURVE_RECOVERY"
                 return pwm(corner_flow_limit(min(l,r), t.corner_flow_pct,
                                              self.p.corner.side_near_m))
+        # C6 may remain in its recenter state while the independent
+        # release counter / estimated yaw catches up. Do not change those
+        # state transitions; only allow a bounded pace on current clear geometry.
+        if (t.c6_recenter_pct>30 and clear and sides and vision
+                and self._c6_since is not None and self._c6_mode=="C6_RECENTER"
+                and not self._turn_dir and not self._candidate
+                and not self._uncertain and not dbg.near_wall and not bend
+                and recenter_geometry(l,r,angle,steer,v.curvature_inv_m,distance,
+                                      v.heading_error_rad,self._normal(l,r),v.confidence)):
+            self._pace_mode = "TARGET_C6_RECENTER"
+            return pwm(corner_flow_limit(min(l,r),t.c6_recenter_pct,
+                                         self.p.corner.side_near_m))
         if clear and sides and vision and not dbg.near_wall:
             if self._c6_since is not None and self._turn_dir==1 and angle>.10 and v.confidence>=.6:
                 self._pace_mode = "TARGET_C6"

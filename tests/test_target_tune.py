@@ -13,6 +13,17 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_c6_recenter_pace(self):
+        self.assertEqual(Tuning().c6_recenter_pct,30)
+        tune=replace(Tuning(),exit_pct=60,c6_recenter_pct=45)
+        self.assertEqual(tune.validate(),tune)
+        for change in (dict(c6_recenter_pct=51),dict(c6_recenter_pct=25),
+                       dict(exit_pct=40),dict(approach_pct=40)):
+            with self.assertRaises(ValueError):
+                replace(tune,**change).validate()
+        self.assertLess(corner_flow_limit(.105,45,.08),45)
+        self.assertEqual(corner_flow_limit(.13,45,.08),45)
+
     def test_post_s_preview_geometry(self):
         args=dict(left=.176,right=.128,front=.81,stop=.616,entry=.90,
                   angle=.18,distance=.45,confidence=.8,left_frames=2,
