@@ -630,6 +630,42 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.tick(l=.26,r=.04,f=.90,kind="OPENING").motor_pwm,0.)
         self.assertEqual(self.c.corner,2)
 
+    def test_exam_timeout_latest_logged_deadband_snapshot(self):
+        # priority_latest_failure: step 344, exact raw ranges.
+        # Recorded history: both bend/opening seen; guards inactive;
+        # camera mode OPENING, no valid observed path steering.
+        self.exam_timeout_setup()
+        self.c._steer=0.
+        self.c._pwm=0.
+        out=self.tick(l=.2364113781877677,r=.08080977100962627,
+                      f=.8743183189735646,kind="OPENING")
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertGreaterEqual(out.steering_rad,0.)
+        self.assertFalse(self.c.guard_right.active)
+
+    def test_exam_timeout_at_near_boundary_does_not_handover(self):
+        self.exam_timeout_setup()
+        self.c._steer=0.
+        out=self.tick(l=.237,r=.08,kind="OPENING")
+        self.assertEqual(self.c.corner,2)
+        self.assertTrue(self.c.guard_right.active)
+        self.assertEqual(out.motor_pwm,0.)
+
+    def test_exam_timeout_latched_guard_keeps_release_band(self):
+        self.exam_timeout_setup()
+        self.c.guard_right.active=True
+        self.c._steer=0.
+        for _ in range(3):
+            self.tick(l=.22,r=.09,kind="OPENING")
+            self.assertEqual(self.c.corner,2)
+            self.assertTrue(self.c.guard_right.active)
+        for _ in range(2):
+            self.tick(l=.19,r=.112,kind="OPENING")
+        self.assertFalse(self.c.guard_right.active)
+        self.assertEqual(self.c.corner,3)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
