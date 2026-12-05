@@ -1087,8 +1087,16 @@ class PriorityRaceTests(unittest.TestCase):
             self.c.last_moving=out.motor_pwm>0
             self.assertGreater(out.motor_pwm,0.,msg=str(i))
             self.assertGreaterEqual(out.steering_rad,0.,msg=str(i))
-            self.assertEqual(self.c.phase,"EXIT" if i<3 else "STRAIGHT")
-            self.assertEqual(self.c.corner,2 if i<3 else 3)
+            self.assertEqual(self.c.phase,"EXIT")
+            self.assertEqual(self.c.corner,2)
+        # Do not advance on the first normal-width pair. With genuine
+        # stable central clearance the same committed exit still completes.
+        for _ in range(8):
+            out=self.tick(l=.15,r=.15,kind="OPENING")
+            if self.c.corner==3:
+                break
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertEqual(self.c.corner,3)
         self.assertEqual(self.c.exit_evidence,"assumed_corridor_path_loss")
 
     def test_uniform_exit_front_stop_does_not_reenter_turn(self):
@@ -1208,6 +1216,80 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.phase,"TURN")
         self.assertEqual(self.c.corner,3)
         self.assertGreater(out.motor_pwm,0.)
+
+    def test_uniform_exit_alignment_recorded_c2(self):
+        self.uniform_exam_setup()
+        self.c._steer=.372436
+        origin=self.now+.10
+        # 042949_race1: 9.15654..9.252699 s. Real asynchronous
+        # measurements and camera paths; initialize witnessed TURN history.
+        trace=(
+            (9.156540,.253758,.849061,.078012,9.089414,9.121480,9.153545,9.135966,
+             .4,.606224,"OPENING",((.1,.003),(.35,.037),(.68,.146))),
+            (9.189692,.260418,.849061,.078012,9.185609,9.121480,9.153545,9.167345,
+             .6,1.880952,"BEND",((.265318,.083230),(.318687,.094012),(.355965,.136758))),
+            (9.223198,.260418,.824556,.078012,9.185609,9.217671,9.153545,9.198811,
+             .6,1.579103,"BEND",((.257964,.036995),(.328079,.081599),(.346049,.088590),(.383168,.129074))),
+            (9.252699,.260418,.824556,.075547,9.185609,9.217671,9.249736,9.230320,
+             .6,1.326572,"BEND",((.314255,.053013),(.359972,.123788),(.395537,.131839),
+                                (.451470,.150148),(.489194,.185295),(.542209,.202890),(.564473,.239307))))
+        def ts(x): return origin+x-9.156540
+        for at,l,f,r,lt,ft,rt,ct,conf,k,kind,path in trace:
+            self.now=ts(at)
+            samples=SensorData(RangeSample(ts(lt),RangeStatus.OK,l),
+                               RangeSample(ts(ft),RangeStatus.OK,f),
+                               RangeSample(ts(rt),RangeStatus.OK,r))
+            track=with_image_cue(TrackState(ts(ct),True,centerline=path,confidence=conf,
+                                           curvature_inv_m=k),ImageCue(),kind)
+            out=self.c.step(samples,track,self.now)
+            self.c.last_moving=out.motor_pwm>0
+            self.assertEqual(self.c.phase,"EXIT")
+            self.assertEqual(self.c.corner,2)
+            self.assertGreater(out.motor_pwm,0.)
+            self.assertAlmostEqual(self.c.requested,self.c.p.vehicle.max_steering_rad*.65)
+            self.assertGreater(out.steering_rad,self.c.p.vehicle.max_steering_rad*.20)
+        self.assertEqual(self.c.exit_count,0)
+
+    def test_uniform_exit_needs_stable_distinct_pairs(self):
+        self.uniform_exam_setup()
+        self.tick(l=.24,r=.09,kind="OPENING")
+        self.assertEqual(self.c.phase,"EXIT")
+        for _ in range(5):
+            self.tick(l=.225,r=.075,kind="OPENING")
+        self.assertEqual(self.c.phase,"EXIT")
+        self.assertEqual(self.c.exit_count,0)
+        for _ in range(9):
+            out=self.tick(l=.15,r=.15,kind="OPENING")
+            if self.c.corner==3:
+                break
+        self.assertEqual(self.c.corner,3)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_uniform_exit_does_not_finish_with_strong_camera_bend(self):
+        self.uniform_exam_setup()
+        self.tick(l=.24,r=.09,kind="OPENING")
+        self.assertEqual(self.c.phase,"EXIT")
+        for _ in range(6):
+            out=self.tick(l=.15,r=.15,path=self.bend,kind="BEND",curvature=2.)
+        self.assertEqual(self.c.phase,"EXIT")
+        self.assertEqual(self.c.corner,2)
+        self.assertEqual(self.c.exit_count,0)
+        self.assertGreater(out.steering_rad,self.c.p.vehicle.max_steering_rad*.20)
+
+    def test_uniform_exit_predictive_floor_and_hard_guard_preserved(self):
+        self.uniform_exam_setup()
+        self.tick(l=.24,r=.09,kind="OPENING")
+        self.assertEqual(self.c.phase,"EXIT")
+        out=self.tick(l=.24,r=.055,kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+        out=self.tick(l=.26,r=.035,kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.guard_right.active)
+        out=self.tick(l=.27,r=.025,kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.guard_right.contact)
 
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
