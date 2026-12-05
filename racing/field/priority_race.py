@@ -359,8 +359,12 @@ class PriorityRace(FusionController):
         path_kind=getattr(track,"perception_mode","")
         # A known ordinary corner constrains camera bend candidates.
         # Keep straight observations, S connector and high-cap trials unchanged.
-        path_direction=(self._turn_dir or self.expected) if path_mode and self.cap_pct<=30 else 0
-        raw_path_steer=(self._observed_path_steer(track) if path_mode and dbg.camera_ok else None)
+        # Reuse ordinary bend recognition for C4 entry only. The committed
+        # S connector still uses its own turn and reversal/exit policy.
+        s_path_entry=(s_entry_fallback and uniform_near and t.progressive_turn
+                      and self.turn_at is None)
+        path_direction=(self._turn_dir or self.expected) if (path_mode or s_path_entry) and self.cap_pct<=30 else 0
+        raw_path_steer=(self._observed_path_steer(track) if (path_mode or s_path_entry) and dbg.camera_ok else None)
         self.path_steer_rad=raw_path_steer
         path_direction_rejected=(path_kind=="BEND" and path_direction
                                  and raw_path_steer is not None
@@ -372,7 +376,7 @@ class PriorityRace(FusionController):
         # and the known ordinary-corner direction can authorize entry.
         entry_geometry=(not uniform_near or (dbg.camera_ok and self._entry_bend_geometry(track,self.expected)))
         far_ready=False
-        if (path_mode and self.cap_pct<=30 and self.armed and self.turn_at is None
+        if ((path_mode or s_path_entry) and self.cap_pct<=30 and self.armed and self.turn_at is None
                 and dbg.camera_ok and 0<=now-track.captured_at_s<=.15
                 and track.captured_at_s>self.cue_stamp):
             stamp=track.captured_at_s
@@ -479,7 +483,7 @@ class PriorityRace(FusionController):
                             and not self.guard_left.contact and not self.guard_right.contact)
                 if not safe_entry:
                     return self._stop(dbg,"PRIORITY_CAMERA_ENTRY_WAIT")
-                self._begin(confirmed,"camera_path",now)
+                self._begin(confirmed,"camera" if s_path_entry else "camera_path",now)
                 self.opening_seen=True
                 self._pwm=min(self._pwm,t.approach_pct/100.)
             elif s_entry_fallback and confirmed==self.expected:
@@ -640,7 +644,15 @@ class PriorityRace(FusionController):
                             and inner_guard.closing_mps>=.10
                             and inner_raw.distance_m-.15*inner_guard.closing_mps<=near)
                 if eligible and weak_path and corridor and not inner_risk:
+                    align_c3=(uniform_near and self.corner==3
+                              and min(l,r,raw_l.distance_m,raw_r.distance_m)<.10)
+                    previous_dir=self._turn_dir
                     self._finish()
+                    if align_c3:
+                        self.post_turn_dir=previous_dir
+                        self.post_turn_pair=None
+                        self.post_turn_count=0
+                        handover_now=True
                     self.exit_evidence="assumed_corridor_timeout"
                     self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
                     self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
@@ -773,6 +785,15 @@ class PriorityRace(FusionController):
                     and f.fresh(now,.15) and min(l,r)>near and front>stop+.05):
                 self._begin(direction,"camera_path",now)
                 self._pwm=min(self._pwm,t.approach_pct/100.)
+        elif (not handover_now and s_path_entry and far_ready
+              and not self.post_turn_dir and self.phase not in ("TURN","RECOVER")
+              and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+              and f.fresh(now,.15) and front is not None and front>stop+.05
+              and l is not None and r is not None
+              and min(l,r,raw_l.distance_m,raw_r.distance_m)>near
+              and not self.guard_left.contact and not self.guard_right.contact):
+            self._begin(self.expected,"camera",now)
+            self._pwm=min(self._pwm,t.approach_pct/100.)
         elif not handover_now and self.phase not in ("TURN","RECOVER"):
             # Camera determines direction; only a distinct matching frame
             # may arm/refresh it. One contradictory frame does not cancel
@@ -888,7 +909,14 @@ class PriorityRace(FusionController):
                     self.exit_count+=1
                     self.exit_pair=pair
             if self.exit_count>=t.turn_exit_pairs:
+                align_c3=(uniform_near and self.corner==3
+                          and min(l,r,raw_l.distance_m,raw_r.distance_m)<.10)
+                previous_dir=self._turn_dir
                 self._finish()
+                if align_c3:
+                    self.post_turn_dir=previous_dir
+                    self.post_turn_pair=None
+                    self.post_turn_count=0
                 self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
                 self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
             else:
