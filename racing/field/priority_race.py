@@ -156,6 +156,8 @@ class PriorityRace(FusionController):
         self.post_turn_dir=0
         self.post_turn_pair=None
         self.post_turn_count=0
+        self.s_reverse_frames=0
+        self.s_reverse_stamp=-math.inf
         self.med_left=EchoMedian()
         self.med_right=EchoMedian()
         self.left_m=self.right_m=self.front_m=None
@@ -243,6 +245,8 @@ class PriorityRace(FusionController):
         self.far_entry_stamp=-math.inf
 
     def _begin(self,d,source,now):
+        self.s_reverse_frames=0
+        self.s_reverse_stamp=-math.inf
         self.post_turn_dir=0
         self.post_turn_pair=None
         self.post_turn_count=0
@@ -922,12 +926,43 @@ class PriorityRace(FusionController):
                 return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
             if confirmed==d:
                 self.opening_seen=True
-            # S connector can go directly from C4 left to C5 right. Require
-            # two distinct opposite opening echoes and an actual C4 opening.
-            if (self.corner==4 and d==1 and self.opening_seen and confirmed==-1 and elapsed>=.35
-                    and (not t.progressive_turn or self.turn_yaw>=math.radians(t.turn_release_deg))):
+            # S connector: retain the original sonar handoff. The measured
+            # exam profile also permits a camera-confirmed direction change
+            # before the next physical opening reaches the side transducers.
+            s_progress=(self.corner==4 and d==1 and elapsed>=.35
+                        and (not t.progressive_turn
+                             or self.turn_yaw>=math.radians(t.turn_release_deg)))
+            sonar_reverse=(self.opening_seen and confirmed==-1)
+            camera_reverse=False
+            if (self.corner==4 and d==1 and uniform_near and t.path_turn
+                    and t.progressive_turn and self.cap_pct<=30):
+                right_cue=(dbg.camera_ok and self.cue_direction==-1
+                           and path_kind=="BEND" and track.confidence>=.6
+                           and track.captured_at_s>=self.turn_at
+                           and 0<=now-track.captured_at_s<=.15)
+                if not right_cue:
+                    self.s_reverse_frames=0
+                    self.s_reverse_stamp=-math.inf
+                elif track.captured_at_s>self.s_reverse_stamp:
+                    if track.captured_at_s-self.s_reverse_stamp>.15:
+                        self.s_reverse_frames=0
+                    self.s_reverse_stamp=track.captured_at_s
+                    self.s_reverse_frames=min(3,self.s_reverse_frames+1)
+                camera_reverse=(right_cue and self.s_reverse_frames>=3
+                                and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                                and f.fresh(now,.15) and front is not None
+                                and front>stop+.10
+                                and min(l,r,raw_l.distance_m,raw_r.distance_m)>=.08
+                                and not left_near and not right_near
+                                and not self.guard_left.contact and not self.guard_right.contact
+                                and all(raw.distance_m-.15*g.closing_mps>.05
+                                        for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right))))
+            if s_progress and (sonar_reverse or camera_reverse):
                 self.corner=5
-                self._begin(-1,"ultrasonic",now)
+                # A camera handoff is not proof that the C5 sonar opening
+                # has already occurred. Preserve the existing C5 exit
+                # evidence checks and reset the command-derived yaw.
+                self._begin(-1,"ultrasonic" if sonar_reverse else "camera",now)
                 d=-1
                 elapsed=0.
             outer=r if d>0 else l
