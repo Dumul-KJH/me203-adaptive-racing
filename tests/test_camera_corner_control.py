@@ -1,6 +1,6 @@
 import unittest
 from dataclasses import replace
-from racing.field.camera_corner_control import CameraCornerControl, outside_line
+from racing.field.camera_corner_control import CameraCornerControl, outside_line, recover_outside_allowed
 from racing.field.image_corner import ImageCue
 from racing.field.target_tune import Tuning
 
@@ -45,7 +45,11 @@ class CameraCornerControlTest(unittest.TestCase):
         for direction in (-1,1):
             c=CameraCornerControl()
             l,r=(.19,.111) if direction>0 else (.111,.19)
-            early=c.update(**args(direction,left=l,right=r,
+            self.assertIsNone(c.update(**args(direction,left=l,right=r,
+                                  entry_steer_frac=.25,outside_target=.04)))
+            self.assertEqual(c.stage,"prepare")
+            self.assertIsNone(c.started)
+            early=c.update(**args(direction,left=l,right=r,front=.64,
                                   entry_steer_frac=.25,outside_target=.04))
             self.assertGreater(direction*early,0.)
             self.assertLessEqual(direction*early,.29*.384+1e-9)
@@ -58,6 +62,25 @@ class CameraCornerControlTest(unittest.TestCase):
                                  baseline=direction*.384,
                                  entry_steer_frac=.25,outside_target=.04))
             self.assertAlmostEqual(full,direction*.384)
+
+    def test_recover_outside_after_interrupted_preview(self):
+        for direction in (-1,1):
+            c=CameraCornerControl()
+            l,r=(.19,.111) if direction>0 else (.111,.19)
+            self.assertIsNotNone(c.update(**args(direction,left=l,right=r,front=.64,
+                                 entry_steer_frac=.25,outside_target=.04)))
+            self.assertIsNone(c.update(**args(direction,left=l,right=r,front=.64,
+                 cue=ImageCue(-direction),stamp=1.1,now=1.12,
+                 entry_steer_frac=.25,outside_target=.04)))
+            self.assertEqual(c.stage,"recover")
+            self.assertTrue(recover_outside_allowed(direction,l,r,True,.30,.04))
+            wide=(.29,.13) if direction>0 else (.13,.29)
+            self.assertFalse(recover_outside_allowed(direction,*wide,False,.30,.04))
+            self.assertFalse(recover_outside_allowed(direction,*wide,True,.30,.04))
+            c.interrupt(False,True)
+            self.assertIsNone(c.started)
+            self.assertIsNotNone(c.update(**args(direction,left=l,right=r,front=.64,
+                                 stamp=1.2,now=1.22,entry_steer_frac=.25,outside_target=.04)))
 
     def test_outside_line_width_and_mirror(self):
         for direction in (-1,1):

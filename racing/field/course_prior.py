@@ -7,7 +7,7 @@ DIRECTIONS=(1,1,1,1,-1,1)
 
 
 class CoursePrior:
-    def __init__(self,start):
+    def __init__(self,start,pause_grace=0.):
         if type(start) is not int or not 1<=start<=6:
             raise ValueError("start corner must be 1..6")
         self.corner=start
@@ -16,6 +16,9 @@ class CoursePrior:
         self.exit_pair=None
         self.exit_count=0
         self.reason="operator_start"
+        self.pause_grace=pause_grace
+        self.pause_since=None
+        self.last_moving=None
 
     @property
     def expected(self):
@@ -31,16 +34,34 @@ class CoursePrior:
         self.exit_pair=None
         self.exit_count=0
 
-    def observe(self,now,direction,moving,exit_ok,pair):
-        # direction is a sonar-confirmed, moving turn, never a camera cue.
+    def _lose_turn(self,reason):
+        self.corner=self.active=0
+        self.turn_at=None
+        self.pause_since=None
+        self.reason=reason
+        self._clear_exit()
+
+    def observe(self,now,direction,moving,exit_ok,pair,soft_stop=False):
+        # Preserve only the course hypothesis, never motion authority.
+        # A brief inner NO_GUIDANCE / SIDE_ECHO_CHECK stop may be transient.
         if not moving:
             self._clear_exit()
             if self.active:
-                self.corner=0
-                self.active=0
-                self.turn_at=None
-                self.reason="stopped_during_turn"
+                if (soft_stop and self.pause_grace>0 and self.last_moving is not None
+                        and 0<=now-self.last_moving<=self.pause_grace):
+                    if self.pause_since is None:
+                        self.pause_since=self.last_moving
+                    self.reason="paused_turn"
+                else:
+                    self._lose_turn("stopped_during_turn")
             return
+        if self.pause_since is not None:
+            if now-self.pause_since>self.pause_grace or now<self.pause_since:
+                self._lose_turn("pause_expired")
+            else:
+                self.pause_since=None
+                self.reason="resumed_turn"
+        self.last_moving=now
         if direction in (-1,1):
             if self.active!=direction:
                 # The unique right turn is an anchor only once its exit is

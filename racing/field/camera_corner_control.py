@@ -18,10 +18,20 @@ class CameraCornerControl:
         self.last_frame=None
         self.direction=0
         self.finished=False
+        self.stage="approach"
 
     def abort(self):
         if self.started is not None:
             self.finished=True
+            self.stage="finished"
+
+    def interrupt(self, committed, progressive):
+        # Before a sonar-confirmed turn, a new fresh image observation may
+        # start another attempt. Never preserve a stale visual command.
+        if progressive and not committed:
+            self.reset()
+        else:
+            self.abort()
 
     def update(self,*,expected,cue,stamp,now,left,right,front,normal,stop,entry,near,
                baseline,us_steer,max_steer,sonar_direction,
@@ -29,11 +39,20 @@ class CameraCornerControl:
         if self.finished or expected not in (-1,1):
             return None
         continuing=self.started is not None
+        progressive=entry_steer_frac>0
+        if progressive:
+            self.stage="recover" if continuing else "approach"
         if continuing and (expected!=self.direction or now-self.started>1.8):
             self.abort()
             return None
         if cue is not None and cue.bilateral and continuing:
-            self.abort()
+            if progressive and not sonar_direction and normal:
+                # A provisional visual turn may be interrupted by a
+                # corridor-like frame, not necessarily by actual exit.
+                self.reset()
+                self.stage="recover"
+            else:
+                self.abort()
             return None
         if (cue is None or stamp is None or not 0<=now-stamp<=.15
                 or cue.direction not in (0,expected)
@@ -65,6 +84,16 @@ class CameraCornerControl:
         if not continuing:
             if not directional:
                 return None
+            if progressive and not sonar_direction:
+                self.stage="prepare"
+                # Seeing the bend does not locate the tangent. Require
+                # current opening beyond the outside offset, or a nearer
+                # front echo with ample inside clearance. This is a
+                # conservative heuristic, not a measured corner distance.
+                opening=approach_opening(inner,outer,nominal_side_sum,outside_target)
+                nearer=(front<=.65 and inner>=max(.12,nominal_side_sum/2+outside_target-.025))
+                if not (opening or nearer):
+                    return None
             self.started=now
             self.direction=expected
         if directional and (self.last_frame is None or stamp>self.last_frame):
@@ -72,6 +101,7 @@ class CameraCornerControl:
         if self.last_directional is None or now-self.last_directional>.22:
             return None
         self.last_frame=stamp
+        self.stage="turn" if sonar_direction else "entry"
         # Image asymmetry sets curvature demand, not metric IPM estimates.
         # Small sonar correction preserves clearance; retain a stronger
         # same-direction baseline (including confirmed ultrasonic turns).
@@ -93,6 +123,22 @@ class CameraCornerControl:
             return expected*min(limit,max(amount,expected*baseline))
         amount=max(.55,min(1.,fraction+correction))*max_steer
         return expected*min(max_steer,max(amount,expected*baseline))
+
+
+def approach_opening(inner,outer,nominal_side_sum,outside_target):
+    return (inner+outer>=nominal_side_sum+.025
+            and inner-outer>=2*abs(outside_target)+.025)
+
+
+def recover_outside_allowed(direction,left,right,normal,nominal_side_sum,outside_target):
+    """Return to outside target only on an independently normal corridor.
+
+    A genuine opening must not be treated as lateral displacement.
+    """
+    if direction not in (-1,1) or not normal or left is None or right is None:
+        return False
+    inner,outer=(left,right) if direction>0 else (right,left)
+    return not approach_opening(inner,outer,nominal_side_sum,outside_target)
 
 
 def outside_line(direction,requested,left,right,baseline,kp,max_steer,near):

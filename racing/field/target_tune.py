@@ -385,7 +385,9 @@ class TunedTargetRace(TargetRace):
         self._image_memory=ImageTurnMemory()
         self._image_handoff=ImageEntryHandoff()
         from racing.field.course_prior import CoursePrior
-        self.course_prior=CoursePrior(self.tune.course_prior_start) if self.tune.course_prior_start else None
+        self.course_prior=(CoursePrior(self.tune.course_prior_start,
+                          pause_grace=.25 if self.tune.camera_entry_steer_frac else 0.)
+                          if self.tune.course_prior_start else None)
         self.course_cue_rejected=0
         from racing.field.camera_corner_control import CameraCornerControl
         self._camera_corner_control=CameraCornerControl()
@@ -396,6 +398,12 @@ class TunedTargetRace(TargetRace):
         self._image_hold=False
         self._echo_left = SideEchoCheck()
         self._echo_right = SideEchoCheck()
+
+    def _interrupt_camera_corner(self):
+        prior=self.course_prior
+        self._camera_corner_control.interrupt(
+            bool(self._turn_dir or self._candidate or (prior and prior.active)),
+            self.tune.camera_entry_steer_frac>0)
 
     def step(self, sensors, track, now_s):
         self._camera_lead_mode = ""
@@ -420,13 +428,13 @@ class TunedTargetRace(TargetRace):
             self._camera_lead_kind = None
             self._image_memory.reset()
             self._image_handoff.reset()
-            self._camera_corner_control.abort()
+            self._interrupt_camera_corner()
             self.camera_corner_applied=False
             self.debug.target_pwm = 0.
             self.debug.mode = "SIDE_ECHO_CHECK"
             return ControlCommand(0.,cmd.steering_rad)
         if cmd.motor_pwm<=0:
-            self._camera_corner_control.abort()
+            self._interrupt_camera_corner()
             self.camera_corner_applied=False
             self._image_memory.reset()
             self._image_handoff.reset()
@@ -460,11 +468,17 @@ class TunedTargetRace(TargetRace):
                  and abs(l.captured_at_s-r.captured_at_s)<=.075
                  and abs(command.steering_rad)<=.18)
         before=prior.state()
-        prior.observe(now_s,direction,moving,exit_ok,(l.captured_at_s,r.captured_at_s))
+        soft_stop=(not supervised.stop_reason and not supervised.latched
+                   and supervised.b_mode in ("NO_GUIDANCE","SIDE_ECHO_CHECK"))
+        prior.observe(now_s,direction,moving,exit_ok,(l.captured_at_s,r.captured_at_s),
+                      soft_stop=soft_stop)
         if prior.corner!=before[0]:
             self._camera_corner_control.reset()
         if not moving:
-            self._camera_corner_control.abort()
+            if soft_stop:
+                self._interrupt_camera_corner()
+            else:
+                self._camera_corner_control.abort()
         if prior.state()!=before:
             self._image_handoff.reset()
             if not self._image_memory.exiting:
@@ -511,7 +525,8 @@ class TunedTargetRace(TargetRace):
                 command=None
                 if (self._armed and prior.expected and self._c6_since is None
                         and not self._assist and steer is not None
-                        and prior.active in (0,prior.expected)):
+                        and prior.active in (0,prior.expected)
+                        and prior.pause_since is None):
                     command=self._camera_corner_control.update(
                         expected=prior.expected,cue=cue if fresh else None,
                         stamp=v.captured_at_s if fresh else None,now=now_s,
@@ -540,14 +555,21 @@ class TunedTargetRace(TargetRace):
                         and prior.corner!=5 and not prior.active
                         and not self._candidate and not self._turn_dir
                         and not self._uncertain and not self._assist and self._c6_since is None
-                        and self._camera_corner_control.started is None
-                        and cue.direction!=prior.expected and self._normal(left,right)
+                        and prior.pause_since is None
                         and front is not None and front>=max(.60,self.p.speed.front_stop_m+.15)):
-                    from racing.field.camera_corner_control import outside_line
-                    self.race_line_target,steer=outside_line(
-                        prior.expected,t.race_line_offset_m,left,right,steer,
-                        self.p.steering.k_center,self.p.vehicle.max_steering_rad,
-                        self.p.corner.side_near_m)
+                    from racing.field.camera_corner_control import outside_line, recover_outside_allowed
+                    progressive=t.camera_entry_steer_frac>0
+                    normal=self._normal(left,right)
+                    nominal=self.p.track.width_m-2*self.p.ultrasonic.side_sensor_offset_m
+                    recover=(recover_outside_allowed(prior.expected,left,right,normal,
+                                                    nominal,t.race_line_offset_m)
+                             if progressive else (self._camera_corner_control.started is None
+                                                   and cue.direction!=prior.expected and normal))
+                    if recover:
+                        self.race_line_target,steer=outside_line(
+                            prior.expected,t.race_line_offset_m,left,right,steer,
+                            self.p.steering.k_center,self.p.vehicle.max_steering_rad,
+                            self.p.corner.side_near_m)
                 return steer
             if prior is not None:
                 if not prior.expected or prior.active:
@@ -681,7 +703,7 @@ class TunedTargetRace(TargetRace):
             self._camera_lead_kind=None
             self._image_memory.reset()
             self._image_handoff.reset()
-            self._camera_corner_control.abort()
+            self._interrupt_camera_corner()
             self.camera_corner_applied=False
             return baseline
         t, v = self.tune, self._vision
