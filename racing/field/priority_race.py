@@ -137,6 +137,8 @@ class PriorityRace(FusionController):
         self.gate_failure=""
         self.path_entry_count=0
         self.path_entry_stamp=-math.inf
+        self.far_entry_frames=deque(maxlen=5)
+        self.far_entry_stamp=-math.inf
         self.path_steer_rad=None
         self.path_strong_bend=False
         self.handover_pair=None
@@ -227,6 +229,8 @@ class PriorityRace(FusionController):
         self.open_dir=self.open_count=0
         self.open_stamp=-math.inf
         self.path_entry_count=0
+        self.far_entry_frames.clear()
+        self.far_entry_stamp=-math.inf
 
     def _begin(self,d,source,now):
         self.phase="TURN"
@@ -238,6 +242,8 @@ class PriorityRace(FusionController):
         self.turn_drive_s=0.
         self._mapped_turn_active=False
         self.path_strong_bend=False
+        self.far_entry_frames.clear()
+        self.far_entry_stamp=-math.inf
         self.handover_pair=None
         self.handover_at=-math.inf
         self.handover_kind=""
@@ -342,6 +348,30 @@ class PriorityRace(FusionController):
                                  and path_direction*raw_path_steer<0.)
         if path_direction_rejected:
             self.path_steer_rad=self._observed_path_steer(track,path_direction)
+        # Separate recognition of a forthcoming bend from its immediate
+        # steering angle. Only real BEND points, distinct recent frames,
+        # and the known ordinary-corner direction can authorize entry.
+        far_ready=False
+        if (path_mode and self.cap_pct<=30 and self.armed and self.turn_at is None
+                and dbg.camera_ok and 0<=now-track.captured_at_s<=.15
+                and track.captured_at_s>self.cue_stamp):
+            stamp=track.captured_at_s
+            if stamp>self.far_entry_stamp:
+                if stamp-self.far_entry_stamp>.18:
+                    self.far_entry_frames.clear()
+                self.far_entry_stamp=stamp
+                evidence=(self.cue_direction in (0,self.expected)
+                          and self._far_bend(track,self.expected))
+                self.far_entry_frames.append((stamp,evidence))
+            while self.far_entry_frames and now-self.far_entry_frames[0][0]>.18:
+                self.far_entry_frames.popleft()
+            far_ready=(path_kind=="BEND" and track.confidence>=.6
+                       and self.cue_direction in (0,self.expected)
+                       and self.path_steer_rad is not None
+                       and self.expected*self.path_steer_rad>=0.
+                       and sum(ok for _,ok in self.far_entry_frames)>=3)
+        elif self.turn_at is None:
+            self.far_entry_frames.clear()
         dbg.camera_corner=bool(self.cue_direction)
         pair=(l_sample.captured_at_s,r_sample.captured_at_s)
         normal=self._normal(l,r)
@@ -358,7 +388,8 @@ class PriorityRace(FusionController):
                 raw_l.distance_m if raw_l.fresh(now,.15) else None,
                 raw_r.distance_m if raw_r.fresh(now,.15) else None)
             raw_confirmed=self._observe_opening(raw_opening,raw_l,raw_r)
-            if raw_confirmed and not (s_entry_fallback and raw_confirmed==self.expected):
+            if raw_confirmed and not (raw_confirmed==self.expected
+                                      and (s_entry_fallback or far_ready)):
                 self.gate_failure=self.gate_failure or "PRIORITY_CAMERA_GATE_MISSED"
 
         # P1: hard stops are never changed by camera/line configuration.
@@ -416,7 +447,22 @@ class PriorityRace(FusionController):
             # Never continue straight after a verified opening if the
             # visual entry gate was missed, even when a near guard owns
             # this tick. This is a failed trial, not a late turn.
-            if s_entry_fallback and confirmed==self.expected:
+            if far_ready and confirmed==self.expected:
+                # A confirmed opening must not veto already corroborated
+                # visual evidence. Still require the ordinary entry safety
+                # checks before committing; no sonar-only path entry.
+                safe_entry=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                            and f.fresh(now,.15) and front is not None
+                            and front>stop+.05 and l is not None and r is not None
+                            and min(l,r,raw_l.distance_m,raw_r.distance_m)>near
+                            and not left_near and not right_near
+                            and not self.guard_left.contact and not self.guard_right.contact)
+                if not safe_entry:
+                    return self._stop(dbg,"PRIORITY_CAMERA_ENTRY_WAIT")
+                self._begin(confirmed,"camera_path",now)
+                self.opening_seen=True
+                self._pwm=min(self._pwm,t.approach_pct/100.)
+            elif s_entry_fallback and confirmed==self.expected:
                 fresh_entry=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
                              and f.fresh(now,.15) and front is not None
                              and front>stop+.10
@@ -679,8 +725,8 @@ class PriorityRace(FusionController):
             elif track.captured_at_s>self.path_entry_stamp:
                 self.path_entry_stamp=track.captured_at_s
                 self.path_entry_count+=1
-            self.phase="PREPARE" if candidate else "STRAIGHT"
-            if (candidate and self.path_entry_count>=2
+            self.phase="PREPARE" if candidate or far_ready else "STRAIGHT"
+            if ((candidate and self.path_entry_count>=2 or far_ready)
                     and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
                     and f.fresh(now,.15) and min(l,r)>near and front>stop+.05):
                 self._begin(direction,"camera_path",now)
@@ -1040,6 +1086,20 @@ class PriorityRace(FusionController):
             # The existing uncertain-geometry duty limit still applies.
             steer=_clamp(steer,-maximum*.20,maximum*.20)
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
+
+    @staticmethod
+    def _far_bend(track,direction):
+        # Forward range (m), not the radial Pure Pursuit target. Require
+        # distributed points and signed lateral growth, not merely offset.
+        if (direction not in (-1,1) or track.perception_mode!="BEND"
+                or track.confidence<.6):
+            return False
+        points=sorted((x,direction*y) for x,y in track.centerline
+                      if .40<=x<=.75 and math.isfinite(y))
+        if len(points)<3 or points[-1][0]-points[0][0]<.10:
+            return False
+        ys=[y for _,y in points]
+        return median(ys)>=.08 and median(ys[-2:])-median(ys[:2])>=.065
 
     def _observed_path_steer(self,track,direction=0):
         # Same rear-axle Pure Pursuit geometry as FusionController.
