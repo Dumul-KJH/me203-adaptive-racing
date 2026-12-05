@@ -1934,6 +1934,96 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertTrue(self.c.failed)
         self.assertEqual(self.c.corner,4)
 
+    def s_near_entry_setup(self,cap=30,integrated=True):
+        self.exam_s_entry_setup(corner=4,cap=cap)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
+                            s_curve_path=integrated).validate()
+        # Short observed bends from the failed 063021 / 063111 runs.
+        # These are snapshot regressions, not a closed-loop replay.
+        self.near_paths=(
+            ((.244409,.025369),(.287498,.069560),(.306488,.087673),
+             (.410347,.139719),(.414731,.196778),(.446693,.248169)),
+            ((.274750,.073766),(.298341,.090882),(.347851,.126176),
+             (.407194,.122811),(.414722,.212991),(.438461,.275269)),
+            ((.283259,-.069180),(.333246,.027997),(.379028,.099028),
+             (.394807,.132530),(.403947,.255200),(.423123,.276285)),
+            ((.298183,-.002541),(.322411,.002355),(.369901,.093420),
+             (.385938,.153705),(.392397,.261727)))
+
+    def test_s_near_entry_recorded_short_bends_both_failed_runs(self):
+        for j,l,r,f in ((0,.190212,.105042,.819311),(2,.254108,.088099,.846268)):
+            self.s_near_entry_setup()
+            for _ in range(3):
+                self.tick(l=l,r=r,f=f)
+            self.far_entry_tick(l=l,r=r,f=f,path=self.near_paths[j],
+                                kind="BEND",curvature=1.87 if j==0 else 2.24)
+            self.assertIsNone(self.c.turn_at)
+            self.far_entry_tick(l=.801015 if j==0 else .286794,r=r,f=f,
+                                path=self.near_paths[j+1],kind="BEND",
+                                curvature=1.96 if j==0 else 2.35)
+            self.assertEqual(self.c.corner,4)
+            self.assertEqual(self.c.phase,"TURN")
+            self.assertEqual(self.c.source,"camera")
+            self.assertFalse(self.c.gate_failure)
+
+    def test_s_near_entry_rejects_duplicate_and_expired_frames(self):
+        self.s_near_entry_setup()
+        self.now+=.10
+        sample=RangeSample(self.now,RangeStatus.OK,.15)
+        samples=SensorData(sample,RangeSample(self.now,RangeStatus.OK,.9),sample)
+        track=with_image_cue(TrackState(self.now,True,centerline=self.near_paths[0],
+                                        confidence=.6,curvature_inv_m=1.87),
+                             ImageCue(),"BEND")
+        for _ in range(4):
+            self.c.step(samples,track,self.now)
+            self.now+=.02
+        self.assertEqual(self.c.path_entry_count,1)
+        self.assertIsNone(self.c.turn_at)
+        self.now+=.20
+        self.far_entry_tick(path=self.near_paths[1],kind="BEND",curvature=1.96)
+        self.assertIsNone(self.c.turn_at)
+
+    def test_s_near_entry_requires_geometry_and_matching_direction(self):
+        for path_sign,kind,curvature,d in ((1,"STRAIGHT",2.,0),
+                                           (1,"BEND",-.7,0),
+                                           (1,"BEND",2.,-1),
+                                           (-1,"BEND",-2.,0),
+                                           (0,"BEND",2.,0)):
+            self.s_near_entry_setup()
+            path=(tuple((x,path_sign*y) for x,y in self.near_paths[0])
+                  if path_sign else tuple((x,.14) for x,y in self.near_paths[0]))
+            for _ in range(3):
+                self.far_entry_tick(path=path,kind=kind,curvature=curvature,d=d)
+            self.assertIsNone(self.c.turn_at)
+
+    def test_s_near_entry_never_overrides_current_safety(self):
+        for l,r,f in ((.15,.15,.10),(.15,.025,.9),(.15,.15,None),
+                      (.15,None,.9)):
+            self.s_near_entry_setup()
+            for _ in range(3):
+                out=self.far_entry_tick(l=l,r=r,f=f,path=self.near_paths[0],
+                                        kind="BEND",curvature=1.87)
+            self.assertIsNone(self.c.turn_at)
+            self.assertEqual(out.motor_pwm,0.)
+
+    def test_s_near_entry_is_scoped_to_integrated_low_cap(self):
+        for cap,integrated in ((100,True),(30,False)):
+            self.s_near_entry_setup(cap=cap,integrated=integrated)
+            for _ in range(3):
+                self.far_entry_tick(path=self.near_paths[0],kind="BEND",curvature=1.87)
+            self.assertIsNone(self.c.turn_at)
+
+    def test_s_near_entry_can_take_over_safe_prior_alignment(self):
+        self.s_near_entry_setup()
+        self.c.post_turn_dir=1
+        for path in self.near_paths[:2]:
+            self.c.last_moving=False
+            self.far_entry_tick(path=path,kind="BEND",curvature=1.87)
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertEqual(self.c.source,"camera")
+        self.assertEqual(self.c.post_turn_dir,0)
+
     def test_s_integrated_far_entry_can_take_over_safe_alignment(self):
         self.far_entry_setup()
         self.c.corner=4
