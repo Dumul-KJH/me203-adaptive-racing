@@ -355,6 +355,7 @@ class PriorityRace(FusionController):
         # Separate recognition of a forthcoming bend from its immediate
         # steering angle. Only real BEND points, distinct recent frames,
         # and the known ordinary-corner direction can authorize entry.
+        entry_geometry=(not uniform_near or (dbg.camera_ok and self._entry_bend_geometry(track,self.expected)))
         far_ready=False
         if (path_mode and self.cap_pct<=30 and self.armed and self.turn_at is None
                 and dbg.camera_ok and 0<=now-track.captured_at_s<=.15
@@ -369,7 +370,7 @@ class PriorityRace(FusionController):
                 self.far_entry_frames.append((stamp,evidence))
             while self.far_entry_frames and now-self.far_entry_frames[0][0]>.18:
                 self.far_entry_frames.popleft()
-            far_ready=(path_kind=="BEND" and track.confidence>=.6
+            far_ready=(entry_geometry and path_kind=="BEND" and track.confidence>=.6
                        and self.cue_direction in (0,self.expected)
                        and self.path_steer_rad is not None
                        and self.expected*self.path_steer_rad>=0.
@@ -783,7 +784,7 @@ class PriorityRace(FusionController):
             # sets the entry point. Expected course direction is a gate,
             # not a substitute for visual path evidence.
             direction=self.expected
-            candidate=(self.path_steer_rad is not None and path_kind=="BEND"
+            candidate=(entry_geometry and self.path_steer_rad is not None and path_kind=="BEND"
                        and direction*self.path_steer_rad>=t.path_entry_rad
                        and track.curvature_inv_m is not None
                        and direction*track.curvature_inv_m>=.6
@@ -1118,8 +1119,10 @@ class PriorityRace(FusionController):
                     pct=min(pct,t.fallback_pct)
                 return self._emit(dbg,steer,pct,"PRIORITY_CAMERA_TURN" if self.source=="camera" else "PRIORITY_US_TURN",dt)
 
-        # Restore straight clearance even on the same tick as _finish().
-        near=straight_near
+        # The 4 cm hard wall guard is independent of the original straight
+        # controller's lateral target, proactive trim, and soft steer clamp.
+        # Keep the latter at their previously field-tested reference.
+        near=p.corner.side_near_m if uniform_near else straight_near
         # P2: straight and prepare have the SAME lateral target. Use
         # derivative only on a distinct complete pair; never differentiate
         # jumps between one-wall and two-wall geometry.
@@ -1155,6 +1158,20 @@ class PriorityRace(FusionController):
             # The existing uncertain-geometry duty limit still applies.
             steer=_clamp(steer,-maximum*.20,maximum*.20)
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
+
+    def _entry_bend_geometry(self,track,direction):
+        # A laterally displaced straight may have a large pursuit angle
+        # and a noisy fitted curvature. Entry needs actual lateral growth
+        # across observed points AND a reasonably nearby observation.
+        # This is an entry gate only; never change active path tracking.
+        if direction not in (-1,1) or track is None:
+            return False
+        points=sorted((x,direction*y) for x,y in track.centerline
+                      if x>0 and math.isfinite(x) and math.isfinite(y))
+        if len(points)<3 or min(math.hypot(x,y) for x,y in points)>self.tune.lookahead_m+.10:
+            return False
+        ys=[y for _,y in points]
+        return median(ys[-2:])-median(ys[:2])>=.065
 
     @staticmethod
     def _far_bend(track,direction):
