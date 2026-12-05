@@ -410,6 +410,29 @@ class PriorityRace(FusionController):
         # steering angle. Only real BEND points, distinct recent frames,
         # and the known ordinary-corner direction can authorize entry.
         entry_geometry=(not uniform_near or (dbg.camera_ok and self._entry_bend_geometry(track,self.expected)))
+        # The same near-bend evidence used by ordinary corners also
+        # applies to integrated C4 entry. Keep its own distinct-frame
+        # count; the existing far/row/sonar alternatives remain intact.
+        near_candidate=(entry_geometry and self.path_steer_rad is not None
+                        and path_kind=="BEND"
+                        and self.expected*self.path_steer_rad>=t.path_entry_rad
+                        and track.curvature_inv_m is not None
+                        and self.expected*track.curvature_inv_m>=.6
+                        and self.cue_direction in (0,self.expected)
+                        and track.captured_at_s>self.cue_stamp)
+        s_near_ready=False
+        if s_path_entry and t.s_curve_path:
+            if not (near_candidate and dbg.camera_ok
+                    and 0<=now-track.captured_at_s<=.15):
+                self.path_entry_count=0
+            elif track.captured_at_s>self.path_entry_stamp:
+                if track.captured_at_s-self.path_entry_stamp>.15:
+                    self.path_entry_count=0
+                self.path_entry_stamp=track.captured_at_s
+                self.path_entry_count=min(2,self.path_entry_count+1)
+            s_near_ready=(near_candidate and self.path_entry_count>=2
+                          and track.captured_at_s==self.path_entry_stamp
+                          and 0<=now-track.captured_at_s<=.15)
         far_ready=False
         if ((path_mode or s_path_entry) and self.cap_pct<=30 and self.armed and self.turn_at is None
                 and dbg.camera_ok and 0<=now-track.captured_at_s<=.15
@@ -820,12 +843,7 @@ class PriorityRace(FusionController):
             # sets the entry point. Expected course direction is a gate,
             # not a substitute for visual path evidence.
             direction=self.expected
-            candidate=(entry_geometry and self.path_steer_rad is not None and path_kind=="BEND"
-                       and direction*self.path_steer_rad>=t.path_entry_rad
-                       and track.curvature_inv_m is not None
-                       and direction*track.curvature_inv_m>=.6
-                       and self.cue_direction in (0,direction)
-                       and track.captured_at_s>self.cue_stamp)
+            candidate=near_candidate
             if not candidate:
                 self.path_entry_count=0
             elif track.captured_at_s>self.path_entry_stamp:
@@ -837,7 +855,7 @@ class PriorityRace(FusionController):
                     and f.fresh(now,.15) and min(l,r)>near and front>stop+.05):
                 self._begin(direction,"camera_path",now)
                 self._pwm=min(self._pwm,t.approach_pct/100.)
-        elif (not handover_now and s_path_entry and far_ready
+        elif (not handover_now and s_path_entry and (far_ready or s_near_ready)
               and (not self.post_turn_dir or (
                    t.s_curve_path and l is not None and r is not None
                    and raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
