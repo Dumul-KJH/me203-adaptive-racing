@@ -666,6 +666,41 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertFalse(self.c.guard_right.active)
         self.assertEqual(self.c.corner,3)
 
+    def test_exam_active_bend_allows_six_cm_without_near_override(self):
+        self.exam_timeout_setup(False)
+        for _ in range(3):
+            out=self.tick(l=.24,r=.065,path=self.bend,kind="BEND",curvature=2.)
+        self.assertFalse(self.c.guard_right.active)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_exam_active_bend_four_cm_still_stops(self):
+        self.exam_timeout_setup(False)
+        for _ in range(2):
+            out=self.tick(l=.26,r=.04,path=self.bend,kind="BEND",curvature=2.)
+        self.assertTrue(self.c.guard_right.active)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,2)
+
+    def test_exam_straight_keeps_eight_cm_guard(self):
+        self.c.cap_pct=30
+        self.arm()
+        self.tick(l=.24,r=.065)
+        self.assertTrue(self.c.guard_right.active)
+
+    def test_exam_high_cap_bend_keeps_eight_cm_guard(self):
+        self.start_path_trial()
+        self.tick(l=.24,r=.065,path=self.bend,kind="BEND",curvature=2.)
+        self.assertTrue(self.c.guard_right.active)
+
+    def test_exam_bend_exit_requires_original_straight_clearance(self):
+        self.exam_timeout_setup(False)
+        for _ in range(7):
+            self.tick(l=.24,r=.065,path=((.2,0.),(.35,0.),(.5,0.)),
+                      kind="STRAIGHT",curvature=0.,heading=0.)
+        self.assertEqual(self.c.corner,2)
+        self.assertFalse(self.c.guard_right.active)
+
     def test_default_legacy(self):
         self.assertFalse(Tuning().validate().priority_control)
         with self.assertRaises(ValueError):
