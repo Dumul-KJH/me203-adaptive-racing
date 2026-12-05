@@ -26,6 +26,33 @@ from racing.field.race_session import CameraLogger
 NAMES=("left","front","right")
 
 
+def alignment(left,right,side_offset_m,width_min_m,width_max_m,target_cm,tolerance_cm):
+    """Approximate lateral offset only in a straight, parallel corridor."""
+    if left is None or right is None:
+        return None,"UNKNOWN"
+    width=left+right+2*side_offset_m
+    if not width_min_m<=width<=width_max_m:
+        return None,"NON_CORRIDOR"
+    offset=(left-right)*50.
+    error=offset-target_cm
+    if abs(error)<=tolerance_cm:
+        return offset,"OK"
+    return offset,"MOVE LEFT" if error>0 else "MOVE RIGHT"
+
+
+def live_position(samples,now,fusion,target_cm,tolerance_cm):
+    values={n:samples[n].distance_m if samples[n].fresh(now,.15) else None for n in NAMES}
+    offset,hint=alignment(values["left"],values["right"],
+                         fusion.ultrasonic.side_sensor_offset_m,
+                         fusion.track.width_min_m,fusion.track.width_max_m,
+                         target_cm,tolerance_cm)
+    def cm(value):
+        return "--" if value is None else f"{100*value:.1f}"
+    off="--" if offset is None else f"{offset:+.1f}"
+    return (f"L={cm(values['left'])} F={cm(values['front'])} R={cm(values['right'])} cm"
+            f" | offset={off} cm (right +) | target={target_cm:+.1f} | {hint}")
+
+
 def summarize(rows, baseline, expected):
     usable=[r for r in rows if r["usable"]]
     valid=[r for r in usable if r["row"]>0]
@@ -46,6 +73,8 @@ def summarize(rows, baseline, expected):
                 and 0<=r["now_s"]-float(r[n+"_captured_at_s"])<=.15}
         result[n+"_median_cm"]=100*median(ranges.values()) if ranges else None
         result[n+"_samples"]=len(ranges)
+    l,r=result["left_median_cm"],result["right_median_cm"]
+    result["offset_est_cm"]=(l-r)/2. if l is not None and r is not None else None
     return result
 
 
@@ -78,6 +107,7 @@ def collect(hw,worker,rec,run,args):
     last_stamp=None
     start=clock()
     i=0
+    last_display=-float("inf")
     expected=-1 if args.corner==5 else 1
     print("Place car on straight before corner; Enter=mark stationary position; q=finish.")
     print("First mark is baseline (0 cm). Then move forward by %.1f cm per mark."%args.step_cm,flush=True)
@@ -93,11 +123,16 @@ def collect(hw,worker,rec,run,args):
             sensors=SensorData(*(samples[n] for n in NAMES))
             worker.sonar_snapshot=sensors
             now=clock()
+            if now-last_display>=.35:
+                status=live_position(samples,now,worker.fusion,args.offset_cm,args.tolerance_cm)
+                print("\r"+status.ljust(110),end="",flush=True)
+                last_display=now
             try:
                 mark=marks.get_nowait()
             except Empty:
                 mark=None
             if mark is not None:
+                print(flush=True)
                 if mark.lower()=="q":
                     break
                 if active is not None:
@@ -140,7 +175,7 @@ def collect(hw,worker,rec,run,args):
                 rec.event("station_result",result)
                 (run/"stations.json").write_text(json.dumps(results,indent=2,allow_nan=False)+"\n")
                 stream.flush()
-                print(json.dumps(result,ensure_ascii=False),flush=True)
+                print("\n"+json.dumps(result,ensure_ascii=False),flush=True)
                 print("MOVE %.1f cm, stop, then press Enter. At the corner limit type q."%args.step_cm,flush=True)
                 active=None
     if active is not None:
@@ -154,12 +189,16 @@ def main(argv=None):
     ap.add_argument("--condition",required=True,help="lighting/track/setup label")
     ap.add_argument("--step-cm",type=float,default=5.)
     ap.add_argument("--hold",type=float,default=1.)
+    ap.add_argument("--offset-cm",type=float,default=4.,help="target right-positive offset for display only")
+    ap.add_argument("--tolerance-cm",type=float,default=1.,help="alignment display tolerance")
     ap.add_argument("--seconds",type=float,default=120.)
     ap.add_argument("--measurements",type=Path,default=Path("config/field_target_tight.json"))
     ap.add_argument("--out-base",type=Path,default=Path("logs/field/corner_calibration"))
     args=ap.parse_args(argv)
     if not (1<=args.step_cm<=20 and .6<=args.hold<=3 and 5<=args.seconds<=300):
         ap.error("step-cm 1..20, hold .6..3 s, seconds 5..300")
+    if not (-10<=args.offset_cm<=10 and .2<=args.tolerance_cm<=3):
+        ap.error("offset-cm -10..10, tolerance-cm .2..3")
     raw=args.measurements.read_bytes()
     data=json.loads(raw)
     res=profiles.resolve(data,"target-100")
@@ -180,6 +219,7 @@ def main(argv=None):
                         metadata=dict(tool="corner_calibrate",dry=True,actuator_opened=False,
                                       corner=args.corner,condition=args.condition,
                                       step_cm=args.step_cm,hold_s=args.hold,
+                                      target_offset_cm=args.offset_cm,tolerance_cm=args.tolerance_cm,
                                       frame_orientation="raw PiCam; pipeline rotates 180 deg",
                                       measurements_sha256=hashlib.sha256(raw).hexdigest(),
                                       fusion_params=asdict(res.fusion),perception_params=asdict(perception)))

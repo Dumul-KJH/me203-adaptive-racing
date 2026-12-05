@@ -1,5 +1,5 @@
 import unittest
-from racing.field.corner_calibrate import summarize
+from racing.field.corner_calibrate import summarize, alignment
 
 
 def row(y,d=0,b=0,valid=1,stamp=1.):
@@ -17,6 +17,16 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(s["row_delta"],19)
         self.assertEqual(s["matching"],2)
         self.assertEqual(s["left_samples"],1)
+    def test_alignment(self):
+        args=(.075,.40,.50,4.,1.)
+        offset,hint=alignment(.19,.11,*args)
+        self.assertAlmostEqual(offset,4.)
+        self.assertEqual(hint,"OK")
+        self.assertEqual(alignment(.15,.15,*args)[1],"MOVE RIGHT")
+        self.assertEqual(alignment(.23,.07,*args)[1],"MOVE LEFT")
+        self.assertEqual(alignment(None,.11,*args),(None,"UNKNOWN"))
+        self.assertEqual(alignment(.50,.11,*args),(None,"NON_CORRIDOR"))
+
     def test_missing_baseline(self):
         s=summarize([row(0),row(70,d=1)],None,1)
         self.assertIsNone(s["bilateral_row_median"])
