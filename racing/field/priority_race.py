@@ -385,8 +385,39 @@ class PriorityRace(FusionController):
             if confirmed==self._turn_dir:
                 self.opening_seen=True
             if now-self.turn_at>t.turn_max_s:
-                self.failed=True
-                return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
+                # Exam-only recovery at the existing watchdog boundary.
+                # Before this point the baseline steering, path tracking,
+                # and exit behavior are unchanged. Never extend powered
+                # turning past the deadline or infer a measured pose.
+                eligible=(path_mode and self.cap_pct<=30
+                          and (self.path_strong_bend or self.opening_seen))
+                weak_path=(self.path_steer_rad is None
+                           or abs(self.path_steer_rad)<=.10)
+                corridor=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                          and f.fresh(now,.15) and front is not None
+                          and front>stop+.10 and normal and not opening
+                          and self._normal(raw_l.distance_m,raw_r.distance_m)
+                          and not self._opening(raw_l.distance_m,raw_r.distance_m)
+                          and min(raw_l.distance_m,raw_r.distance_m)>=near+.02
+                          and not left_near and not right_near)
+                # Preserve the predictive inner-wall guard at handover.
+                inner_raw=raw_l if self._turn_dir>0 else raw_r
+                inner_guard=self.guard_left if self._turn_dir>0 else self.guard_right
+                inner_risk=(t.progressive_turn and inner_raw.fresh(now,.15)
+                            and inner_raw.distance_m<=t.turn_clearance_m
+                            and inner_guard.closing_mps>=.10
+                            and inner_raw.distance_m-.15*inner_guard.closing_mps<=near)
+                if eligible and weak_path and corridor and not inner_risk:
+                    self._finish()
+                    self.exit_evidence="assumed_corridor_timeout"
+                    self.cue_stamp=max(self.cue_stamp,track.captured_at_s)
+                    self.path_entry_stamp=max(self.path_entry_stamp,track.captured_at_s)
+                else:
+                    # An eligible turn may recheck fresh evidence while
+                    # stopped; the independent persistent-stop watchdog
+                    # still ends the run. No additional turning motion.
+                    self.failed=not eligible
+                    return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
         # During an active bend, anticipate the inner wall using
         # distinct raw echoes. Limit the prediction to the 12 cm
         # clearance band so a distant/noisy echo cannot trigger it.
