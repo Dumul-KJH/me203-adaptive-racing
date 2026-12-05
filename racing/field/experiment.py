@@ -791,8 +791,8 @@ def dry_params(res):
     return res
 
 
-def camera_perception(data, fixed_pitch=False):
-    """Build B's perception from local calibration; do not trust sonar for camera pose."""
+def camera_perception(data, fixed_pitch=False, sonar_fusion=False):
+    """Default fixed calibration; explicitly opted-in bounded sonar correction."""
     import math
     from racing.fusion.params import PerceptionParams, BoundaryParams
     c = data.get("camera", {})
@@ -803,6 +803,19 @@ def camera_perception(data, fixed_pitch=False):
                          vfov_rad=math.radians(c["vfov_deg"]), lens_x_m=float(c["lens_x_m"]),
                          lens_y_m=float(c["lens_y_m"]), estimate_roll_height=False,
                          estimate_pitch_from_front=False, estimate_pitch=not fixed_pitch)
+    if sonar_fusion:
+        front = data.get("ultrasonic",{}).get("front",{})
+        x = front.get("x_m")
+        if x is None or front.get("yaw_deg") != 0:
+            raise Failed("camera sonar fusion requires front sensor x_m and yaw_deg=0")
+        delta=float(x)-p.lens_x_m
+        if not math.isfinite(delta) or not -.10<=delta<=.15:
+            raise Failed("camera sonar fusion: invalid front sensor to lens offset")
+        p=replace(p,front_sensor_ahead_of_lens_m=delta,
+                  estimate_pitch=True,estimate_pitch_from_front=True,
+                  estimate_roll_height=True,max_pitch_change_rad=math.radians(.8),
+                  max_roll_rad=math.radians(1.),height_frac_range=(.90,1.10),
+                  pitch_alpha=.20,calib_alpha=.05)
     issues = p.problems() + BoundaryParams().problems()
     if issues:
         raise Failed("camera-control: " + "; ".join(issues))
@@ -827,8 +840,15 @@ def race_once(ctx: Ctx, res, dry: bool, max_run_s: float, label: str) -> tuple:
     store_path = ctx.store.path
     prev = ctx.session.state["runs"][-1] if ctx.session.state["runs"] else None
     fixed_pitch = getattr(ctx.args, "camera_fixed_pitch", False)
-    perception = camera_perception(ctx.data, fixed_pitch=fixed_pitch) if getattr(ctx.args, "camera_control", False) else None
-    if perception is not None and fixed_pitch:
+    sonar_fusion=False
+    if res.profile.name.startswith("target-") and os.environ.get("ME203_TARGET_TUNE_FILE"):
+        from racing.field.target_tune import load_tuning
+        sonar_fusion=load_tuning(os.environ["ME203_TARGET_TUNE_FILE"]).camera_sonar_fusion
+    perception = camera_perception(ctx.data, fixed_pitch=fixed_pitch,
+                                   sonar_fusion=sonar_fusion) if getattr(ctx.args, "camera_control", False) else None
+    if perception is not None and sonar_fusion:
+        ctx.echo("  experimental camera/sonar fusion: bounded pose correction (racing only)")
+    elif perception is not None and fixed_pitch:
         ctx.echo("  experimental camera pitch: fixed at measured resting calibration (racing only)")
     lookahead = getattr(ctx.args, "camera_lookahead_m", None)
     if perception is not None and lookahead is not None:
@@ -959,7 +979,7 @@ def phase_race(ctx: Ctx) -> int:
     hybrid = os.environ.get("ME203_SIDE_TURN") in ("3", "4", "5")
     if os.environ.get("ME203_SIDE_TURN") in ("2", "3", "4", "5"):
         modes = a.get("modes", {})
-        if end.get("end_reason") != "max_run_s" or sum(modes.get(m,0) for m in ("US_ONLY", "TARGET_STRAIGHT", "TARGET_CRUISE")) < 10:
+        if end.get("end_reason") != "max_run_s" or sum(modes.get(m,0) for m in ("US_ONLY", "TARGET_STRAIGHT", "TARGET_CRUISE", "TARGET_DIRECT_STRAIGHT", "CAMERA_FUSED_STRAIGHT")) < 10:
             problems.append("V2 start not verified: align car in a straight, centred corridor and repeat dry run")
     if getattr(args, "camera_control", False):
         guidance = end.get("camera_guidance", {})

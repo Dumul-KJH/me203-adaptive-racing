@@ -52,6 +52,7 @@ class Tuning:
     c6_recenter_pct: float = 30
     direct_straight: bool = False
     predictive_corner: bool = False
+    camera_sonar_fusion: bool = False
 
     def validate(self):
         ranges = {
@@ -75,6 +76,8 @@ class Tuning:
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.camera_sonar_fusion) is not bool:
+            raise ValueError("camera_sonar_fusion must be a boolean")
         if type(self.predictive_corner) is not bool:
             raise ValueError("predictive_corner must be a boolean")
         if type(self.direct_straight) is not bool:
@@ -354,10 +357,14 @@ class TunedTargetRace(TargetRace):
         self._direct = DirectStraightEvidence()
         self._preview = DirectStraightEvidence()
         self._preview_dir = 0
+        self._camera_lead = DirectStraightEvidence()
+        self._camera_lead_kind = None
+        self._camera_lead_mode = ""
         self._echo_left = SideEchoCheck()
         self._echo_right = SideEchoCheck()
 
     def step(self, sensors, track, now_s):
+        self._camera_lead_mode = ""
         left, lp = self._echo_left.update(sensors.left, now_s)
         right, rp = self._echo_right.update(sensors.right, now_s)
         cmd = super().step(SensorData(left, sensors.front, right), track, now_s)
@@ -369,9 +376,16 @@ class TunedTargetRace(TargetRace):
             self._direct.reset()
             self._preview.reset()
             self._preview_dir = 0
+            self._camera_lead.reset()
+            self._camera_lead_kind = None
             self.debug.target_pwm = 0.
             self.debug.mode = "SIDE_ECHO_CHECK"
             return ControlCommand(0.,cmd.steering_rad)
+        if cmd.motor_pwm<=0:
+            self._camera_lead.reset()
+            self._camera_lead_kind=None
+        elif self._camera_lead_mode and self.debug.mode in ("US_ONLY","CAM_ASSIST"):
+            self.debug.mode=self._camera_lead_mode
         return cmd
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
@@ -391,8 +405,38 @@ class TunedTargetRace(TargetRace):
             self._assist = True
             self._slow_until = now_s+.25
             self._c6_mode = "C6_PREVIEW"
+            self._camera_lead.reset()
+            self._camera_lead_kind=None
             return max(steer,min(self.p.vehicle.max_steering_rad,
                                  max(angle,.65*self.p.vehicle.max_steering_rad)))
+        # A fresh camera path leads steering on ordinary clear geometry,
+        # not only after the side-opening threshold. Retain the C6 and
+        # committed-turn state machines and the base near-wall guard.
+        proposal=None
+        if (t.camera_sonar_fusion and self._armed and not self._candidate
+                and not self._turn_dir and self._c6_since is None
+                and not self._uncertain and not self._assist and angle is not None):
+            from racing.field.camera_fusion import camera_lead_command
+            proposal=camera_lead_command(v,left,right,front,angle,steer,us_steer,
+                                         self._normal(left,right),self.p.speed.front_stop_m,
+                                         t.entry_m,self.p.vehicle.max_steering_rad)
+        kind=proposal[0] if proposal is not None else None
+        if kind!=self._camera_lead_kind:
+            self._camera_lead.reset()
+            self._camera_lead_kind=kind
+        if self._camera_lead.observe(proposal is not None,v.captured_at_s if proposal else None):
+            self._preview.reset()
+            self._preview_dir=0
+            self._early_dir=self._early_count=0
+            self._early_stamp=None
+            if kind=="straight":
+                self._camera_lead_mode="CAMERA_FUSED_STRAIGHT"
+            else:
+                self._camera_lead_mode="CAMERA_FUSED_ENTRY"
+                self._early_active=True
+                self._assist=True
+                self._slow_until=now_s+.25
+            return proposal[1]
         # Earlier than the historical 19 cm inner-wall / delta gate.
         # Use two agreeing fresh camera frames, then steer proportionally
         # rather than committing full lock before the opening exists.
@@ -452,6 +496,8 @@ class TunedTargetRace(TargetRace):
             self._direct.reset()
             self._preview.reset()
             self._preview_dir = 0
+            self._camera_lead.reset()
+            self._camera_lead_kind=None
             return baseline
         t, v = self.tune, self._vision
         now = self._prev_now

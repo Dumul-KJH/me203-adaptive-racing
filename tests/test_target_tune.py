@@ -13,6 +13,29 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_camera_lead_command(self):
+        from racing.field.camera_fusion import camera_lead_command
+        v=TrackState(1.,True,centerline=((.2,0.),(.35,.04),(.5,.1)),
+                     curvature_inv_m=1.4,corner_distance_m=.4,confidence=.8)
+        args=dict(track=v,left=.16,right=.15,front=.8,angle=.16,steer=.03,
+                  us_steer=.03,normal=True,stop=.335,entry=.9,max_steer=.384)
+        mode,angle=camera_lead_command(**args)
+        self.assertEqual(mode,"left")
+        self.assertGreater(angle,.03)
+        for change in (dict(front=.4),dict(right=.07),dict(normal=False),
+                       dict(track=replace(v,confidence=.4)),dict(steer=-.15),
+                       dict(track=replace(v,curvature_inv_m=-1.4))):
+            self.assertIsNone(camera_lead_command(**dict(args,**change)))
+        w=replace(v,left_boundary=((.2,.18),(.6,.18)),
+                  right_boundary=((.2,-.12),(.6,-.12)),
+                  centerline=((.2,.03),(.4,.03),(.6,.03)),
+                  heading_error_rad=0.,lateral_error_m=.03,
+                  curvature_inv_m=0.,corner_distance_m=None)
+        self.assertEqual(camera_lead_command(**dict(args,track=w,left=.18,right=.12))[0],"straight")
+        self.assertIsNone(camera_lead_command(**dict(args,track=replace(w,lateral_error_m=-.2))))
+        with self.assertRaises(ValueError):
+            replace(Tuning(),camera_sonar_fusion=1).validate()
+
     def test_predictive_turn_and_open_path(self):
         v=TrackState(1.,True,centerline=((.2,0),(.35,.04),(.5,.10)),
                      curvature_inv_m=1.4,corner_distance_m=.4,confidence=.8)

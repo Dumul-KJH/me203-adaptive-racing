@@ -65,6 +65,8 @@ class CameraLogger:
         self.error: Optional[str] = None
         self.perception = None
         self.fusion = None
+        self.sonar_fusion = False
+        self.sonar_snapshot = None  # immutable SensorData; main loop publishes
         self.latest = None  # immutable (TrackState, debug fields) snapshot
         self.ready = threading.Event()
 
@@ -81,8 +83,12 @@ class CameraLogger:
                 from racing.fusion.run_course import RacingCamera, _prepare_for
                 from racing.fusion.perception import WallPerception
                 from racing.fusion.params import BoundaryParams
+                perception_cls = WallPerception
+                if self.sonar_fusion:
+                    from racing.field.camera_fusion import GuardedWallPerception
+                    perception_cls = GuardedWallPerception
                 pipeline = RacingCamera(lambda: frame, _prepare_for(self.perception),
-                                        WallPerception(self.perception, self.fusion), BoundaryParams(),
+                                        perception_cls(self.perception, self.fusion), BoundaryParams(),
                                         clock=lambda: captured)
                 # Field-only experimental boundary; leave B's official runner unchanged.
                 from racing.field.camera_boundary import extract_boundary
@@ -97,7 +103,20 @@ class CameraLogger:
                 self.frames += 1
                 self.rec.frame(frame, self.frames, start, captured)
                 if self.perception is not None:
-                    track = pipeline(captured, None)
+                    snapshot = None
+                    if self.sonar_fusion:
+                        from racing.field.camera_fusion import calibration_snapshot
+                        snapshot = calibration_snapshot(self.sonar_snapshot,captured)
+                    track = pipeline(captured, snapshot)
+                    if self.sonar_fusion and self.frames % 5 == 0:
+                        d = pipeline.perception.debug
+                        self.rec.event("camera_sonar_fusion",dict(
+                            captured_at_s=captured,mode=d.mode,pitch_source=d.pitch_source,
+                            pitch_rad=d.pitch_rad,roll_rad=d.roll_rad,height_m=d.height_m,
+                            calibrated=d.calibrated,camera_front_m=d.front_range_m,
+                            sonar_front_m=None if snapshot is None else snapshot.front.distance_m,
+                            sonar_left_m=None if snapshot is None else snapshot.left.distance_m,
+                            sonar_right_m=None if snapshot is None else snapshot.right.distance_m))
                     self.latest = (track, tuple(pipeline.log_fields()))
                     self.ready.set()
         except Exception as error:                     # guidance consumer detects worker failure
@@ -133,6 +152,8 @@ class CameraGuidance:
     def __call__(self, now, sensors):
         from racing.interfaces import TrackState
         self.steps += 1
+        if getattr(self.worker,"sonar_fusion",False):
+            self.worker.sonar_snapshot = sensors
         latest = self.worker.latest
         if latest is not None and not self.worker.error:
             track, self.fields = latest
@@ -254,6 +275,7 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
     guidance = None
     if perception is not None:
         camera.perception, camera.fusion = perception, resolved.fusion
+        camera.sonar_fusion = bool(getattr(getattr(inner,"tune",None),"camera_sonar_fusion",False))
         guidance = CameraGuidance(camera, resolved.fusion.camera, dry or hybrid)
     end = {"end_reason": "max_run_s", "dry": dry}
     rec.set_phase("RACE")

@@ -35,6 +35,32 @@ class CameraGuidanceTest(unittest.TestCase):
                 with self.assertRaisesRegex(SupervisorStop, "CAMERA_GUIDANCE_LOST"):
                     CameraGuidance(w, p, False)(10.0, None)
 
+    def test_fusion_snapshot_and_geometry(self):
+        from racing.field.camera_fusion import calibration_snapshot
+        from racing.interfaces import RangeSample, RangeStatus, SensorData
+        def ok(at,d):return RangeSample(at,RangeStatus.OK,d)
+        raw=SensorData(ok(9.95,.15),ok(9.97,.70),ok(9.99,.15))
+        self.assertEqual(calibration_snapshot(raw,10.),raw)
+        stale=calibration_snapshot(raw,10.2)
+        self.assertEqual(stale.front.status,RangeStatus.MISSING)
+        self.assertEqual(stale.left.status,RangeStatus.MISSING)
+        skew=calibration_snapshot(SensorData(ok(9.90,.15),raw.front,ok(9.99,.15)),10.)
+        self.assertEqual(skew.left.status,RangeStatus.MISSING)
+        self.assertEqual(skew.right.status,RangeStatus.MISSING)
+        future=calibration_snapshot(SensorData(raw.left,ok(10.01,.70),raw.right),10.)
+        self.assertEqual(future.front.status,RangeStatus.MISSING)
+        w=worker(TrackState(10.,True,centerline=((.4,0.),),confidence=.8))
+        w.sonar_fusion=True
+        CameraGuidance(w,FusionParams().camera,True)(10.,raw)
+        self.assertIs(w.sonar_snapshot,raw)
+        data={"camera":{"height_m":.025,"tilt_deg":11.8,"vfov_deg":41.4,
+                        "lens_x_m":.21,"lens_y_m":.005},
+              "ultrasonic":{"front":{"x_m":.261,"yaw_deg":0}}}
+        p=camera_perception(data,fixed_pitch=True,sonar_fusion=True)
+        self.assertTrue(p.estimate_pitch_from_front and p.estimate_roll_height)
+        self.assertAlmostEqual(p.front_sensor_ahead_of_lens_m,.051)
+        self.assertFalse(p.problems())
+
     def test_local_geometry(self):
         p = camera_perception({"camera": {"height_m": 0.025, "tilt_deg": 11.8,
                                          "vfov_deg": 41.4, "lens_x_m": 0.21,
