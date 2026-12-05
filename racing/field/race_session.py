@@ -10,6 +10,7 @@ calls controller.step(), maps the command with ``to_car_command`` and drives
     * the camera (if wanted) is recorded by ONE background thread into the run's
       video; optional camera guidance uses the same single background owner.
 """
+import os
 import threading
 import time
 from pathlib import Path
@@ -201,7 +202,15 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     trial.stop("supervised_stop_" + (self.debug.stop_reason or self.debug.mode))
                 return command
         controller_cls = RawTrialController
-    controller = controller_cls(trial if trial is not None else FusionController(resolved.fusion), resolved.supervisor)
+    if os.environ.get("ME203_SIDE_TURN") == "1":
+        if perception is not None or trial is not None or shadow is not None:
+            raise ValueError("side-turn field test requires ultrasonic-only mode")
+        from racing.field.side_turn import SideTurnFusion
+        inner = SideTurnFusion(resolved.fusion)
+        rec.event("side_turn_experiment", {"enabled": True})
+    else:
+        inner = trial if trial is not None else FusionController(resolved.fusion)
+    controller = controller_cls(inner, resolved.supervisor)
     adapter = CommandAdapter(resolved.steering_map, resolved.hw, rec, full_lock_at_max,
                              mapped_observer=trial.mapped if trial is not None else
                              shadow.mapped if shadow is not None else None)
