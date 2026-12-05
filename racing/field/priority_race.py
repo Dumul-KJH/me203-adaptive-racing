@@ -34,6 +34,8 @@ class WallGuard:
         self.contact=False
         self.stamp=-math.inf
         self.clear_count=0
+        self.distance=None
+        self.closing_mps=0.
 
     def observe(self,sample,now,near):
         if not sample.fresh(now,.15):
@@ -41,8 +43,13 @@ class WallGuard:
             return
         if sample.captured_at_s<=self.stamp:
             return
+        dt=sample.captured_at_s-self.stamp
+        distance=sample.distance_m
+        self.closing_mps=(max(0.,(self.distance-distance)/dt)
+                          if self.distance is not None and 0<dt<=.20 else 0.)
+        self.distance=distance
         self.stamp=sample.captured_at_s
-        if sample.distance_m<=near:
+        if distance<=near:
             self.active=True
             self.contact=self.contact or sample.distance_m<.03
             self.clear_count=0
@@ -263,10 +270,15 @@ class PriorityRace(FusionController):
         # P1: hard stops are never changed by camera/line configuration.
         if self.failed:
             return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
-        if lp or rp:
-            return self._stop(dbg,"SIDE_ECHO_CHECK")
-        if front is not None and front<=stop:
-            return self._stop(dbg,"FRONT_STOP")
+        # A raw close echo can be pending confirmation, but must not
+        # leave a toward-wall steering command in place while stopped.
+        if lp or rp or (front is not None and front<=stop):
+            if self.guard_left.active != self.guard_right.active:
+                d=-1 if self.guard_left.active else 1
+                self.requested=self._steer=d*maximum*p.corner.side_near_steer_frac
+            elif self.guard_left.active and self.guard_right.active:
+                self.requested=self._steer=0.
+            return self._stop(dbg,"SIDE_ECHO_CHECK" if lp or rp else "FRONT_STOP")
         if not self.armed:
             ready=(normal and min(l,r)>=.10 and abs(l-r)<=.10
                    and front is not None and front>stop)
@@ -308,7 +320,22 @@ class PriorityRace(FusionController):
             if now-self.turn_at>t.turn_max_s:
                 self.failed=True
                 return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
+        # During an active bend, anticipate the inner wall using
+        # distinct raw echoes. Limit the prediction to the 12 cm
+        # clearance band so a distant/noisy echo cannot trigger it.
+        # Do not alter the 8 cm hard guard or the straight 6 cm target.
+        if self.phase in ("TURN","RECOVER"):
+            inner_guard=self.guard_left if self._turn_dir>0 else self.guard_right
+            inner_raw=raw_l if self._turn_dir>0 else raw_r
+            if (inner_raw.fresh(now,.15) and inner_raw.distance_m<=t.turn_clearance_m
+                    and inner_guard.closing_mps>=.10
+                    and inner_raw.distance_m-.15*inner_guard.closing_mps<=near):
+                inner_guard.active=True
+                inner_guard.clear_count=0
+                left_near=self.guard_left.active
+                right_near=self.guard_right.active
         if left_near and right_near:
+            self.requested=self._steer=0.
             return self._stop(dbg,"PRIORITY_BOTH_NEAR")
         if left_near or right_near:
             d=-1 if left_near else 1
@@ -327,9 +354,12 @@ class PriorityRace(FusionController):
             guard=self.guard_left if left_near else self.guard_right
             mode="PRIORITY_NEAR_LEFT" if left_near else "PRIORITY_NEAR_RIGHT"
             was_away=d*self._steer>0.
+            # Emergency target bypasses only the software slew limiter;
+            # actual servo motion still takes time. Stop on the reversal
+            # tick, and hold zero on repeated unsafe/unknown observations.
+            self._steer=d*maximum*p.corner.side_near_steer_frac
             self._pwm=min(self._pwm,t.fallback_pct/100.)
-            out=self._emit(dbg,d*maximum*p.corner.side_near_steer_frac,
-                           t.fallback_pct,mode,dt)
+            out=self._emit(dbg,self._steer,t.fallback_pct,mode,dt)
             if (guard.contact or not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15)
                     or not was_away or d*out.steering_rad<=0.):
                 return self._stop(dbg,mode)
@@ -367,7 +397,12 @@ class PriorityRace(FusionController):
                         # ridge proxy, NOT a localized corner vertex.
                         # Only a fresh matching directional cue qualifies.
                         ready=(ready and dbg.camera_ok
-                               and self.cue_direction==self.armed_direction
+                               and (self.cue_direction==self.armed_direction
+                                    or (not self.cue_direction and not cue.bilateral
+                                        and ((self.armed_direction>0 and cue.right_span>=5
+                                              and cue.right_span>=cue.left_span+3)
+                                             or (self.armed_direction<0 and cue.left_span>=5
+                                                 and cue.left_span>=cue.right_span+3))))
                                and self.camera_row>=t.camera_turn_row_px)
                 else:
                     if front is not None and front<=t.turn_start_m and front>stop+.05:
@@ -509,6 +544,10 @@ class PriorityRace(FusionController):
             steer=self._line_steer(l,r,pair,near,maximum,
                                   offset=0. if self.corner==5 else t.race_line_offset_m)
             pct=t.straight_pct
+            if t.camera_turn_row_px>0 and self.phase=="PREPARE":
+                pct=min(pct,t.approach_pct)
+                # No delayed duty target while waiting for the row gate.
+                self._pwm=min(self._pwm,pct/100.)
             if front is None or front<=stop+.10:
                 pct=min(pct,t.fallback_pct)
             return self._emit(dbg,steer,pct,"PRIORITY_PREPARE" if self.phase=="PREPARE" else "PRIORITY_STRAIGHT",dt)

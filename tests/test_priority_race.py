@@ -16,11 +16,11 @@ class PriorityRaceTests(unittest.TestCase):
                        turn_start_m=.80)
         self.c=PriorityRace(FusionParams(),100,self.t)
         self.now=1.
-    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False,row=0.):
+    def tick(self,l=.15,r=.15,f=.9,d=0,bilateral=False,row=0.,ls=0,rs=0):
         self.now+=.1
         s=lambda x:RangeSample(self.now,RangeStatus.INVALID) if x is None else RangeSample(self.now,RangeStatus.OK,x)
         v=with_image_cue(TrackState(self.now,True,centerline=((.2,0.),),
-                                    confidence=.8),ImageCue(d,bilateral,center_row=row))
+                                    confidence=.8),ImageCue(d,bilateral,left_span=ls,right_span=rs,center_row=row))
         out=self.c.step(SensorData(s(l),s(f),s(r)),v,self.now)
         self.c.last_moving=out.motor_pwm>0
         return out
@@ -241,8 +241,31 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.phase,"PREPARE")
         self.tick(f=.93,d=0,row=85.)
         self.assertEqual(self.c.phase,"PREPARE")
-        self.tick(f=.93,d=1,row=85.)
+        self.tick(f=.93,d=-1,row=85.)
+        self.assertEqual(self.c.phase,"PREPARE")
+        self.assertLessEqual(self.c.debug.target_pwm,.50)
+        self.tick(f=.93,d=0,row=85.,ls=2,rs=9)
         self.assertEqual(self.c.phase,"TURN")
+
+    def test_emergency_steering_bypasses_slew_on_pending_echo(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        self.c._steer=.35
+        out=self.tick(l=.07,f=.79)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertLess(out.steering_rad,0.)
+        self.assertEqual(self.c.debug.mode,"SIDE_ECHO_CHECK")
+
+    def test_predictive_inner_wall_guard(self):
+        self.arm()
+        self.tick(f=.79,d=1)
+        self.tick(f=.79)
+        self.c._steer=.35
+        out=self.tick(l=.11,f=.79)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_NEAR_LEFT")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertLess(out.steering_rad,0.)
 
     def test_six_cm_offset_and_narrow_corridor_limit(self):
         self.c=PriorityRace(FusionParams(),100,replace(self.t,race_line_offset_m=.06))
