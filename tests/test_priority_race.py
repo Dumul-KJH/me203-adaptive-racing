@@ -243,9 +243,49 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.phase,"PREPARE")
         self.tick(f=.93,d=-1,row=85.)
         self.assertEqual(self.c.phase,"PREPARE")
-        self.assertLessEqual(self.c.debug.target_pwm,.50)
+        self.assertAlmostEqual(self.c.debug.target_pwm,.80)
+        self.tick(f=.93,d=0,row=85.,ls=2,rs=9)
+        self.assertEqual(self.c.phase,"PREPARE")
         self.tick(f=.93,d=0,row=85.,ls=2,rs=9)
         self.assertEqual(self.c.phase,"TURN")
+        self.assertLessEqual(self.c._pwm,.50)
+
+    def test_row_gate_expiry_stops_not_straight(self):
+        self.enable_progressive(immediate=True)
+        self.c.tune=replace(self.c.tune,camera_turn_row_px=65.)
+        self.arm()
+        self.tick(d=1,row=60.)
+        self.c.cue_at=self.now-2.
+        out=self.tick(row=61.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_CAMERA_GATE_EXPIRED")
+        self.assertEqual(self.tick(d=1,row=70.).motor_pwm,0.)
+
+    def test_missed_opening_stops_even_with_near_guard(self):
+        self.enable_progressive(immediate=True)
+        self.c.tune=replace(self.c.tune,camera_turn_row_px=65.)
+        self.arm()
+        self.tick(d=1,row=60.)
+        self.tick(l=.41,r=.04,row=60.)
+        out=self.tick(l=.41,r=.04,row=60.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_CAMERA_GATE_MISSED")
+
+    def test_soft_offset_yields_without_pace_penalty(self):
+        self.c=PriorityRace(FusionParams(),100,replace(self.t,race_line_offset_m=.06))
+        self.arm()
+        for _ in range(4):
+            out=self.tick(l=.18,r=.099)
+        self.assertAlmostEqual(self.c.debug.target_pwm,.80)
+        self.assertGreaterEqual(out.steering_rad,0.)
+
+    def test_very_close_wall_never_powers_escape(self):
+        self.arm()
+        self.c._steer=.25
+        self.tick(r=.042)
+        out=self.tick(r=.042)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertGreater(out.steering_rad,0.)
 
     def test_emergency_steering_bypasses_slew_on_pending_echo(self):
         self.arm()

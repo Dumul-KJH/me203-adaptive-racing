@@ -127,6 +127,9 @@ class PriorityRace(FusionController):
         self.guard_left=WallGuard()
         self.guard_right=WallGuard()
         self.camera_row=0.
+        self.row_count=0
+        self.row_stamp=-math.inf
+        self.gate_failure=""
         self.med_left=EchoMedian()
         self.med_right=EchoMedian()
         self.left_m=self.right_m=self.front_m=None
@@ -179,6 +182,8 @@ class PriorityRace(FusionController):
         return previous is None or all(a>b for a,b in zip(pair,previous))
 
     def _clear_approach(self):
+        self.row_count=0
+        self.row_stamp=-math.inf
         self.armed_direction=0
         self.cue_at=-math.inf
         self.front_count=0
@@ -268,6 +273,8 @@ class PriorityRace(FusionController):
         dbg.opening_side=opening
 
         # P1: hard stops are never changed by camera/line configuration.
+        if self.gate_failure:
+            return self._stop(dbg,self.gate_failure)
         if self.failed:
             return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
         # A raw close echo can be pending confirmation, but must not
@@ -314,6 +321,16 @@ class PriorityRace(FusionController):
             self.open_dir=self.open_count=0
             self.open_stamp=-math.inf
         confirmed=self.open_dir if self.open_count>=2 else 0
+        if t.camera_turn_row_px>0 and self.turn_at is None and confirmed:
+            # Never continue straight after a verified opening if the
+            # visual entry gate was missed, even when a near guard owns
+            # this tick. This is a failed trial, not a late turn.
+            self.gate_failure="PRIORITY_CAMERA_GATE_MISSED"
+            if left_near != right_near:
+                self.requested=self._steer=(-1 if left_near else 1)*maximum*p.corner.side_near_steer_frac
+            else:
+                self.requested=self._steer=0.
+            return self._stop(dbg,self.gate_failure)
         if self.turn_at is not None:
             if confirmed==self._turn_dir:
                 self.opening_seen=True
@@ -361,6 +378,7 @@ class PriorityRace(FusionController):
             self._pwm=min(self._pwm,t.fallback_pct/100.)
             out=self._emit(dbg,self._steer,t.fallback_pct,mode,dt)
             if (guard.contact or not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15)
+                    or (guard.distance is not None and guard.distance<=.05)
                     or not was_away or d*out.steering_rad<=0.):
                 return self._stop(dbg,mode)
             return out
@@ -382,6 +400,10 @@ class PriorityRace(FusionController):
                 self.cue_at=track.captured_at_s
                 self.armed_direction=self.expected
             if self.armed_direction and now-self.cue_at>t.turn_cue_hold_s:
+                if t.camera_turn_row_px>0:
+                    self.gate_failure="PRIORITY_CAMERA_GATE_EXPIRED"
+                    self.requested=self._steer=0.
+                    return self._stop(dbg,self.gate_failure)
                 self._clear_approach()
                 # Preserve this tick's independently confirmed fallback.
             if self.armed_direction:
@@ -393,17 +415,20 @@ class PriorityRace(FusionController):
                     # valid front clearance and both-side safety evidence.
                     ready=(front is not None and front>stop+.05)
                     if t.camera_turn_row_px>0:
-                        # center_row is a normalized image-space wall
-                        # ridge proxy, NOT a localized corner vertex.
-                        # Only a fresh matching directional cue qualifies.
-                        ready=(ready and dbg.camera_ok
-                               and (self.cue_direction==self.armed_direction
-                                    or (not self.cue_direction and not cue.bilateral
-                                        and ((self.armed_direction>0 and cue.right_span>=5
-                                              and cue.right_span>=cue.left_span+3)
-                                             or (self.armed_direction<0 and cue.left_span>=5
-                                                 and cue.left_span>=cue.right_span+3))))
-                               and self.camera_row>=t.camera_turn_row_px)
+                        # Direction is latched separately from position.
+                        # A neutral cue can still contain a usable ridge.
+                        # Require two distinct usable frames above the
+                        # row threshold; opposite cues invalidate the count.
+                        shape_ok=(dbg.camera_ok and self.camera_row>=t.camera_turn_row_px
+                                  and (self.cue_direction==self.armed_direction
+                                       or (not self.cue_direction
+                                           and max(cue.left_span,cue.right_span)>=5)))
+                        if not shape_ok:
+                            self.row_count=0
+                        elif track.captured_at_s>self.row_stamp:
+                            self.row_count+=1
+                            self.row_stamp=track.captured_at_s
+                        ready=ready and shape_ok and self.row_count>=2
                 else:
                     if front is not None and front<=t.turn_start_m and front>stop+.05:
                         if f.captured_at_s>self.front_stamp:
@@ -414,6 +439,8 @@ class PriorityRace(FusionController):
                     ready=self.front_count>=t.turn_front_samples
                 if ready and l is not None and r is not None and min(l,r)>near:
                     self._begin(self.armed_direction,"camera",now)
+                    if t.camera_turn_row_px>0:
+                        self._pwm=min(self._pwm,t.approach_pct/100.)
             else:
                 self.phase="STRAIGHT"
             if self.phase not in ("TURN","RECOVER") and confirmed and front is not None and front>stop+.05:
@@ -544,10 +571,14 @@ class PriorityRace(FusionController):
             steer=self._line_steer(l,r,pair,near,maximum,
                                   offset=0. if self.corner==5 else t.race_line_offset_m)
             pct=t.straight_pct
-            if t.camera_turn_row_px>0 and self.phase=="PREPARE":
-                pct=min(pct,t.approach_pct)
-                # No delayed duty target while waiting for the row gate.
-                self._pwm=min(self._pwm,pct/100.)
+            # Bias is advisory: release toward-wall steering in the
+            # soft 2 cm band, without a speed penalty for offset error.
+            if raw_r.fresh(now,.15) and raw_r.distance_m<=near+.02:
+                steer=max(0.,steer)
+                self._steer=max(0.,self._steer)
+            if raw_l.fresh(now,.15) and raw_l.distance_m<=near+.02:
+                steer=min(0.,steer)
+                self._steer=min(0.,self._steer)
             if front is None or front<=stop+.10:
                 pct=min(pct,t.fallback_pct)
             return self._emit(dbg,steer,pct,"PRIORITY_PREPARE" if self.phase=="PREPARE" else "PRIORITY_STRAIGHT",dt)
@@ -595,6 +626,9 @@ class PriorityRace(FusionController):
         reserve=max(.01,.03-max(0.,offset-.04))
         self.target_offset=min(offset,max(0.,(l+r)/2-(near+reserve)))
         error=(l-r)/2-self.target_offset
+        if offset>.04:
+            # One centimeter deadband for the optional wider racing line.
+            error=math.copysign(max(0.,abs(error)-.01),error)
         if self._pair_new(pair,self.last_pair):
             if self.last_pair is not None and self.last_error is not None:
                 interval=max(pair)-max(self.last_pair)

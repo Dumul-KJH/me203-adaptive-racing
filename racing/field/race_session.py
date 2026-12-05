@@ -338,6 +338,8 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     turn_feedforward_rad=self.inner.turn_feedforward,
                     turn_feedback_rad=self.inner.turn_feedback,
                     camera_row_px=self.inner.camera_row,
+                    camera_row_count=self.inner.row_count,
+                    camera_gate_failure=self.inner.gate_failure,
                     wall_guard_left=self.inner.guard_left.active,
                     wall_guard_right=self.inner.guard_right.active,
                     wall_contact_left=self.inner.guard_left.contact,
