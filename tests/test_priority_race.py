@@ -1348,6 +1348,77 @@ class PriorityRaceTests(unittest.TestCase):
         self.c.turn_yaw=math.radians(60.)
         self.c._steer=.20
 
+    def test_c4_camera_feedforward_recorded_understeer(self):
+        self.s_camera_reverse_setup()
+        # Recorded 19.133071 s in 0515 race: measured path, sonar,
+        # sample timing and estimated rotation; not a closed-loop replay.
+        self.c.turn_yaw=.038139224
+        self.c.turn_progress_peak=0.
+        now=self.now+.10
+        path=((.284612827,.042484997),(.346482047,.121941132),
+              (.396063973,.156118651),(.379993593,-.038033727),
+              (.431007990,-.141239793))
+        samples=SensorData(RangeSample(now-.038578946,RangeStatus.OK,.247121382),
+                           RangeSample(now-.006509693,RangeStatus.OK,.967848073),
+                           RangeSample(now-.070676921,RangeStatus.OK,.118822232))
+        track=with_image_cue(TrackState(now-.044955957,True,centerline=path,
+                                       confidence=.6),ImageCue(),"BEND")
+        out=self.c.step(samples,track,now)
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.phase,"TURN")
+        self.assertAlmostEqual(math.degrees(self.c.turn_feedforward),17.180219,places=4)
+        self.assertGreater(self.c.requested,math.radians(15.))
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_c4_camera_feedforward_can_reduce_steer(self):
+        self.s_camera_reverse_setup()
+        self.c.turn_yaw=math.radians(40.)
+        path=((.20,.012),(.35,.025),(.50,.04))
+        self.tick(path=path,kind="BEND")
+        self.assertGreater(self.c.turn_feedforward,0.)
+        self.assertLess(self.c.turn_feedforward,.5*self.c.p.vehicle.max_steering_rad)
+        self.assertEqual(self.c.corner,4)
+
+    def test_c4_camera_feedforward_fallback_rejects_invalid_paths(self):
+        for path,kind,d in (
+                (((.20,.03),(.35,.12)), "BEND",0),
+                (((.20,.03),(.35,.12),(.50,.20)), "OPENING",0),
+                (((.20,-.03),(.35,-.12),(.50,-.20)), "BEND",0),
+                (((.20,.03),(.35,.12),(.50,.20)), "BEND",-1)):
+            self.s_camera_reverse_setup()
+            self.c.turn_yaw=math.radians(10.)
+            self.tick(path=path,kind=kind,d=d)
+            t=self.c.tune
+            expected=progressive_fraction(self.c.turn_yaw,t.turn_initial_frac,
+                     t.turn_full_frac,t.turn_rise_deg,t.turn_release_deg,t.turn_target_deg)
+            self.assertAlmostEqual(self.c.turn_feedforward,
+                                   self.c.p.vehicle.max_steering_rad*expected)
+            self.assertEqual(self.c.corner,4)
+
+    def test_c4_camera_feedforward_respects_front_and_side_guard(self):
+        self.s_camera_reverse_setup()
+        path=((.20,.03),(.35,.12),(.50,.20))
+        out=self.tick(path=path,kind="BEND",f=.10)
+        self.assertEqual(out.motor_pwm,0.)
+        out=self.tick(path=path,kind="BEND",l=.025)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.guard_left.contact)
+        self.assertLessEqual(out.steering_rad,0.)
+
+    def test_c4_camera_feedforward_high_cap_unchanged(self):
+        self.s_camera_reverse_setup(cap=100,uniform=0.)
+        self.c.turn_yaw=math.radians(40.)
+        self.tick(path=((.20,.012),(.35,.025),(.50,.04)),kind="BEND")
+        self.assertAlmostEqual(self.c.turn_feedforward,self.c.p.vehicle.max_steering_rad)
+
+    def test_c5_camera_feedforward_unchanged(self):
+        self.s_camera_reverse_setup()
+        self.c.corner=5
+        self.c._begin(-1,"camera",self.now-.5)
+        self.c.turn_yaw=math.radians(40.)
+        self.tick(path=((.20,-.012),(.35,-.025),(.50,-.04)),kind="BEND")
+        self.assertAlmostEqual(self.c.turn_feedforward,-self.c.p.vehicle.max_steering_rad)
+
     def test_s_reverse_recorded_c4_c5_handoff(self):
         self.s_camera_reverse_setup()
         self.c.turn_at=self.now-1.9
