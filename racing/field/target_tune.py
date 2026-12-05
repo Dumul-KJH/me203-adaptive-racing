@@ -45,6 +45,7 @@ class Tuning:
     corner_flow_s: float = .45
     exit_pct: float = 30
     exit_window_s: float = 1.8
+    transition_pct: float = 30
 
     def validate(self):
         ranges = {
@@ -59,6 +60,7 @@ class Tuning:
             "straight_hold_s": (0,.25), "cruise_pct": (25,55),
             "corner_flow_pct": (25,55), "corner_flow_s": (0,.60),
             "exit_pct": (30,75), "exit_window_s": (.5,2.0),
+            "transition_pct": (30,55),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
@@ -72,6 +74,8 @@ class Tuning:
             raise ValueError("require fallback <= c6 <= curve")
         if self.corner_flow_pct > self.curve_pct:
             raise ValueError("corner_flow_pct must not exceed curve_pct")
+        if self.transition_pct > self.curve_pct and self.transition_pct > 30:
+            raise ValueError("transition_pct must not exceed curve_pct when enabled")
         if self.exit_pct > self.straight_pct:
             raise ValueError("exit_pct must not exceed straight_pct")
         if self.cruise_pct > self.straight_pct:
@@ -90,6 +94,23 @@ def corner_flow_limit(gap, desired, near):
         return min(30., desired)
     fraction = min(1., (gap-lower)/max(.02, .13-lower))
     return min(desired, 30. + max(0., desired-30.)*fraction)
+
+
+def transition_allowed(direction, left, right, angle, steer, curvature, distance,
+                       normal, max_sum, near_wall, front_clear, confidence):
+    """Moderate pace during recovery; never an authorization based on time alone.
+
+    Distances are side echoes, not a guaranteed swept-body clearance.
+    """
+    if (not direction or near_wall or not front_clear or confidence < .6
+            or any(x is None for x in (left,right,angle,steer,curvature,distance))):
+        return False
+    return (min(left,right)>=.10 and max(left,right)<=.30
+            and (normal or .0 < left+right-max_sum <= .04)
+            and .015 <= direction*(left-right) <= .12
+            and 0 <= direction*steer <= .24
+            and -.03 <= direction*angle <= .20
+            and abs(curvature)<=1.4 and distance>=.35)
 
 
 class ExitRecovery:
@@ -326,8 +347,19 @@ class TunedTargetRace(TargetRace):
                          and (v.heading_error_rad is None or abs(v.heading_error_rad)<=.18))
         observed_turn = (self._turn_dir if self._c6_since is None
                          and self._turn_dir*steer>=.10 else 0)
+        transition_geometry = (t.transition_pct>30 and not self._candidate
+                               and not self._turn_dir and not self._early_active
+                               and self._c6_since is None and vision
+                               and transition_allowed(
+                                   self._exit.direction,l,r,angle,steer,
+                                   v.curvature_inv_m,distance,self._normal(l,r),
+                                   self.p.track.width_max_m-2*self.p.ultrasonic.side_sensor_offset_m,
+                                   dbg.near_wall,clear,v.confidence))
+        # Collect the improving-pair trend before perfect straight alignment.
+        # A new candidate, missing/stale echo, opposed camera or close wall
+        # still prevents either exit acceleration mode.
         exit_ready = self._exit.observe(now, observed_turn, l, r, stamp,
-                                       exit_geometry, t.exit_window_s)
+                                       exit_geometry or transition_geometry, t.exit_window_s)
         if self._fast_count>=t.straight_pairs and (straight or relaxed):
             self._exit.reset()
         elif (t.exit_pct>30 and exit_ready and exit_geometry
@@ -337,6 +369,11 @@ class TunedTargetRace(TargetRace):
             # Preserve the same 30%-near-wall floor and rise with
             # clearance rather than jumping straight to full duty.
             return pwm(corner_flow_limit(min(l,r),t.exit_pct,
+                                         self.p.corner.side_near_m))
+        elif exit_ready and transition_geometry:
+            self._pace_mode = "TARGET_TRANSITION"
+            return pwm(corner_flow_limit(min(l,r),
+                                         min(t.transition_pct,t.approach_pct),
                                          self.p.corner.side_near_m))
         # Corner flow is explicitly enabled above 30%. Retain the existing
         # steering policy and front stop; require fresh two-sided feedback
@@ -447,8 +484,8 @@ def main(argv=None):
     if args.cmd=="prepare":
         prepare()
         return 0
-    if not 0<args.seconds<=35:
-        p.error("pilot run duration must be in (0,35] seconds")
+    if not 0<args.seconds<=90:
+        p.error("pilot run duration must be in (0,90] seconds")
     try:
         tuning=load_tuning(args.tune)
         data=M.load(args.measurements)

@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from dataclasses import replace
-from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck
+from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck, transition_allowed
 from racing.fusion.params import FusionParams
 from racing.field.supervisor import SupervisedController, SupervisorParams
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -13,6 +13,21 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_transition_geometry(self):
+        args=dict(direction=1,left=.21,right=.11,angle=.13,steer=.18,
+                  curvature=1.1,distance=.45,normal=True,max_sum=.33,
+                  near_wall=0,front_clear=True,confidence=.8)
+        self.assertTrue(transition_allowed(**args))
+        self.assertTrue(transition_allowed(**dict(args,direction=-1,left=.11,
+                                                   right=.21,angle=-.13,steer=-.18)))
+        for change in (dict(right=.08),dict(near_wall=-1),dict(front_clear=False),
+                       dict(angle=-.15),dict(steer=-.15),dict(distance=.20),
+                       dict(curvature=None),dict(confidence=.3),dict(left=None),
+                       dict(direction=0),dict(normal=False,max_sum=.25)):
+            self.assertFalse(transition_allowed(**dict(args,**change)))
+        with self.assertRaises(ValueError):
+            replace(Tuning(),transition_pct=56).validate()
+
     def test_side_echo_confirmation(self):
         f=SideEchoCheck()
         def sample(t,d):
