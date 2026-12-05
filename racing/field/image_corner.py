@@ -137,3 +137,58 @@ class ImageTurnMemory:
             self.confirmed=False
             self.exiting=True
         return self.exiting
+
+
+class ImageEntryHandoff:
+    """Bounded steering continuity, separate from the corner direction memory.
+
+    Start only on the old strong geometry; continue with current weaker
+    but compatible geometry. Never hold through a stale or opposite cue,
+    a near wall, or a committed sonar turn.
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.direction=0
+        self.started=None
+        self.last_cue=None
+        self.last_frame=None
+
+    def update(self, cue, stamp, now, proposed, start_ok, continue_ok):
+        if self.direction:
+            direction=self.direction
+            if (not continue_ok or cue is None or cue.bilateral
+                    or cue.direction not in (0,direction)
+                    or now-self.started>.65 or now-self.last_cue>.22
+                    or stamp is None or stamp<self.last_frame):
+                return 0
+            if cue.direction==direction and stamp>self.last_frame:
+                self.last_cue=now
+            self.last_frame=stamp
+            inner,outer=(cue.left_span,cue.right_span) if direction>0 else (cue.right_span,cue.left_span)
+            if cue.direction==direction or (outer>=5 and outer-inner>=3):
+                return direction
+            return 0
+        if start_ok and proposed and cue is not None and cue.direction==proposed and stamp is not None:
+            self.direction=proposed
+            self.started=self.last_cue=now
+            self.last_frame=stamp
+            return proposed
+        return 0
+
+    def pending(self,now):
+        return bool(self.direction and now-self.started<=.65)
+
+
+def entry_clearance(direction,left,right,front,stop,entry,near,normal,steer,continuing):
+    """No alteration of the downstream raw near-wall / stop protection."""
+    if (direction not in (-1,1) or not normal
+            or any(v is None for v in (left,right,front,steer))
+            or not stop+.10<front<=entry):
+        return False
+    inner,outer=(left,right) if direction>0 else (right,left)
+    if min(inner,outer)<max(.10 if continuing else .12,near+.02):
+        return False
+    return (inner-outer>=(-.045 if continuing else -.025)
+            and (continuing or direction*steer>=-.08))

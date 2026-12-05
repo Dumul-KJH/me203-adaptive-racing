@@ -363,15 +363,18 @@ class TunedTargetRace(TargetRace):
         self._camera_lead = DirectStraightEvidence()
         self._camera_lead_kind = None
         self._camera_lead_mode = ""
-        from racing.field.image_corner import ImageTurnMemory
+        from racing.field.image_corner import ImageTurnMemory, ImageEntryHandoff
         self._image_memory=ImageTurnMemory()
+        self._image_handoff=ImageEntryHandoff()
         self._image_entry=False
+        self._image_hold=False
         self._echo_left = SideEchoCheck()
         self._echo_right = SideEchoCheck()
 
     def step(self, sensors, track, now_s):
         self._camera_lead_mode = ""
         self._image_entry=False
+        self._image_hold=False
         left, lp = self._echo_left.update(sensors.left, now_s)
         right, rp = self._echo_right.update(sensors.right, now_s)
         cmd = super().step(SensorData(left, sensors.front, right), track, now_s)
@@ -386,11 +389,13 @@ class TunedTargetRace(TargetRace):
             self._camera_lead.reset()
             self._camera_lead_kind = None
             self._image_memory.reset()
+            self._image_handoff.reset()
             self.debug.target_pwm = 0.
             self.debug.mode = "SIDE_ECHO_CHECK"
             return ControlCommand(0.,cmd.steering_rad)
         if cmd.motor_pwm<=0:
             self._image_memory.reset()
+            self._image_handoff.reset()
             self._camera_lead.reset()
             self._camera_lead_kind=None
         elif self._camera_lead_mode and self.debug.mode in ("US_ONLY","CAM_ASSIST"):
@@ -416,6 +421,7 @@ class TunedTargetRace(TargetRace):
             self._assist = True
             self._slow_until = now_s+.25
             self._c6_mode = "C6_PREVIEW"
+            self._image_handoff.reset()
             self._camera_lead.reset()
             self._camera_lead_kind=None
             return max(steer,min(self.p.vehicle.max_steering_rad,
@@ -424,22 +430,35 @@ class TunedTargetRace(TargetRace):
         # ordinary ultrasonic steering. The C6 policy above remains intact.
         if t.image_corner:
             cue=getattr(v,"image_cue",None)
-            eligible=(cue is not None and self._camera_ok(v,now_s) and self._armed
-                      and steer is not None and not self._candidate and not self._turn_dir
-                      and self._c6_since is None and not self._uncertain and not self._assist
-                      and self._normal(left,right) and min(left,right)>=.12
-                      and front is not None
-                      and self.p.speed.front_stop_m+.10<front<=t.entry_m)
-            if eligible:
-                direction=self._image_memory.entry(cue,now_s)
-                if (direction and direction*(left-right)>=-.025
-                        and direction*steer>=-.08):
-                    self._image_entry=True
-                    self._early_active=True
-                    self._assist=True
-                    self._slow_until=now_s+.25
-                    amount=.65*self.p.vehicle.max_steering_rad
-                    return direction*max(direction*steer,amount)
+            from racing.field.image_corner import entry_clearance
+            handoff=self._image_handoff
+            if self._candidate or self._turn_dir or self._c6_since is not None or self._assist:
+                handoff.reset()
+                return steer
+            fresh=cue is not None and self._camera_ok(v,now_s)
+            if fresh and cue.bilateral:
+                handoff.reset()
+            eligible=(fresh and self._armed and steer is not None and not self._uncertain)
+            normal=self._normal(left,right)
+            def clear_for(direction,continuing):
+                return eligible and entry_clearance(
+                    direction,left,right,front,self.p.speed.front_stop_m,t.entry_m,
+                    self.p.corner.side_near_m,normal,steer,continuing)
+            proposed=0
+            if eligible and cue.direction and not handoff.direction and clear_for(cue.direction,False):
+                proposed=self._image_memory.entry(cue,now_s)
+            was_active=bool(handoff.direction)
+            direction=handoff.update(cue if fresh else None,
+                        v.captured_at_s if fresh else None,now_s,proposed,
+                        clear_for(proposed,False),clear_for(handoff.direction,True))
+            if direction:
+                self._image_entry=True
+                self._image_hold=was_active
+                self._early_active=True
+                self._assist=True
+                self._slow_until=now_s+.25
+                amount=.65*self.p.vehicle.max_steering_rad
+                return direction*max(direction*steer,amount)
             return steer
         # A fresh camera path leads steering on ordinary clear geometry,
         # not only after the side-opening threshold. Retain the C6 and
@@ -531,6 +550,7 @@ class TunedTargetRace(TargetRace):
             self._camera_lead.reset()
             self._camera_lead_kind=None
             self._image_memory.reset()
+            self._image_handoff.reset()
             return baseline
         t, v = self.tune, self._vision
         now = self._prev_now
@@ -556,7 +576,7 @@ class TunedTargetRace(TargetRace):
                 self._fast_count,self._fast_pair,self._fast_last_good=0,None,None
                 self._direct.reset()
                 self._exit.reset()
-                self._pace_mode="TARGET_IMAGE_ENTRY"
+                self._pace_mode="TARGET_IMAGE_HOLD" if self._image_hold else "TARGET_IMAGE_ENTRY"
                 if clear and sides and min(l,r)>=.12 and not dbg.near_wall:
                     return pwm(t.approach_pct)
                 return min(baseline,.30)
@@ -575,10 +595,13 @@ class TunedTargetRace(TargetRace):
                 return pwm(t.straight_pct)
             # A brief interruption in a current image-entry sequence is not
             # permission to reaccelerate before side/visual evidence returns.
-            if (self._image_memory.direction and not self._image_memory.confirmed
-                    and now-self._image_memory.at<=.30):
+            if (self._image_handoff.pending(now)
+                    or (self._image_memory.direction and not self._image_memory.confirmed
+                        and now-self._image_memory.at<=.30)):
                 self._fast_count,self._fast_pair,self._fast_last_good=0,None,None
                 self._direct.reset()
+                if not dbg.near_wall:
+                    self._pace_mode="TARGET_IMAGE_WAIT"
                 return min(baseline,pwm(t.approach_pct))
         # WallPerception encodes a recognized straight as two fitted walls,
         # zero curvature and no corner distance. The historical pace gate
