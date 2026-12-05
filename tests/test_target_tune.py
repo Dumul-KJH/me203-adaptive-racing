@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from dataclasses import replace
-from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck, transition_allowed, post_s_preview, recenter_geometry
+from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck, transition_allowed, post_s_preview, recenter_geometry, direct_straight_geometry, DirectStraightEvidence
 from racing.fusion.params import FusionParams
 from racing.field.supervisor import SupervisedController, SupervisorParams
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -13,6 +13,52 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_direct_straight_geometry_and_fresh_frames(self):
+        v=TrackState(1.,True,left_boundary=((.3,.18),(.6,.18)),
+                     right_boundary=((.3,-.12),(.6,-.12)),
+                     centerline=((.3,.03),(.6,.03)),heading_error_rad=0.,
+                     curvature_inv_m=0.,confidence=.8)
+        args=dict(track=v,left=.185,right=.115,angle=.10,steer=.12,
+                  previous_steer=.10,normal=True)
+        self.assertTrue(direct_straight_geometry(**args))
+        for change in (dict(track=replace(v,left_boundary=())),
+                       dict(track=replace(v,curvature_inv_m=None)),
+                       dict(track=replace(v,corner_distance_m=.35)),
+                       dict(track=replace(v,heading_error_rad=.25)),
+                       dict(right=.08),dict(previous_steer=.25),
+                       dict(normal=False),dict(left=None)):
+            self.assertFalse(direct_straight_geometry(**dict(args,**change)))
+        e=DirectStraightEvidence()
+        self.assertFalse(e.observe(True,1.))
+        self.assertFalse(e.observe(True,1.))
+        self.assertTrue(e.observe(True,1.04))
+        self.assertFalse(e.observe(False,1.04))
+        self.assertFalse(e.observe(True,1.04))
+        self.assertFalse(e.observe(True,1.01))
+        with self.assertRaises(ValueError):
+            replace(Tuning(),direct_straight=1).validate()
+
+    def test_direct_straight_ignores_old_cooldown_not_stop(self):
+        c=TunedTargetRace(FusionParams(),ROWS,100,
+                          replace(Tuning(),straight_pct=100,direct_straight=True))
+        sup=SupervisedController(c,SupervisorParams(.20,1.5,1.0))
+        def tick(now,front=.9,valid=True,left=.185,right=.115):
+            def s(x):return RangeSample(now,RangeStatus.OK,x)
+            v=TrackState(now,True,left_boundary=((.3,.18),(.6,.18)),
+                         right_boundary=((.3,-.12),(.6,-.12)),
+                         centerline=((.3,.03),(.6,.03)),heading_error_rad=0.,
+                         curvature_inv_m=0.,confidence=.8) if valid else TrackState(now)
+            return sup.step(SensorData(s(left),s(front),s(right)),v,now)
+        for i in range(10):tick(1+i*.1)
+        c._slow_until=3.
+        tick(2.)
+        self.assertEqual(c.debug.mode,"TARGET_DIRECT_STRAIGHT")
+        self.assertAlmostEqual(c.debug.target_pwm,1.)
+        tick(2.1,valid=False)
+        self.assertLessEqual(c.debug.target_pwm,.30)
+        self.assertEqual(tick(2.2,front=.1).motor_pwm,0.)
+        self.assertEqual(tick(2.3,right=.02).motor_pwm,0.)
+
     def test_c6_recenter_pace(self):
         self.assertEqual(Tuning().c6_recenter_pct,30)
         tune=replace(Tuning(),exit_pct=60,c6_recenter_pct=45)

@@ -50,6 +50,7 @@ class Tuning:
     front_flow_margin_m: float = .10
     preview_recenter: bool = False
     c6_recenter_pct: float = 30
+    direct_straight: bool = False
 
     def validate(self):
         ranges = {
@@ -73,6 +74,8 @@ class Tuning:
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.direct_straight) is not bool:
+            raise ValueError("direct_straight must be a boolean")
         if type(self.preview_recenter) is not bool:
             raise ValueError("preview_recenter must be a boolean")
         if type(self.straight_pairs) is not int:
@@ -150,6 +153,43 @@ def recenter_geometry(left, right, angle, steer, curvature, distance, heading,
             and abs(angle)<=.18 and abs(steer)<=.24
             and abs(curvature)<=1.0 and distance>=.45
             and (heading is None or abs(heading)<=.18))
+
+
+def direct_straight_geometry(track, left, right, angle, steer, previous_steer, normal):
+    """Recognize WallPerception's explicit two-wall STRAIGHT representation.
+
+    None corner distance alone is not proof of a straight (BEND/OPENING
+    may also lack range). Require both fitted boundaries, heading and zero
+    curvature. A bounded off-centre correction is compatible with pace.
+    """
+    return (normal and track is not None and track.valid and track.confidence>=.6
+            and track.corner_distance_m is None and track.curvature_inv_m==0.
+            and len(track.left_boundary)>=2 and len(track.right_boundary)>=2
+            and track.heading_error_rad is not None and abs(track.heading_error_rad)<=.16
+            and all(x is not None for x in (left,right,angle,steer,previous_steer))
+            and min(left,right)>=.11 and abs(left-right)<=.10
+            and abs(angle)<=.18 and abs(steer)<=.18 and abs(previous_steer)<=.18)
+
+
+class DirectStraightEvidence:
+    """Two distinct consecutive valid camera frames; recheck geometry each tick."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.stamp, self.count = None, 0
+
+    def observe(self, eligible, stamp):
+        if not eligible or stamp is None:
+            self.reset()
+            return False
+        if self.stamp is None or stamp>self.stamp:
+            self.stamp = stamp
+            self.count = min(2,self.count+1)
+        elif stamp<self.stamp:
+            self.reset()
+            return False
+        return self.count>=2
 
 
 class ExitRecovery:
@@ -268,6 +308,7 @@ class TunedTargetRace(TargetRace):
         self._flow_dir = 0
         self._flow_until = -math.inf
         self._exit = ExitRecovery()
+        self._direct = DirectStraightEvidence()
         self._echo_left = SideEchoCheck()
         self._echo_right = SideEchoCheck()
 
@@ -280,6 +321,7 @@ class TunedTargetRace(TargetRace):
             self._fast_count, self._fast_pair, self._fast_last_good = 0, None, None
             self._flow_dir, self._flow_until = 0, -math.inf
             self._exit.clear_trend()
+            self._direct.reset()
             self.debug.target_pwm = 0.
             self.debug.mode = "SIDE_ECHO_CHECK"
             return ControlCommand(0.,cmd.steering_rad)
@@ -338,6 +380,7 @@ class TunedTargetRace(TargetRace):
             self._fast_count, self._fast_pair, self._fast_last_good = 0, None, None
             self._flow_dir, self._flow_until = 0, -math.inf
             self._exit.reset()
+            self._direct.reset()
             return baseline
         t, v = self.tune, self._vision
         now = self._prev_now
@@ -356,6 +399,24 @@ class TunedTargetRace(TargetRace):
         # The camera's distance estimate alone is not a confirmed turn.
         bend = (vision and distance is not None and distance<=t.entry_m
                 and (abs(angle)>=.12 or k>=1.0))
+        # WallPerception encodes a recognized straight as two fitted walls,
+        # zero curvature and no corner distance. The historical pace gate
+        # rejected exactly that case. Confirm fresh frames rather than waiting
+        # for the old turn cooldown or perfect centering. Never treat unknown
+        # curvature or a missing corner distance by itself as a straight.
+        c6_released_geometry = (self._c6_since is None and not self._assist)
+        direct_ok = (t.direct_straight and clear and front>=.60
+                     and sides and vision and not dbg.near_wall
+                     and not self._candidate and not self._turn_dir
+                     and not self._uncertain and not self._early_active
+                     and c6_released_geometry
+                     and direct_straight_geometry(v,l,r,angle,steer,self._steer,
+                                                  self._normal(l,r)))
+        if self._direct.observe(direct_ok,v.captured_at_s if vision else None):
+            self._flow_dir, self._flow_until = 0, -math.inf
+            self._exit.reset()
+            self._pace_mode = "TARGET_DIRECT_STRAIGHT"
+            return pwm(t.straight_pct)
         corridor = (clear and sides and vision and self._normal(l,r)
                     and abs(l-r)<=.06 and not dbg.near_wall
                     and not self._candidate and not self._turn_dir
