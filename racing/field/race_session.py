@@ -346,6 +346,8 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     s_left_frames=self.inner.s_left_frames,s_right_frames=self.inner.s_right_frames,
                     s_probe_at=self.inner.s_probe_at,
                     s_probe_frames=self.inner.s_probe_frames,s_probe_pairs=self.inner.s_probe_pairs,
+                    s_loss_direction=self.inner.s_loss_direction,s_loss_frames=self.inner.s_loss_frames,
+                    s_loss_bound_m=self.inner.s_loss_bound,
                     s_plan_stamp=self.inner.s_plan_stamp if self.inner.s_plan is not None else None,
                     s_plan_points=self.inner.s_plan.points if self.inner.s_plan is not None else (),
                     s_plan_near_curvature=self.inner.s_plan.near_curvature if self.inner.s_plan is not None else None,
