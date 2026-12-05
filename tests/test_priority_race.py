@@ -266,10 +266,32 @@ class PriorityRaceTests(unittest.TestCase):
         self.c.tune=replace(self.c.tune,camera_turn_row_px=65.)
         self.arm()
         self.tick(d=1,row=60.)
-        self.tick(l=.41,r=.04,row=60.)
+        first=self.tick(l=.41,r=.04,row=60.)
+        self.assertEqual(first.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"SIDE_ECHO_CHECK")
+        self.assertEqual(self.c.open_count,1)
         out=self.tick(l=.41,r=.04,row=60.)
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(self.c.debug.mode,"PRIORITY_CAMERA_GATE_MISSED")
+        self.assertGreater(out.steering_rad,0.)
+        self.assertEqual(self.tick(l=.15,r=.15,d=1,row=70.).motor_pwm,0.)
+        self.assertEqual(self.c.gate_failure,"PRIORITY_CAMERA_GATE_MISSED")
+
+    def test_missed_opening_needs_distinct_valid_echoes(self):
+        self.enable_progressive(immediate=True)
+        self.c.tune=replace(self.c.tune,camera_turn_row_px=65.)
+        self.arm()
+        self.tick(d=1,row=60.)
+        self.tick(l=.41,r=.04,row=60.)
+        stamp=self.c.open_stamp
+        self.assertEqual(self.c.open_count,1)
+        # Reusing the same inner echo is not independent confirmation.
+        self.assertEqual(self.c._observe_opening(1,
+            RangeSample(stamp,RangeStatus.OK,.41),
+            RangeSample(stamp,RangeStatus.OK,.04)),0)
+        self.tick(l=None,r=.04,row=60.)
+        self.assertEqual(self.c.open_count,0)
+        self.assertFalse(self.c.gate_failure)
 
     def test_soft_offset_yields_without_pace_penalty(self):
         self.c=PriorityRace(FusionParams(),100,replace(self.t,race_line_offset_m=.06))

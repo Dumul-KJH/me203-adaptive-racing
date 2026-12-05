@@ -178,6 +178,19 @@ class PriorityRace(FusionController):
                 return d
         return 0
 
+    def _observe_opening(self,d,left,right):
+        if d:
+            stamp=left.captured_at_s if d>0 else right.captured_at_s
+            if d!=self.open_dir:
+                self.open_dir,self.open_count,self.open_stamp=d,0,-math.inf
+            if stamp>self.open_stamp:
+                self.open_count+=1
+                self.open_stamp=stamp
+        else:
+            self.open_dir=self.open_count=0
+            self.open_stamp=-math.inf
+        return self.open_dir if self.open_count>=2 else 0
+
     def _pair_new(self,pair,previous):
         return previous is None or all(a>b for a,b in zip(pair,previous))
 
@@ -272,8 +285,23 @@ class PriorityRace(FusionController):
         opening=self._opening(l,r)
         dbg.opening_side=opening
 
+        # Track a missed visual gate from distinct fresh raw opening
+        # echoes even while SideEchoCheck is withholding a sudden close
+        # side reading. The first echo alone can never authorize motion.
+        if self.armed and t.camera_turn_row_px>0 and self.turn_at is None:
+            raw_opening=self._opening(
+                raw_l.distance_m if raw_l.fresh(now,.15) else None,
+                raw_r.distance_m if raw_r.fresh(now,.15) else None)
+            if self._observe_opening(raw_opening,raw_l,raw_r):
+                self.gate_failure=self.gate_failure or "PRIORITY_CAMERA_GATE_MISSED"
+
         # P1: hard stops are never changed by camera/line configuration.
         if self.gate_failure:
+            if self.guard_left.active != self.guard_right.active:
+                d=-1 if self.guard_left.active else 1
+                self.requested=self._steer=d*maximum*p.corner.side_near_steer_frac
+            else:
+                self.requested=self._steer=0.
             return self._stop(dbg,self.gate_failure)
         if self.failed:
             return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
@@ -310,17 +338,12 @@ class PriorityRace(FusionController):
         # guard owns steering. Median filtering can hide a short opening.
         # The raw independent supervisor remains unchanged.
         observed_opening=self._opening(left_now,right_now)
-        if observed_opening:
-            stamp=l_sample.captured_at_s if observed_opening>0 else r_sample.captured_at_s
-            if observed_opening!=self.open_dir:
-                self.open_dir,self.open_count,self.open_stamp=observed_opening,0,-math.inf
-            if stamp>self.open_stamp:
-                self.open_count+=1
-                self.open_stamp=stamp
+        # Pre-entry row-gate evidence was already updated from fresh
+        # raw samples above. Do not overwrite it with a held sample.
+        if t.camera_turn_row_px>0 and self.turn_at is None:
+            confirmed=self.open_dir if self.open_count>=2 else 0
         else:
-            self.open_dir=self.open_count=0
-            self.open_stamp=-math.inf
-        confirmed=self.open_dir if self.open_count>=2 else 0
+            confirmed=self._observe_opening(observed_opening,l_sample,r_sample)
         if t.camera_turn_row_px>0 and self.turn_at is None and confirmed:
             # Never continue straight after a verified opening if the
             # visual entry gate was missed, even when a near guard owns
