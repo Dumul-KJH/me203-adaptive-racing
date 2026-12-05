@@ -51,6 +51,7 @@ class Tuning:
     preview_recenter: bool = False
     c6_recenter_pct: float = 30
     direct_straight: bool = False
+    predictive_corner: bool = False
 
     def validate(self):
         ranges = {
@@ -74,6 +75,8 @@ class Tuning:
             v = getattr(self,key)
             if type(v) not in (int,float) or not math.isfinite(v) or not lo <= v <= hi:
                 raise ValueError(f"{key}: expected number in [{lo}, {hi}]")
+        if type(self.predictive_corner) is not bool:
+            raise ValueError("predictive_corner must be a boolean")
         if type(self.direct_straight) is not bool:
             raise ValueError("direct_straight must be a boolean")
         if type(self.preview_recenter) is not bool:
@@ -169,6 +172,46 @@ def direct_straight_geometry(track, left, right, angle, steer, previous_steer, n
             and all(x is not None for x in (left,right,angle,steer,previous_steer))
             and min(left,right)>=.11 and abs(left-right)<=.10
             and abs(angle)<=.18 and abs(steer)<=.18 and abs(previous_steer)<=.18)
+
+
+def preview_turn_direction(track, left, right, front, angle, steer, normal,
+                           stop, entry):
+    """Provisional camera-led turn on a clear corridor, not a committed turn."""
+    if (not normal or track is None or not track.valid or track.confidence<.6
+            or any(x is None for x in (left,right,front,angle,steer,
+                                      track.curvature_inv_m,track.corner_distance_m))
+            or len(track.centerline)<3):
+        return 0
+    if not (min(left,right)>=.12 and stop+.10<front<=entry
+            and .15<=track.corner_distance_m<=.55
+            and abs(angle)>=.12 and abs(track.curvature_inv_m)>=1.0):
+        return 0
+    direction=1 if angle>0 else -1
+    if (direction*track.curvature_inv_m<=0 or direction*(left-right)<-.015
+            or direction*steer<-.08):
+        return 0
+    return direction
+
+
+def open_path_geometry(track,left,right,angle,steer,previous_steer,normal):
+    """Early straight exit when a distant next bend is already reported."""
+    if (not normal or track is None or not track.valid or track.confidence<.6
+            or any(x is None for x in (left,right,angle,steer,previous_steer,
+                                      track.curvature_inv_m,track.corner_distance_m))
+            or len(track.centerline)<3):
+        return False
+    # The camera's path must point along the corridor, not just have a
+    # small pure-pursuit angle at one point.
+    points=sorted((x,y) for x,y in track.centerline if x>=.15)
+    if len(points)<3:
+        return False
+    x0,y0=points[0]
+    x1,y1=points[-1]
+    return (x1-x0>=.25 and abs(math.atan2(y1-y0,x1-x0))<=.16
+            and min(left,right)>=.11 and abs(left-right)<=.10
+            and abs(angle)<=.14 and abs(steer)<=.18 and abs(previous_steer)<=.18
+            and abs(track.curvature_inv_m)<=.65 and track.corner_distance_m>=.55
+            and (track.heading_error_rad is None or abs(track.heading_error_rad)<=.16))
 
 
 class DirectStraightEvidence:
@@ -309,6 +352,8 @@ class TunedTargetRace(TargetRace):
         self._flow_until = -math.inf
         self._exit = ExitRecovery()
         self._direct = DirectStraightEvidence()
+        self._preview = DirectStraightEvidence()
+        self._preview_dir = 0
         self._echo_left = SideEchoCheck()
         self._echo_right = SideEchoCheck()
 
@@ -322,6 +367,8 @@ class TunedTargetRace(TargetRace):
             self._flow_dir, self._flow_until = 0, -math.inf
             self._exit.clear_trend()
             self._direct.reset()
+            self._preview.reset()
+            self._preview_dir = 0
             self.debug.target_pwm = 0.
             self.debug.mode = "SIDE_ECHO_CHECK"
             return ControlCommand(0.,cmd.steering_rad)
@@ -346,6 +393,28 @@ class TunedTargetRace(TargetRace):
             self._c6_mode = "C6_PREVIEW"
             return max(steer,min(self.p.vehicle.max_steering_rad,
                                  max(angle,.65*self.p.vehicle.max_steering_rad)))
+        # Earlier than the historical 19 cm inner-wall / delta gate.
+        # Use two agreeing fresh camera frames, then steer proportionally
+        # rather than committing full lock before the opening exists.
+        preview=0
+        if (t.predictive_corner and self._armed and steer is not None
+                and not self._candidate and not self._turn_dir
+                and self._c6_since is None and not self._uncertain and angle is not None):
+            preview=preview_turn_direction(v,left,right,front,angle,steer,
+                                           self._normal(left,right),
+                                           self.p.speed.front_stop_m,t.entry_m)
+        if preview!=self._preview_dir:
+            self._preview.reset()
+            self._preview_dir=preview
+        if self._preview.observe(bool(preview),v.captured_at_s if preview else None):
+            self._early_active=True
+            self._assist=True
+            self._slow_until=now_s+.25
+            self._early_dir=self._early_count=0
+            self._early_stamp=None
+            max_steer=self.p.vehicle.max_steering_rad
+            amount=min(.65*max_steer,max(.12,abs(angle)))
+            return preview*max(preview*steer,amount)
         if (self._armed and steer is not None and not self._turn_dir and self._c6_since is None
                 and left is not None and right is not None and min(left,right)>=.09
                 and front is not None and self.p.speed.front_stop_m+.05 < front <= t.entry_m
@@ -381,6 +450,8 @@ class TunedTargetRace(TargetRace):
             self._flow_dir, self._flow_until = 0, -math.inf
             self._exit.reset()
             self._direct.reset()
+            self._preview.reset()
+            self._preview_dir = 0
             return baseline
         t, v = self.tune, self._vision
         now = self._prev_now
@@ -410,8 +481,11 @@ class TunedTargetRace(TargetRace):
                      and not self._candidate and not self._turn_dir
                      and not self._uncertain and not self._early_active
                      and c6_released_geometry
-                     and direct_straight_geometry(v,l,r,angle,steer,self._steer,
-                                                  self._normal(l,r)))
+                     and (direct_straight_geometry(v,l,r,angle,steer,self._steer,
+                                                   self._normal(l,r))
+                          or (t.predictive_corner and not bend
+                              and open_path_geometry(v,l,r,angle,steer,self._steer,
+                                                     self._normal(l,r)))))
         if self._direct.observe(direct_ok,v.captured_at_s if vision else None):
             self._flow_dir, self._flow_until = 0, -math.inf
             self._exit.reset()

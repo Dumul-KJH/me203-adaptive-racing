@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from dataclasses import replace
-from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck, transition_allowed, post_s_preview, recenter_geometry, direct_straight_geometry, DirectStraightEvidence
+from racing.field.target_tune import Tuning, TunedTargetRace, prepare, load_tuning, corner_flow_limit, ExitRecovery, SideEchoCheck, transition_allowed, post_s_preview, recenter_geometry, direct_straight_geometry, DirectStraightEvidence, preview_turn_direction, open_path_geometry
 from racing.fusion.params import FusionParams
 from racing.field.supervisor import SupervisedController, SupervisorParams
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -13,6 +13,32 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_predictive_turn_and_open_path(self):
+        v=TrackState(1.,True,centerline=((.2,0),(.35,.04),(.5,.10)),
+                     curvature_inv_m=1.4,corner_distance_m=.4,confidence=.8)
+        args=dict(track=v,left=.16,right=.15,front=.8,angle=.16,steer=.03,
+                  normal=True,stop=.335,entry=.9)
+        self.assertEqual(preview_turn_direction(**args),1)
+        self.assertEqual(preview_turn_direction(**dict(args,track=replace(v,curvature_inv_m=-1.4),
+                         angle=-.16,steer=-.03,left=.15,right=.16)),-1)
+        for change in (dict(front=.40),dict(right=.09),dict(normal=False),
+                       dict(left=.13,right=.17),dict(steer=-.12),
+                       dict(track=replace(v,corner_distance_m=.8)),
+                       dict(track=replace(v,curvature_inv_m=-1.4))):
+            self.assertEqual(preview_turn_direction(**dict(args,**change)),0)
+        w=replace(v,centerline=((.2,.03),(.35,.03),(.5,.04)),
+                  curvature_inv_m=.3,corner_distance_m=.7)
+        g=dict(track=w,left=.18,right=.12,angle=.09,steer=.12,
+               previous_steer=.10,normal=True)
+        self.assertTrue(open_path_geometry(**g))
+        for change in (dict(right=.08),dict(previous_steer=.3),
+                       dict(track=replace(w,corner_distance_m=.35)),
+                       dict(track=replace(w,curvature_inv_m=1.2)),
+                       dict(track=replace(w,centerline=((.2,0),(.35,.1),(.5,.2))))):
+            self.assertFalse(open_path_geometry(**dict(g,**change)))
+        with self.assertRaises(ValueError):
+            replace(Tuning(),predictive_corner=1).validate()
+
     def test_direct_straight_geometry_and_fresh_frames(self):
         v=TrackState(1.,True,left_boundary=((.3,.18),(.6,.18)),
                      right_boundary=((.3,-.12),(.6,-.12)),
