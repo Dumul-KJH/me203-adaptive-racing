@@ -79,8 +79,35 @@ class SPlanner:
                 best=(cost,steer)
         return None if best is None else best[1]
 
+    def preview_steering(self, k0, k1, steer, extent, left, right):
+        # Anticipate a tightening bend only within the observed horizon.
+        # A sign-changing S ramp must not preview across the reversal.
+        # The old fit's far curvature at 0.60 m is not evidence if that
+        # distance is outside the visible path.
+        if k0*k1<0. or abs(k1)<=abs(k0) or k1*steer<0.:
+            return steer
+        inner=left if k1>0. else right
+        if inner is None or inner<.12:
+            return steer
+        u=max(0.,min(1.,(extent-.20)/.40))
+        weight=.60*u
+        target=math.atan(self.wheelbase*((1.-weight)*k0+weight*k1))
+        if abs(target)>abs(steer):
+            return max(-self.maximum,min(self.maximum,target))
+        return steer
+
+    def _command_side_cost(self, steer, left, right):
+        # Score the actual commanded constant-curvature short arc, too:
+        # preview steering is not necessarily the nominal lattice tangent.
+        k=math.tan(steer)/self.wheelbase
+        pts=tuple((s,0.) if abs(k)<1e-8 else
+                  (math.sin(k*s)/k,(1.-math.cos(k*s))/k)
+                  for s in (.05,.10,.15))
+        return self._side_cost(pts,left,right)
+
     def plan(self, observations, previous=0., direction=0, *,
-             left=None, right=None, observed_direction=0):
+             left=None, right=None, observed_direction=0,
+             preview=False, allowed_sign=0):
         pts=tuple((x,y) for x,y in observations
                   if math.isfinite(x) and math.isfinite(y) and x>0.
                   and .15<=math.hypot(x,y)<=.85)
@@ -101,11 +128,19 @@ class SPlanner:
             x,y=path[min(len(path)-1,max(0,round(self.lookahead/.05)-1))]
             steer=math.atan2(2*self.wheelbase*y,x*x+y*y)
             steer=max(-self.maximum,min(self.maximum,steer))
-            # Soft continuity/course prior, NOT a signed steering lock.
-            cost=sum(min(e,.14**2) for e in errors)/len(errors)+.002*(steer-previous)**2
+            if preview:
+                steer=self.preview_steering(k0,k1,steer,extent,left,right)
+            # During a pending reversal, search for another geometrically
+            # supported candidate instead of forcing the previous angle.
+            if allowed_sign and allowed_sign*steer<0.:
+                continue
+            # Preserve the stronger continuity prior in degraded sensing.
+            smooth=.0005 if preview else .002
+            cost=sum(min(e,.14**2) for e in errors)/len(errors)+smooth*(steer-previous)**2
             if direction and direction*steer<0:
                 cost+=.003
-            cost+=self._side_cost(path,left,right)
+            cost+=max(self._side_cost(path,left,right),
+                      self._command_side_cost(steer,left,right)) if preview else self._side_cost(path,left,right)
             # The image tracker already confirms its direction over
             # distinct frames. Penalize near-straight and opposite fits
             # only with adequate side clearance. Still allow a safer
