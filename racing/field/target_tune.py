@@ -38,6 +38,8 @@ class Tuning:
     straight_angle_rad: float = .14
     straight_pairs: int = 2
     c6_exit_yaw: float = .9
+    straight_hold_s: float = .18
+    cruise_pct: float = 40
 
     def validate(self):
         ranges = {
@@ -49,6 +51,7 @@ class Tuning:
             "entry_diff_m": (.025,.10), "entry_fraction": (.30,.90),
             "straight_distance_m": (.40,.90), "straight_angle_rad": (.07,.20),
             "straight_pairs": (2,5), "c6_exit_yaw": (.70,1.30),
+            "straight_hold_s": (0,.25), "cruise_pct": (25,55),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
@@ -60,6 +63,8 @@ class Tuning:
             raise ValueError("require fallback <= approach <= curve <= straight")
         if not self.fallback_pct <= self.c6_pct <= self.curve_pct:
             raise ValueError("require fallback <= c6 <= curve")
+        if self.cruise_pct > self.straight_pct:
+            raise ValueError("cruise_pct must not exceed straight_pct")
         return self
 
 
@@ -87,6 +92,7 @@ class TunedTargetRace(TargetRace):
         self._early_active = False
         self._fast_count = 0
         self._fast_pair = None
+        self._fast_last_good = None
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
         steer = super()._ultrasonic_only_steer(now_s, front, left, right, offset, opening, us_steer)
@@ -125,33 +131,49 @@ class TunedTargetRace(TargetRace):
     def _target_pwm(self, sensors, track, dbg, front, steer):
         baseline = super()._target_pwm(sensors, track, dbg, front, steer)
         if baseline is None or not self._armed:
-            self._fast_count, self._fast_pair = 0, None
+            self._fast_count, self._fast_pair, self._fast_last_good = 0, None, None
             return baseline
         t, v = self.tune, self._vision
+        now = self._prev_now
         def pwm(pct):
             return min(self.cap_pct, pct)/100.
         l = sensors.left.distance_m if dbg.left_ok else None
         r = sensors.right.distance_m if dbg.right_ok else None
-        angle = self._camera_steer(v) if v is not None and self._camera_ok(v,self._prev_now) else None
+        angle = self._camera_steer(v) if v is not None and self._camera_ok(v,now) else None
         vision = angle is not None and v.confidence>=.4
         clear = front is not None and front>=self.p.speed.front_stop_m+.15
         sides = l is not None and r is not None and min(l,r)>=.10
-        straight = (clear and sides and vision and self._normal(l,r)
-                    and abs(l-r)<=.06 and abs(angle)<t.straight_angle_rad
-                    and abs(steer)<t.straight_angle_rad and abs(v.curvature_inv_m or 0.)<.9
-                    and v.corner_distance_m is not None and v.corner_distance_m>=t.straight_distance_m
-                    and not dbg.near_wall and not self._candidate and not self._turn_dir
+        distance = v.corner_distance_m if vision else None
+        k = abs(v.curvature_inv_m or 0.) if vision else math.inf
+        # The camera's distance estimate alone is not a confirmed turn.
+        bend = (vision and distance is not None and distance<=t.entry_m
+                and (abs(angle)>=.12 or k>=1.0))
+        corridor = (clear and sides and vision and self._normal(l,r)
+                    and abs(l-r)<=.06 and not dbg.near_wall
+                    and not self._candidate and not self._turn_dir
                     and not self._uncertain and not self._assist and self._c6_since is None
-                    and self._prev_now>=self._slow_until)
+                    and now>=self._slow_until and not bend)
+        straight = (corridor and abs(angle)<t.straight_angle_rad
+                    and abs(steer)<t.straight_angle_rad and k<.9
+                    and distance is not None and distance>=t.straight_distance_m)
+        # Hold only through small threshold fluctuations on an independently
+        # clear corridor. A turn cue, missing sensor, near wall or stop cancels
+        # immediately; this is not a blind timed drive.
+        relaxed = (corridor and abs(angle)<t.straight_angle_rad+.06
+                   and abs(steer)<t.straight_angle_rad+.06 and k<.9
+                   and distance is not None and distance>=max(.40,t.straight_distance_m-.10))
         stamp = (sensors.left.captured_at_s,sensors.right.captured_at_s)
-        if not straight:
-            self._fast_count,self._fast_pair=0,None
-        elif self._fast_pair is None or all(a>b for a,b in zip(stamp,self._fast_pair)):
-            self._fast_count+=1
-            self._fast_pair=stamp
-        # Do not let the parent's boost leak into an unconfirmed situation.
+        if straight:
+            if self._fast_pair is None or all(a>b for a,b in zip(stamp,self._fast_pair)):
+                self._fast_count+=1
+                self._fast_pair=stamp
+            if self._fast_count>=t.straight_pairs:
+                self._fast_last_good=now
+        elif not (relaxed and self._fast_last_good is not None
+                  and now-self._fast_last_good<=t.straight_hold_s):
+            self._fast_count,self._fast_pair,self._fast_last_good=0,None,None
         self._pace_mode = ""
-        if self._fast_count>=t.straight_pairs:
+        if self._fast_count>=t.straight_pairs and (straight or relaxed):
             self._pace_mode = "TARGET_STRAIGHT"
             return pwm(t.straight_pct)
         if clear and sides and vision and not dbg.near_wall:
@@ -161,13 +183,25 @@ class TunedTargetRace(TargetRace):
             if self._c6_since is None and self._turn_dir and self._turn_dir*angle>.10 and v.confidence>=.6:
                 self._pace_mode = "TARGET_CURVE"
                 return pwm(t.curve_pct)
+            # A confirmed side opening but a neutral camera can use a
+            # moderate curve pace only with generous outer clearance.
+            direction = self._turn_dir
+            if (self._c6_since is None and direction and not self._assist
+                    and direction*angle>=-.03 and abs(angle)<=.20
+                    and min(l,r)>=.12 and direction*(l-r)>=.20
+                    and v.confidence>=.6):
+                self._pace_mode = "TARGET_CURVE"
+                return pwm(min(t.curve_pct,t.approach_pct))
             if self._early_active or (self._normal(l,r) and not self._uncertain
-                    and v.confidence>=.6 and v.corner_distance_m is not None
-                    and v.corner_distance_m<=t.entry_m):
+                    and v.confidence>=.6 and bend):
                 self._pace_mode = "TARGET_APPROACH"
                 return pwm(t.approach_pct)
-        # A lost/contradictory camera, near wall, missing echo or uncertain
-        # geometry must not inherit the high-speed command.
+        # Moderate cruise instead of oscillating all the way to the
+        # minimum duty on a well-observed, centred straight.
+        if relaxed and min(l,r)>=.12 and abs(l-r)<=.05:
+            self._pace_mode = "TARGET_CRUISE"
+            return pwm(min(t.cruise_pct,t.approach_pct))
+        # Uncertain geometry, missing data or a near wall remains slow.
         return min(baseline,pwm(t.fallback_pct),.30)
 
 

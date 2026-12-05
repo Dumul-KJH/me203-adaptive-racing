@@ -39,18 +39,25 @@ class TuneTests(unittest.TestCase):
     def test_straight_and_loss(self):
         c=TunedTargetRace(FusionParams(),ROWS,80,Tuning())
         sup=SupervisedController(c,SupervisorParams(.20,1.5,1.0))
-        def tick(now,front=.9,valid=True,left=.15,right=.15):
+        def tick(now,front=.9,valid=True,left=.15,right=.15,distance=.9):
             def s(x):return RangeSample(now,RangeStatus.OK,x)
             track=TrackState(now,True,centerline=((.3,0),(.55,0)),confidence=.8,
-                             curvature_inv_m=0.,corner_distance_m=.9) if valid else TrackState(now)
+                             curvature_inv_m=0.,corner_distance_m=distance) if valid else TrackState(now)
             return sup.step(SensorData(s(left),s(front),s(right)),track,now)
         for i in range(10):tick(1+i*.1)
         self.assertEqual(c.debug.mode,"TARGET_STRAIGHT")
         self.assertAlmostEqual(c.debug.target_pwm,.8)
-        tick(2.,valid=False)
+        # A small camera distance fluctuation does not immediately drop
+        # from 80 to 25; persistence expires without fresh strong evidence.
+        tick(2.,distance=.50)
+        self.assertEqual(c.debug.mode,"TARGET_STRAIGHT")
+        tick(2.1,distance=.50)
+        self.assertEqual(c.debug.mode,"TARGET_CRUISE")
+        self.assertAlmostEqual(c.debug.target_pwm,.40)
+        tick(2.2,valid=False)
         self.assertLessEqual(c.debug.target_pwm,.30)
-        self.assertEqual(tick(2.1,front=.1).motor_pwm,0)
-        self.assertEqual(tick(2.2,left=.02).motor_pwm,0)
+        self.assertEqual(tick(2.3,front=.1).motor_pwm,0)
+        self.assertEqual(tick(2.4,left=.02).motor_pwm,0)
 
 
 if __name__=="__main__":

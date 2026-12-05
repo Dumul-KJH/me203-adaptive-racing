@@ -37,3 +37,7 @@ The fallback is capped at 30% independent of the editable setting. Steering
 and speed changes are bounded by validation. Actual duty/mode are recorded.
 The V5 camera/side-turn policy remains an experiment; no performance guarantee.
 If a repeated failure persists after two targeted edits, save the run archive.
+
+## Pace stability update
+
+Existing local JSON works unchanged; optional `straight_hold_s` (default 0.18, 0..0.25 s) retains straight boost briefly through small camera/steering threshold fluctuations ONLY with fresh clear corridor evidence. `cruise_pct` (default 40, 25..55) is bounded by approach and straight duty and applies only to a centred corridor. Confirmed turns, near walls, stale/missing sensors, and supervisor stops cancel boost immediately. A confirmed side-opening turn with a neutral camera may use at most approach duty if both wall gaps are at least 0.12 m and the opening difference is at least 0.20 m. C6 and near-wall limits unchanged. Do not increase curve duty while the car is already close to a wall.
