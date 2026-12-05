@@ -1,0 +1,74 @@
+"""Measured-profile rolling local S-connector trajectory planner.
+
+The camera supplies sparse rear-axle-frame centreline observations, not a
+global map. A small precomputed lattice fits feasible trajectories to the
+observed horizon. No synthetic OPENING arc or unobserved C5 map is trusted.
+Curvature bounds are kinematic, not a swept-body collision certificate.
+"""
+import math
+from dataclasses import dataclass
+from statistics import median
+
+
+@dataclass(frozen=True)
+class SPath:
+    points: tuple
+    steering: float
+    near_curvature: float
+    far_curvature: float
+    error_m: float
+
+
+class SPlanner:
+    def __init__(self, wheelbase, maximum, lookahead):
+        self.wheelbase=wheelbase
+        self.maximum=maximum
+        self.lookahead=lookahead
+        self.limit=math.tan(maximum)/wheelbase
+        self.candidates=[]
+        # Continuous curvature ramp: both ordinary arcs and opposite-sign
+        # S arcs. Curvature cannot exceed the measured steering envelope.
+        for a in range(-4,5):
+            for b in range(-4,5):
+                k0,k1=a*self.limit/4,b*self.limit/4
+                x=y=theta=0.
+                points=[]
+                for i in range(1,17):
+                    s=(i-.5)*.05
+                    u=min(1.,max(0.,(s-.20)/.40))
+                    k=k0+(k1-k0)*u*u*(3.-2.*u)
+                    theta_mid=theta+.025*k
+                    x+=.05*math.cos(theta_mid)
+                    y+=.05*math.sin(theta_mid)
+                    theta+=.05*k
+                    points.append((x,y))
+                self.candidates.append((k0,k1,tuple(points)))
+
+    def plan(self, observations, previous=0., direction=0):
+        pts=tuple((x,y) for x,y in observations
+                  if math.isfinite(x) and math.isfinite(y) and x>0.
+                  and .15<=math.hypot(x,y)<=.85)
+        if len(pts)<3 or min(math.hypot(x,y) for x,y in pts)>.58:
+            return None
+        extent=max(math.hypot(x,y) for x,y in pts)
+        if extent<.75*self.lookahead:
+            return None
+        # Use only the observed local range, not a guessed complete S.
+        count=min(16,max(6,math.ceil(extent/.05)))
+        best=None
+        for k0,k1,full in self.candidates:
+            path=full[:count]
+            errors=[min((x-a)**2+(y-b)**2 for a,b in path) for x,y in pts]
+            med=median(errors)
+            if med>.095**2 or sum(e<=.11**2 for e in errors)<(len(pts)+1)//2:
+                continue
+            x,y=path[min(len(path)-1,max(0,round(self.lookahead/.05)-1))]
+            steer=math.atan2(2*self.wheelbase*y,x*x+y*y)
+            steer=max(-self.maximum,min(self.maximum,steer))
+            # Soft continuity/course prior, NOT a signed steering lock.
+            cost=sum(min(e,.14**2) for e in errors)/len(errors)+.002*(steer-previous)**2
+            if direction and direction*steer<0:
+                cost+=.003
+            if best is None or cost<best[0]:
+                best=(cost,SPath(path,steer,k0,k1,math.sqrt(med)))
+        return best[1] if best else None
