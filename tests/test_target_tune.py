@@ -13,6 +13,17 @@ ROWS=[dict(duty_pct=80,speed_mps=1.1,coast_stop_m=.20),
 
 
 class TuneTests(unittest.TestCase):
+    def test_front_pace_margin_validation(self):
+        self.assertEqual(Tuning().front_pace_margin_m,.15)
+        self.assertEqual(Tuning().front_flow_margin_m,.10)
+        tuned=replace(Tuning(),front_pace_margin_m=.10,front_flow_margin_m=.075)
+        self.assertEqual(tuned.validate(),tuned)
+        for change in (dict(front_pace_margin_m=.05),
+                       dict(front_flow_margin_m=.04),
+                       dict(front_pace_margin_m=.10,front_flow_margin_m=.12)):
+            with self.assertRaises(ValueError):
+                replace(Tuning(),**change).validate()
+
     def test_transition_geometry(self):
         args=dict(direction=1,left=.21,right=.11,angle=.13,steer=.18,
                   curvature=1.1,distance=.45,normal=True,max_sum=.33,

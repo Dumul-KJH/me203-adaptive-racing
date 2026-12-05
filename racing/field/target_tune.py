@@ -46,6 +46,8 @@ class Tuning:
     exit_pct: float = 30
     exit_window_s: float = 1.8
     transition_pct: float = 30
+    front_pace_margin_m: float = .15
+    front_flow_margin_m: float = .10
 
     def validate(self):
         ranges = {
@@ -61,6 +63,8 @@ class Tuning:
             "corner_flow_pct": (25,55), "corner_flow_s": (0,.60),
             "exit_pct": (30,75), "exit_window_s": (.5,2.0),
             "transition_pct": (30,55),
+            "front_pace_margin_m": (.10,.20),
+            "front_flow_margin_m": (.075,.15),
         }
         for key, (lo, hi) in ranges.items():
             v = getattr(self,key)
@@ -74,6 +78,8 @@ class Tuning:
             raise ValueError("require fallback <= c6 <= curve")
         if self.corner_flow_pct > self.curve_pct:
             raise ValueError("corner_flow_pct must not exceed curve_pct")
+        if self.front_flow_margin_m > self.front_pace_margin_m:
+            raise ValueError("front_flow_margin_m must not exceed front_pace_margin_m")
         if self.transition_pct > self.curve_pct and self.transition_pct > 30:
             raise ValueError("transition_pct must not exceed curve_pct when enabled")
         if self.exit_pct > self.straight_pct:
@@ -295,7 +301,9 @@ class TunedTargetRace(TargetRace):
         r = sensors.right.distance_m if dbg.right_ok else None
         angle = self._camera_steer(v) if v is not None and self._camera_ok(v,now) else None
         vision = angle is not None and v.confidence>=.4
-        clear = front is not None and front>=self.p.speed.front_stop_m+.15
+        # Extra pace eligibility margins only; the calibrated hard stop and
+        # independent age-adjusted supervisor remain unchanged.
+        clear = front is not None and front>=self.p.speed.front_stop_m+t.front_pace_margin_m
         sides = l is not None and r is not None and min(l,r)>=.10
         distance = v.corner_distance_m if vision else None
         k = abs(v.curvature_inv_m or 0.) if vision else math.inf
@@ -378,7 +386,7 @@ class TunedTargetRace(TargetRace):
         # Corner flow is explicitly enabled above 30%. Retain the existing
         # steering policy and front stop; require fresh two-sided feedback
         # and non-conflicting vision. Never use time alone to authorize boost.
-        flow_clear = (front is not None and front >= self.p.speed.front_stop_m+.10
+        flow_clear = (front is not None and front >= self.p.speed.front_stop_m+t.front_flow_margin_m
                       and l is not None and r is not None and min(l,r)>=.09
                       and vision and v.confidence>=.6 and not dbg.near_wall
                       and self._c6_since is None)
