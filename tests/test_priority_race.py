@@ -1559,12 +1559,79 @@ class PriorityRaceTests(unittest.TestCase):
             self.assertEqual(self.c.turn_at,started)
         self.assertTrue(self.c.s_right_seen)
         self.assertEqual(self.c.turn_yaw,0.)
-        for _ in range(5):
-            out=self.tick(path=self.s_straight,kind="STRAIGHT",curvature=0.,heading=0.,bilateral=True)
+        # One fresh straight scene is enough; the straight controller
+        # handles residual alignment without a completion phase.
+        out=self.tick(path=self.s_straight,kind="STRAIGHT",curvature=0.,heading=0.,bilateral=True)
         self.assertEqual(self.c.corner,6)
         self.assertEqual(self.c.exit_evidence,"s_curve_observed_exit")
         self.assertIsNone(self.c.turn_at)
         self.assertGreater(out.motor_pwm,0.)
+
+    def s_exit_setup(self):
+        self.integrated_s_setup()
+        for _ in range(3):
+            self.tick(path=self.s_left,kind="BEND",d=1)
+        for _ in range(3):
+            self.tick(path=self.s_right,kind="BEND",d=-1)
+        self.assertTrue(self.c.s_right_seen)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_exit_first_straight_scene_hands_off_without_metric_fit(self):
+        self.s_exit_setup()
+        self.c.last_moving=False
+        # A valid straight scene but too few points for SPlanner.
+        # Residual heading/curvature does not block centering.
+        out=self.tick(path=((.2,0.),),kind="STRAIGHT",heading=.25,curvature=.3)
+        self.assertEqual(self.c.corner,6)
+        self.assertEqual(self.c.phase,"STRAIGHT")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT_ALIGN")
+        self.assertEqual(self.c.exit_evidence,"s_curve_observed_exit")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertIsNone(self.c.turn_at)
+        # A following OPENING label cannot re-enter the finished S.
+        out=self.tick(kind="OPENING")
+        self.assertEqual(self.c.corner,6)
+        self.assertIsNone(self.c.turn_at)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_s_exit_scene_change_even_if_label_opening(self):
+        self.s_exit_setup()
+        self.tick(path=self.s_right,kind="BEND",d=-1,ls=10,rs=2,row=70.)
+        self.assertTrue(self.c.scene_wall_seen)
+        out=self.tick(kind="OPENING",ls=9,rs=9,row=61.,bilateral=True)
+        self.assertEqual(self.c.corner,6)
+        self.assertEqual(self.c.exit_evidence,"s_curve_scene_change")
+        self.assertEqual(self.c.debug.mode,"PRIORITY_STRAIGHT_ALIGN")
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_s_exit_opening_without_scene_history_does_not_advance(self):
+        self.s_exit_setup()
+        self.tick(kind="OPENING",ls=9,rs=9,row=61.,bilateral=True)
+        self.assertEqual(self.c.corner,4)
+        self.assertIsNotNone(self.c.turn_at)
+
+    def test_s_exit_scene_change_without_right_leg_does_not_advance(self):
+        self.integrated_s_setup()
+        self.tick(path=self.s_left,kind="BEND",d=1,ls=2,rs=10,row=70.)
+        self.tick(kind="OPENING",ls=9,rs=9,row=61.,bilateral=True)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_exit_straight_scene_requires_safe_current_ranges(self):
+        for l,r,f in ((.15,.15,.10),(.025,.15,.9),(.15,.15,None),
+                      (.30,.15,.9),(.15,None,.9)):
+            with self.subTest(l=l,r=r,f=f):
+                self.s_exit_setup()
+                out=self.tick(l=l,r=r,f=f,path=self.s_straight,kind="STRAIGHT")
+                self.assertEqual(self.c.corner,4)
+                self.assertIsNotNone(self.c.turn_at)
+                if f is None or (f is not None and f<=.10) or l==.025 or r is None:
+                    self.assertEqual(out.motor_pwm,0.)
+
+    def test_s_exit_straight_scene_with_active_turn_cue_stays_in_s(self):
+        self.s_exit_setup()
+        self.tick(path=self.s_straight,kind="STRAIGHT",d=-1)
+        self.assertEqual(self.c.corner,4)
+        self.assertIsNotNone(self.c.turn_at)
 
     def test_s_integrated_never_finishes_on_straight_before_right_leg(self):
         self.integrated_s_setup()
