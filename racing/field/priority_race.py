@@ -7,7 +7,7 @@ from collections import deque
 from statistics import median
 import math
 from racing.fusion.controller import FusionController, StepDebug, _clamp
-from racing.interfaces import ControlCommand
+from racing.interfaces import ControlCommand, RangeStatus
 from racing.field.course_prior import DIRECTIONS
 from racing.field.target_tune import SideEchoCheck
 from racing.field.s_curve import SPlanner
@@ -258,6 +258,14 @@ class PriorityRace(FusionController):
         self.s_probe_frames=self.s_probe_pairs=0
         self.s_probe_stamp=-math.inf
         self.s_probe_pair=None
+        # No missing echo is treated as an infinite or fresh range.
+        self.s_clear_stamp=[-math.inf,-math.inf]
+        self.s_travel=[math.inf,math.inf]
+        self.s_wide_stamp=[-math.inf,-math.inf]
+        self.s_loss_stamp=-math.inf
+        self.s_loss_frames=0
+        self.s_loss_direction=0
+        self.s_loss_bound=None
 
     def _begin(self,d,source,now):
         self._reset_s_path()
@@ -342,7 +350,8 @@ class PriorityRace(FusionController):
         near=(min(straight_near,.04) if relaxed_bend and not uniform_near
               else straight_near)
         stop=p.speed.front_stop_m
-        dt=0. if self._prev_now is None else max(0.,min(.15,now-self._prev_now))
+        elapsed_step=0. if self._prev_now is None else now-self._prev_now
+        dt=max(0.,min(.15,elapsed_step))
         self._prev_now=now
         dbg=StepDebug()
         self.debug=dbg
@@ -352,6 +361,12 @@ class PriorityRace(FusionController):
         raw_l,raw_r=sensors.left,sensors.right
         self.guard_left.observe(raw_l,now,near)
         self.guard_right.observe(raw_r,now,near)
+        # Only the measured low-speed S profile can use degraded sensing.
+        # Integrate a pessimistic body-point travel allowance since the
+        # last real side echo (not odometry). 0.60 m/s covers measured
+        # 0.317 m/s plus estimated front-overhang yaw motion and margin.
+        if t.s_curve_path and self.corner in (4,5) and self.turn_at is not None:
+            self._s_update_clearance(raw_l,raw_r,now,elapsed_step)
         f=sensors.front
         l_sample,lp=self.echo_left.update(raw_l,now)
         r_sample,rp=self.echo_right.update(raw_r,now)
@@ -785,6 +800,15 @@ class PriorityRace(FusionController):
             return out
         if l is None and r is None:
             return self._stop(dbg,"NO_GUIDANCE")
+        # All raw contact, close-echo, predictive near and timeout
+        # guards above still own the command. Only an actual TIMEOUT
+        # on exactly one side may enter this bounded degraded mode.
+        if (t.s_curve_path and self.corner in (4,5)
+                and self.phase in ("TURN","RECOVER")
+                and (l is None or r is None or
+                     not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15))):
+            return self._s_single_side(dbg,track,path_kind,now,dt,raw_l,raw_r,
+                                       f,front,near,maximum,stop)
         if self.phase in ("TURN","RECOVER") and (l is None or r is None):
             return self._stop(dbg,"PRIORITY_SIDE_UNKNOWN")
 
@@ -1325,6 +1349,96 @@ class PriorityRace(FusionController):
             steer=_clamp(steer,-maximum*.20,maximum*.20)
         return self._emit(dbg,steer,t.fallback_pct,"PRIORITY_UNCERTAIN",dt)
 
+    def _s_update_clearance(self,left,right,now,elapsed):
+        for i,raw in enumerate((left,right)):
+            if raw.fresh(now,.15) and raw.captured_at_s>self.s_clear_stamp[i]:
+                self.s_clear_stamp[i]=raw.captured_at_s
+                self.s_travel[i]=.60*max(0.,now-raw.captured_at_s)
+            elif self.last_moving:
+                self.s_travel[i]+=.60*elapsed if 0<=elapsed<=.15 else math.inf
+        if left.fresh(now,.15) and right.fresh(now,.15):
+            d=self._opening(left.distance_m,right.distance_m)
+            if d:
+                i=0 if d>0 else 1
+                self.s_wide_stamp[i]=min(left.captured_at_s,right.captured_at_s)
+
+    def _s_single_side(self,dbg,track,kind,now,dt,left,right,f,front,near,maximum,stop):
+        # No exit evidence, stale plan hold or OPENING probe is allowed
+        # during this degraded mode. Require new real bend observations.
+        self.exit_count=self.straight_frames=0
+        self.exit_pair=self.straight_frame=None
+        self.s_left_frames=self.s_right_frames=0
+        self.s_probe_frames=self.s_probe_pairs=0
+        self.s_probe_pair=None
+        self.s_loss_bound=None
+        def reject():
+            self.s_loss_frames=0
+            self.s_loss_direction=0
+            self._steer=0.
+            return self._stop(dbg,"PRIORITY_SIDE_UNKNOWN")
+        if (left.status==RangeStatus.TIMEOUT and right.fresh(now,.15)):
+            missing,other,guard,index,d=left,right,self.guard_right,0,1
+            lost=self.guard_left
+        elif (right.status==RangeStatus.TIMEOUT and left.fresh(now,.15)):
+            missing,other,guard,index,d=right,left,self.guard_left,1,-1
+            lost=self.guard_right
+        else:
+            return reject()
+        # Keep front freshness, all latches, measured limits and the
+        # one-side TIMEOUT age bound. A recent genuine sonar opening
+        # is required on that side; a TIMEOUT alone is never evidence.
+        if (self.cap_pct>30 or not self.tune.priority_side_near_m
+                or not f.fresh(now,.15) or front is None or front<=stop+.15
+                or not 0<=now-missing.captured_at_s<=.15
+                or not 0<=now-self.s_clear_stamp[index]<=.85
+                or not 0<=now-self.s_wide_stamp[index]<=1.0
+                or lost.distance is None or lost.distance<.16
+                or lost.active or guard.active or lost.contact or guard.contact
+                or other.distance_m<.10
+                or (d<0 and not self.s_left_seen) or (d>0 and self.s_right_seen)):
+            return reject()
+        # Reserve approximate swept coast travel plus one further control
+        # interval. The lower bound is deliberately conservative, not a
+        # certified pose or a replacement for the missing range sensor.
+        bound=lost.distance-self.s_travel[index]-.055-.60*.04
+        remaining=other.distance_m-.15*guard.closing_mps
+        self.s_loss_bound=bound
+        if (bound<near+.02 or remaining<.09 or not dbg.camera_ok
+                or kind!="BEND" or track.confidence<.6
+                or not 0<=now-track.captured_at_s<=.12
+                or self.cue_direction not in (0,d)
+                or track.curvature_inv_m is None or d*track.curvature_inv_m<.6
+                or not self._entry_bend_geometry(track,d)):
+            return reject()
+        if self._s_planner is None:
+            self._s_planner=SPlanner(self.p.vehicle.wheelbase_m,maximum,self.tune.lookahead_m)
+        plan=self._s_planner.plan(track.centerline,self._steer,d,
+                     left=bound if d>0 else remaining,
+                     right=remaining if d>0 else bound,observed_direction=d)
+        if plan is None or plan.error_m>.08 or d*plan.steering<.08:
+            return reject()
+        stamp=track.captured_at_s
+        if self.s_loss_direction!=d or stamp-self.s_loss_stamp>.15:
+            self.s_loss_frames=0
+        self.s_loss_direction=d
+        if stamp>self.s_loss_stamp:
+            self.s_loss_frames=min(2,self.s_loss_frames+1)
+            self.s_loss_stamp=stamp
+        if self.s_loss_frames<2:
+            return self._stop(dbg,"PRIORITY_SIDE_UNKNOWN")
+        steer=_clamp(plan.steering,-maximum*.65,maximum*.65)
+        self.s_plan=plan
+        self.s_plan_stamp=stamp
+        self.path_steer_rad=steer
+        self.turn_feedforward=steer
+        self.turn_feedback=0.
+        dbg.turn_dir=d
+        dbg.turn_source="s_curve"
+        dbg.camera_steer=steer
+        # Lower both actual requested PWM and steering before moving.
+        self._pwm=min(self._pwm,.25)
+        return self._emit(dbg,steer,25,"PRIORITY_S_SINGLE_SIDE",dt)
+
     def _s_curve_step(self,dbg,track,kind,now,dt,l,r,left_now,right_now,
                       raw_l,raw_r,f,front,pair,near,maximum,stop,
                       normal,opening,observed_opening,confirmed):
@@ -1338,6 +1452,9 @@ class PriorityRace(FusionController):
             self.failed=True
             return self._stop(dbg,"PRIORITY_TURN_TIMEOUT")
         dbg.turn_source="s_curve"
+        self.s_loss_bound=None
+        self.s_loss_frames=0
+        self.s_loss_direction=0
         fresh=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
                and f.fresh(now,.15) and front is not None and front>stop
                and l is not None and r is not None
