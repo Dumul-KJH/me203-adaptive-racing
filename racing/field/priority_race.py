@@ -142,6 +142,7 @@ class PriorityRace(FusionController):
         self.handover_pair=None
         self.handover_at=-math.inf
         self.handover_kind=""
+        self.exit_flow_at=None
         self.scene_wall_seen=False
         self.scene_peak_row=0.
         self.scene_frame=-math.inf
@@ -240,6 +241,7 @@ class PriorityRace(FusionController):
         self.handover_pair=None
         self.handover_at=-math.inf
         self.handover_kind=""
+        self.exit_flow_at=None
         self.scene_wall_seen=False
         self.scene_peak_row=0.
         self.scene_frame=-math.inf
@@ -325,6 +327,10 @@ class PriorityRace(FusionController):
         # First rollout: ordinary corners only; preserve S-connector policy.
         path_mode=t.path_turn and self.corner in (1,2,3,6)
         row_gate=t.camera_turn_row_px>0 and not path_mode
+        # C4 is a known left turn into the S connector. A matching
+        # confirmed sonar opening may replace the missed visual entry.
+        s_entry_fallback=(row_gate and t.path_turn and self.cap_pct<=30
+                          and self.corner==4 and self.expected==1)
         path_kind=getattr(track,"perception_mode","")
         # A known ordinary corner constrains camera bend candidates.
         # Keep straight observations, S connector and high-cap trials unchanged.
@@ -351,7 +357,8 @@ class PriorityRace(FusionController):
             raw_opening=self._opening(
                 raw_l.distance_m if raw_l.fresh(now,.15) else None,
                 raw_r.distance_m if raw_r.fresh(now,.15) else None)
-            if self._observe_opening(raw_opening,raw_l,raw_r):
+            raw_confirmed=self._observe_opening(raw_opening,raw_l,raw_r)
+            if raw_confirmed and not (s_entry_fallback and raw_confirmed==self.expected):
                 self.gate_failure=self.gate_failure or "PRIORITY_CAMERA_GATE_MISSED"
 
         # P1: hard stops are never changed by camera/line configuration.
@@ -409,12 +416,29 @@ class PriorityRace(FusionController):
             # Never continue straight after a verified opening if the
             # visual entry gate was missed, even when a near guard owns
             # this tick. This is a failed trial, not a late turn.
-            self.gate_failure="PRIORITY_CAMERA_GATE_MISSED"
-            if left_near != right_near:
-                self.requested=self._steer=(-1 if left_near else 1)*maximum*p.corner.side_near_steer_frac
+            if s_entry_fallback and confirmed==self.expected:
+                fresh_entry=(raw_l.fresh(now,.15) and raw_r.fresh(now,.15)
+                             and f.fresh(now,.15) and front is not None
+                             and front>stop+.10
+                             and self._opening(raw_l.distance_m,raw_r.distance_m)==confirmed
+                             and not self.guard_left.contact and not self.guard_right.contact)
+                if (fresh_entry and min(raw_l.distance_m,raw_r.distance_m)>near
+                        and not left_near and not right_near):
+                    self._begin(confirmed,"ultrasonic",now)
+                    self._pwm=min(self._pwm,t.approach_pct/100.)
+                elif not (fresh_entry and (left_near != right_near)
+                          and min(raw_l.distance_m,raw_r.distance_m)>.05):
+                    return self._stop(dbg,"PRIORITY_S_ENTRY_WAIT")
+                # If a single near guard owns steering, leave entry pending
+                # and let that existing guard act below.
             else:
-                self.requested=self._steer=0.
-            return self._stop(dbg,self.gate_failure)
+                self.gate_failure="PRIORITY_CAMERA_GATE_MISSED"
+                if left_near != right_near:
+                    self.requested=self._steer=(-1 if left_near else 1)*maximum*p.corner.side_near_steer_frac
+                else:
+                    self.requested=self._steer=0.
+                return self._stop(dbg,self.gate_failure)
+        exit_flow=False
         if self.turn_at is not None:
             if confirmed==self._turn_dir:
                 self.opening_seen=True
@@ -468,6 +492,18 @@ class PriorityRace(FusionController):
                 elif (self.path_steer_rad is None and not path_direction_rejected
                       and clearance>straight_near):
                     kind="assumed_corridor_path_loss"
+            # During confirmation, permit a single short straight
+            # correction only with witnessed exit evidence and fresh
+            # corridor/clearance. It does not advance the corner count.
+            # Preserve normal camera steering when a path is usable.
+            if (common and self.path_steer_rad is None and not path_direction_rejected
+                    and (kind or self.scene_count>=1)
+                    and min(l,r,raw_l.distance_m,raw_r.distance_m)>.05
+                    and all(raw.distance_m-.15*g.closing_mps>.05
+                            for raw,g in ((raw_l,self.guard_left),(raw_r,self.guard_right)))):
+                if self.exit_flow_at is None:
+                    self.exit_flow_at=now
+                exit_flow=now-self.exit_flow_at<=.30
             if not kind:
                 self.handover_pair=None
             elif (self.handover_pair is None or now-self.handover_at>.20
@@ -604,6 +640,24 @@ class PriorityRace(FusionController):
                     or not was_away or d*out.steering_rad<=0.):
                 return self._stop(dbg,mode)
             return out
+        if exit_flow and self.turn_at is not None:
+            # Centered, bounded steering while waiting for the remaining
+            # observations. Do not aim into either nearby wall.
+            steer=self._stable_line_steer(l,r,pair,straight_near,maximum,0.,
+                                          raw_l,raw_r,now)
+            reverse=False
+            if raw_l.distance_m<=straight_near+.02:
+                reverse=reverse or self._steer>0.
+                steer=min(0.,steer)
+                self._steer=min(0.,self._steer)
+            if raw_r.distance_m<=straight_near+.02:
+                reverse=reverse or self._steer<0.
+                steer=max(0.,steer)
+                self._steer=max(0.,self._steer)
+            out=self._emit(dbg,steer,t.fallback_pct,"PRIORITY_EXIT_FLOW",dt)
+            if reverse:
+                return self._stop(dbg,"PRIORITY_EXIT_FLOW")
+            return out
         if l is None and r is None:
             return self._stop(dbg,"NO_GUIDANCE")
         if self.phase in ("TURN","RECOVER") and (l is None or r is None):
@@ -644,7 +698,7 @@ class PriorityRace(FusionController):
                 self.cue_at=track.captured_at_s
                 self.armed_direction=self.expected
             if self.armed_direction and now-self.cue_at>t.turn_cue_hold_s:
-                if t.camera_turn_row_px>0:
+                if t.camera_turn_row_px>0 and not s_entry_fallback:
                     self.gate_failure="PRIORITY_CAMERA_GATE_EXPIRED"
                     self.requested=self._steer=0.
                     return self._stop(dbg,self.gate_failure)
