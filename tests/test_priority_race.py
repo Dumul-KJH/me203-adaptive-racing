@@ -1710,6 +1710,93 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertLess(self.c.requested,0.)
         self.assertGreater(out.motor_pwm,0.)
 
+    def single_side_tick(self,l=None,r=.15,f=.9,d=1,kind="BEND",path=None,
+                         missing_status=RangeStatus.TIMEOUT):
+        self.now+=.1
+        def sample(x):
+            return (RangeSample(self.now,missing_status) if x is None
+                    else RangeSample(self.now,RangeStatus.OK,x))
+        track=with_image_cue(TrackState(self.now,True,centerline=path or self.s_left,
+                             confidence=.8,curvature_inv_m=2.*d),
+                             ImageCue(d,False),kind)
+        out=self.c.step(SensorData(sample(l),sample(f),sample(r)),track,self.now)
+        self.c.last_moving=out.motor_pwm>0.
+        return out
+
+    def single_side_setup(self):
+        self.integrated_s_setup()
+        # Synthetic wide-left corridor and a real kinematic bend fixture.
+        # No assumption that the recorded failure was this clear.
+        for _ in range(3):
+            self.single_side_tick(l=.55)
+        self.c._steer=0.
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_single_side_timeout_bounded_recovery(self):
+        self.single_side_setup()
+        first=self.single_side_tick()
+        self.assertEqual(first.motor_pwm,0.)
+        out=self.single_side_tick()
+        self.assertEqual(self.c.debug.mode,"PRIORITY_S_SINGLE_SIDE")
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertLessEqual(out.motor_pwm,.25+1e-9)
+        self.assertGreater(out.steering_rad,0.)
+        self.assertEqual(self.c.corner,4)
+        self.assertEqual(self.c.exit_count,0)
+        self.assertFalse(self.c.s_right_seen)
+        for _ in range(10):
+            out=self.single_side_tick()
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,4)
+
+    def test_s_single_side_rejects_front_loss_and_both_side_loss(self):
+        self.single_side_setup()
+        for _ in range(3):
+            out=self.single_side_tick(f=None)
+        self.assertEqual(out.motor_pwm,0.)
+        out=self.single_side_tick(r=None)
+        self.assertEqual(out.motor_pwm,0.)
+
+    def test_s_single_side_rejects_invalid_and_fake_opening_path(self):
+        self.single_side_setup()
+        for _ in range(2):
+            out=self.single_side_tick(missing_status=RangeStatus.INVALID)
+        self.assertEqual(out.motor_pwm,0.)
+        for _ in range(2):
+            out=self.single_side_tick(kind="OPENING")
+        self.assertEqual(out.motor_pwm,0.)
+
+    def test_s_single_side_requires_recent_actual_opening(self):
+        self.integrated_s_setup()
+        for _ in range(3):
+            self.single_side_tick(l=.18)
+        for _ in range(3):
+            out=self.single_side_tick()
+        self.assertEqual(out.motor_pwm,0.)
+
+    def test_s_single_side_rejects_close_remaining_wall(self):
+        self.single_side_setup()
+        for _ in range(3):
+            out=self.single_side_tick(r=.085)
+        self.assertEqual(out.motor_pwm,0.)
+        out=self.single_side_tick(r=.025)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertTrue(self.c.guard_right.contact)
+
+    def test_s_single_side_recorded_front_timeout_never_authorizes_motion(self):
+        self.integrated_s_setup()
+        # Snapshot values from priority_c3_s_recovery, not a closed-loop
+        # replay. Prior wide left then last good 17.79 cm, front TIMEOUT.
+        self.single_side_tick(l=.735012,r=.111429,f=.921982)
+        self.single_side_tick(l=.177909,r=.112153,f=.860269)
+        path=((.230317,.011606),(.276156,.074681),(.309527,.102529),
+              (.347112,.163060),(.427008,.236629),(.455637,.238688),
+              (.518696,.258652),(.549138,.275007),(.592291,.307962))
+        for _ in range(3):
+            out=self.single_side_tick(l=None,r=.104880,f=None,path=path)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,4)
+
     def test_s_integrated_timeout_is_stop_not_c6(self):
         self.integrated_s_setup()
         self.c.turn_at=self.now-2*self.c.tune.turn_max_s
