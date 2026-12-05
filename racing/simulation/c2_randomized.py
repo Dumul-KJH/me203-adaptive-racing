@@ -288,6 +288,10 @@ def benchmark(seed=42,stress=True,speed=.55,mode='guarded',near_start=False):
         if t<.6 or est is None:duty=0.;reasons['warmup']+=1
         elif mode=='oracle':steer=pursuit(truth);reasons['oracle']+=1
         elif mode in ('filter','adaptive'):steer=pursuit(est);reasons['ungated']+=1
+        elif mode in ('ensemble','ensemble_diagnostic'):
+            from racing.simulation.c2_ensemble import select
+            duty,steer,reason=select(f.p,f.w,t,f.now,f.duty,f.steer,commands,speed,PTS,ARC,MAX_STEER)
+            reasons[reason]+=1
         elif mode in ('guarded','adaptive_guarded'):
             if confident:steer=pursuit(est);reasons['path']+=1
             elif rep['x90'][1]+max(0.,est[0]-rep['x'])+.30*speed*(t-f.now)<-.60 and all(n in last_observed and last_observed[n][1] is not None and t-last_observed[n][0]<=.16 for n in ('left','right')):
@@ -300,7 +304,7 @@ def benchmark(seed=42,stress=True,speed=.55,mode='guarded',near_start=False):
         # Conservative simulated proximity guard; not the live Supervisor.
         # Oracle and ungated filter are deliberately exempt: isolated
         # geometric and localization diagnostics, NOT safety candidates.
-        if mode in ('guarded','adaptive_guarded') and t>=.6:
+        if mode in ('guarded','adaptive_guarded','ensemble') and t>=.6:
             def fresh_range(n):
                 a=last_observed.get(n)
                 return a[1] if a and t-a[0]<=.16 else None
@@ -328,7 +332,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seeds',type=int,nargs='+',default=[7,19,42])
     p.add_argument('--speeds',type=float,nargs='+',default=[.35,.55,.8])
-    p.add_argument('--modes',nargs='+',choices=['oracle','filter','guarded','adaptive','adaptive_guarded'],default=['oracle','filter','guarded','adaptive','adaptive_guarded'])
+    p.add_argument('--modes',nargs='+',choices=['oracle','filter','guarded','adaptive','adaptive_guarded','ensemble','ensemble_diagnostic'],default=['oracle','filter','guarded','adaptive','adaptive_guarded'])
     p.add_argument('--nominal',action='store_true')
     p.add_argument('--near-start',action='store_true')
     a=p.parse_args()
