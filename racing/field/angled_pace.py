@@ -15,7 +15,7 @@ from racing.field.angled_race import (
     AngledTuning, AngledSupervisor, resolve_m1, run_once, dry_gate,
 )
 from racing.interfaces import ControlCommand, RangeStatus
-from racing.field.supervisor import SupervisedDebug
+from racing.field.supervisor import SupervisedDebug, SupervisorStop
 
 
 @dataclass(frozen=True)
@@ -76,6 +76,7 @@ class FastPacePlan(PacePlan):
     corner_boost_full_m: float = .165
     corner_boost_front_m: float = .55
     arc_relax_fraction: float = .08
+    side_recheck_enabled: int = 1
 
     def __post_init__(self):
         super().__post_init__()
@@ -86,7 +87,8 @@ class FastPacePlan(PacePlan):
                 and .105 <= self.corner_boost_start_m < self.corner_boost_full_m <= .20
                 and .55 <= self.corner_boost_front_m <= 1.
                 and 0 < self.arc_relax_fraction <= .08
-                and 0 < self.accel_pct_s <= 150.):
+                and 0 < self.accel_pct_s <= 150.
+                and type(self.side_recheck_enabled) is int and self.side_recheck_enabled in (0,1)):
             raise ValueError("fast pace parameters outside trial envelope")
 
 
@@ -98,6 +100,10 @@ class PaceDebug(SupervisedDebug):
     pace_applied_pct: float = 0.
     pace_recent_pct: float = 30.
     pace_front_hold: bool = False
+    side_recheck_side: str = ""
+    side_recheck_count: int = 0
+    side_recheck_clear: int = 0
+    side_recheck_elapsed_s: float = 0.
 
 
 def corrected_copy(data):
@@ -132,6 +138,10 @@ class PacedSupervisor(AngledSupervisor):
         self._straight_count=0
         self._straight_stamps=None
         self._pace_recent_pct=30.
+        self._side_recheck=None
+        self._side_recheck_count=0
+        self._side_recovery_until=0.
+        self._side_recovery_ended=-math.inf
 
     def _update_bound(self,s):
         # Two timeouts were only validated as provisional far evidence in
@@ -155,6 +165,105 @@ class PacedSupervisor(AngledSupervisor):
         vmax,stop,credit=self.pace.budget(max(30.,duty))
         excess=max(0.,now-sample.captured_at_s-credit)
         return sample.distance_m > stop+vmax*excess+margin
+
+    def _side_spike_candidate(self,sensors,now,recent):
+        """Only an abrupt, isolated sub-floor echo can enter zero-drive recheck.
+
+        Never classify it as false: the car stops on the original sample.
+        Compare to the previous distinct *raw OK* sample, not a filtered value.
+        """
+        if (not isinstance(self.pace,FastPacePlan) or not self.pace.side_recheck_enabled
+                or self._side_recheck_count>=2 or self._applied_pct<=0
+                or now-self._side_recovery_ended<3.0 or self._latched):
+            return None
+        c=self.inner.c
+        f=sensors.front
+        if not (f.fresh(now,c.max_age_s) and f.distance_m>.52
+                and self._eligible_front(f,now,recent,.12)):
+            return None
+        for name,other in (("left","right"),("right","left")):
+            s,o=getattr(sensors,name),getattr(sensors,other)
+            last=self._last_ok[name]
+            if not (s.fresh(now,c.max_age_s) and s.distance_m<self.sp.side_contact_m
+                    and last is not None and self._last_status[name]==RangeStatus.OK
+                    and self._last_seen[name]==last.captured_at_s
+                    and 0<s.captured_at_s-last.captured_at_s<=.15
+                    and last.distance_m>=.12 and last.distance_m-s.distance_m>=.08):
+                continue
+            if not (0<=now-o.captured_at_s<=c.max_age_s and
+                    (o.status==RangeStatus.TIMEOUT or
+                     (o.status==RangeStatus.OK and .09<o.distance_m<=c.range_m))):
+                continue
+            return name
+        return None
+
+    def _recheck_output(self,now,reason,steering,pwm=0.):
+        state=self._side_recheck
+        self._applied_pct=pwm
+        self._history.append((now,pwm))
+        self._straight_count=0
+        self._straight_stamps=None
+        dbg=vars(self.debug).copy()
+        dbg["mode"]="ANGLED_SIDE_RECHECK" if pwm==0 else "ANGLED_SIDE_RECOVERY"
+        self.debug=PaceDebug(**dbg,pace_reason=reason,pace_applied_pct=pwm,
+                             pace_target_pct=pwm,pace_recent_pct=self._pace_recent_pct,
+                             side_recheck_side=state["side"] if state else "",
+                             side_recheck_count=self._side_recheck_count,
+                             side_recheck_clear=state["clear"] if state else 0,
+                             side_recheck_elapsed_s=now-state["start"] if state else 0.)
+        return ControlCommand(pwm/100.,steering)
+
+    def _recheck_step(self,sensors,track,now,recent):
+        state=self._side_recheck
+        name=state["side"]
+        other="left" if name=="right" else "right"
+        s,o,f=getattr(sensors,name),getattr(sensors,other),sensors.front
+        c=self.inner.c
+        age=now-state["start"]
+        # Still execute the original safety and geometry controller. Do not
+        # replace or hide the suspect echo. The only tolerated exception is
+        # the same already-stopped, retained contact sample.
+        try:
+            base=super().step(sensors,track,now)
+        except SupervisorStop as exc:
+            if (exc.reason not in ("SIDE_CONTACT_"+name.upper(),"ANGLED_SIDE_STOP")
+                    or s.captured_at_s!=state["trigger_stamp"]
+                    or self._latched
+                    or (o.status==RangeStatus.OK and o.distance_m<=c.contact_m)):
+                raise
+            base=ControlCommand(0.,state["steer"])
+        if age>=.75:
+            raise SupervisorStop("SIDE_RECHECK_TIMEOUT_"+name.upper())
+        if (f.fresh(now,c.max_age_s) and f.distance_m<=self.sp.front_stop_m):
+            raise SupervisorStop("FRONT_CLEARANCE")
+        if o.status==RangeStatus.OK and o.distance_m<=c.contact_m:
+            raise SupervisorStop("SIDE_RECHECK_OTHER_NEAR_"+other.upper())
+        if s.captured_at_s>state["last_stamp"]:
+            state["last_stamp"]=s.captured_at_s
+            if s.status==RangeStatus.OK and s.distance_m<=c.contact_m:
+                raise SupervisorStop("SIDE_RECHECK_CONFIRMED_"+name.upper())
+            clear=(s.captured_at_s-state["start"]>=.12 and s.fresh(now,c.max_age_s)
+                   and .09<s.distance_m<=c.wall_max_m)
+            state["clear"]=state["clear"]+1 if clear else 0
+        other_clear=(o.fresh(now,c.max_age_s) and .09<o.distance_m<=c.range_m)
+        other_open=(o.status==RangeStatus.TIMEOUT and self._timeouts[other]>=2
+                    and 0<=now-o.captured_at_s<=c.max_age_s
+                    and self.inner.debug.opening_side==(1 if other=="left" else -1))
+        if (age>=.30 and state["clear"]>=2 and s.fresh(now,c.max_age_s)
+                and .09<s.distance_m<=c.wall_max_m and (other_clear or other_open)
+                and f.fresh(now,c.max_age_s) and f.distance_m>.52
+                and self._eligible_front(f,now,recent,.12)
+                and base.motor_pwm>0 and not self.debug.stop_reason and not self.debug.latched
+                and not self.inner.debug.near_wall):
+            self._side_recovery_until=now+.60
+            self._side_recovery_ended=self._side_recovery_until
+            # Re-enter via the original steering controller at low duty.
+            # Keep the prior high-speed history and front safety envelope.
+            out=self._recheck_output(now,"side_recheck_clear",base.steering_rad,
+                                     min(25.,base.motor_pwm*100.))
+            self._side_recheck=None
+            return out
+        return self._recheck_output(now,"side_recheck_wait",state["steer"])
 
     def _fast_target(self,base,sensors,now):
         p,c=self.pace,self.inner.c
@@ -221,8 +330,26 @@ class PacedSupervisor(AngledSupervisor):
         recent=max([30.,self._applied_pct]+[d for _,d in self._history])
         self._pace_recent_pct=recent
         self._pace_budget(recent)
-        base=super().step(sensors,track,now_s)
+        if self._side_recheck is not None:
+            return self._recheck_step(sensors,track,now_s,recent)
+        candidate=self._side_spike_candidate(sensors,now_s,recent)
+        prior_steer=self.inner._steer
+        try:
+            base=super().step(sensors,track,now_s)
+        except SupervisorStop as exc:
+            if (candidate is None or self._latched or
+                    exc.reason not in ("SIDE_CONTACT_"+candidate.upper(),"ANGLED_SIDE_STOP")):
+                raise
+            stamp=getattr(sensors,candidate).captured_at_s
+            self._side_recheck_count+=1
+            self._side_recheck=dict(side=candidate,start=now_s,trigger_stamp=stamp,
+                                    last_stamp=stamp,clear=0,steer=prior_steer)
+            return self._recheck_output(now_s,"side_recheck_trigger",prior_steer)
         if isinstance(p,FastPacePlan):
+            if now_s<self._side_recovery_until:
+                # Do not inherit pre-stop straight confirmations or boost.
+                return self._recheck_output(now_s,"side_recovery_low_duty",
+                    base.steering_rad,min(25.,base.motor_pwm*100.))
             target,reason,held=self._fast_target(base,sensors,now_s)
             requested=target
             base_pct=base.motor_pwm*100.
@@ -281,6 +408,7 @@ def main(argv=None):
     ap.add_argument("--straight",type=int,choices=(30,40,50,60,70,80,90,100),default=40)
     ap.add_argument("--corner",type=int,choices=(25,30,35,40),default=25)
     ap.add_argument("--fast",action="store_true",help="opt-in fast acceleration and clearance-scaled corner pace")
+    ap.add_argument("--no-side-recheck",action="store_true",help="restore immediate terminal side contact stop")
     ap.add_argument("--accept-estimated",action="store_true",
                     help="explicit acknowledgement of unverified high-speed model")
     ap.add_argument("--measurements",type=Path,default=Path("config/field_measurements.json"))
@@ -303,6 +431,9 @@ def main(argv=None):
                   speed30_mps=float(row["speed_mps"]),
                   cycle_s=float(data["ultrasonic"]["cycle_period_s"]),
                   read_p95_s=float(data["ultrasonic"]["read_ms_p95"])/1000.)
+    if args.fast and args.no_side_recheck:
+        from dataclasses import replace
+        pace=replace(pace,side_recheck_enabled=0)
     tuning=AngledTuning()
     resolve_m1(data,tuning)
     print("PACED: provisional motion model, no camera. Original file unchanged.")
