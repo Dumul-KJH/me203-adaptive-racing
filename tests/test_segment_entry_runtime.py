@@ -32,7 +32,7 @@ class EntryTests(unittest.TestCase):
     def release(self):
         e=EntrySync()
         e.feed(echo(1.),1.)
-        self.assertEqual(e.feed(echo(1.1),1.1,green=True).state,"ENTRY_PAIR")
+        self.assertEqual(e.feed(echo(1.1),1.1).state,"ENTRY_PAIR")
         return e
 
     def test_full_sequence_one_shot(self):
@@ -47,12 +47,15 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(e.feed(echo(1.7,l=None),1.7).state,"TRACKING")
         self.assertFalse(e.accept_registration(True))
 
-    def test_gate_release_and_waiting(self):
+    def test_invocation_and_initial_sensor_readiness(self):
         e=EntrySync()
-        e.feed(echo(1.),1.)
-        self.assertEqual(e.feed(echo(1.1),1.1).state,"WAIT_GREEN")
+        self.assertEqual(e.feed(echo(1.),1.).state,"START_READY")
+        self.assertEqual(e.feed(echo(1.1),1.1).state,"ENTRY_PAIR")
         e=EntrySync()
-        self.assertEqual(e.feed(echo(1.),1.,green=True,gate_open=True).reason,"initial_pair_unconfirmed")
+        for i in range(23):
+            t=1.+i*.1
+            result=e.feed(echo(t,l=None),t)
+        self.assertEqual(result.reason,"initial_pair_unconfirmed")
 
     def test_repeated_samples_do_not_count(self):
         e=self.release()
@@ -118,10 +121,10 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(prior)
         self.assertEqual(reason,"missing_or_stale_echo")
 
-    def test_pre_green_and_invalid_command_are_zero(self):
+    def test_initial_readiness_and_invalid_command_are_zero(self):
         x=EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params())
         out=x.step(echo(1.),1.)
-        self.assertEqual(out.state,"WAIT_GREEN")
+        self.assertEqual(out.state,"START_READY")
         self.assertEqual(out.guarded.motor_pwm,0.)
         self.assertFalse(out.actuation_enabled)
         out=x.step(echo(1.1),1.1,previous_duty=80.)
