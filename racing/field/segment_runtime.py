@@ -310,22 +310,29 @@ class EntryRacelineShadow:
     Filter time is maintained at the most recent control tick; newly received
     samples older than that tick are not reapplied to the current pose.
     """
-    def __init__(self,model,reference,p,sp,seed=42,entry_cap=30,straight_cap=30,corner_cap=25,simulation_timeout_guard=None):
+    def __init__(self,model,reference,p,sp,seed=42,entry_cap=30,straight_cap=30,corner_cap=25,simulation_timeout_guard=None,field_pace=None):
         self.model=model;self.reference=reference
+        self.field_pace=field_pace
+        if field_pace is not None and simulation_timeout_guard is not None:
+            raise ValueError('field pace cannot use simulated clearance')
         self.simulation_timeout_guard=simulation_timeout_guard
         if not 30<=straight_cap<=100 or not 25<=corner_cap<=straight_cap:
             raise ValueError("invalid simulation profile")
         self.cap=max(entry_cap,straight_cap)
         self.plan=reference.plan(straight_cap,corner_cap)
         pace=FastPacePlan(straight_pct=max(30,self.cap),corner_pct=min(60,corner_cap))
+        if field_pace is not None:
+            pace=field_pace
+            if pace.straight_pct!=straight_cap or pace.corner_pct!=corner_cap or entry_cap>straight_cap:
+                raise ValueError('field pace profile mismatch')
         self.entry_pace=EntryPace(entry_cap,pace)
         self.straight_cap=straight_cap
         self.corner_cap=corner_cap
         self.p=p
         self.entry=EntrySync()
-        self.baseline=AngledSupervisor(AngledController(p),sp)
+        self.baseline=AngledSupervisor(AngledController(p),replace(sp))
         self.narrow=AngledSupervisor(NarrowEntryController(p),replace(sp,side_contact_m=NARROW_RAW_MIN))
-        self.guard=ProposalSafety(sp,p.vehicle.max_steering_rad,straight_cap,pace)
+        self.guard=ProposalSafety(replace(sp),p.vehicle.max_steering_rad,straight_cap,pace)
         self.seed=seed
         self.filter=None
         self.clock=None
@@ -376,6 +383,8 @@ class EntryRacelineShadow:
                 return stopped("entry_supervisor:"+exc.reason)
             if active.debug.turn_dir:
                 return stopped("unexpected_entry_turn_before_registration")
+            if self.field_pace is not None and not sensors.front.fresh(now,.18):
+                base=STOP_REQUEST
             base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate,narrow=is_narrow)
             if self.entry_pace.stop_reason:
                 return stopped(self.entry_pace.stop_reason)
@@ -475,7 +484,7 @@ class EntryRacelineShadow:
                     localized=True
                     degraded=True
                     v=min(v,.317,float(np.quantile(proposals[:,1],.1)))
-        if self.simulation_timeout_guard is not None:
+        if self.simulation_timeout_guard is not None or self.field_pace is not None:
             v=min(v,posterior_speed_cap(self.model,self.reference,self.filter,self.plan,v1))
         # Invert the provisional speed interpolation and use measured
         # symmetric steering cap. Motion commands remain proposals.
@@ -491,6 +500,15 @@ class EntryRacelineShadow:
                 if f.distance_m>stop_m+vmax*max(0.,now-f.captured_at_s-credit)+.10:
                     break
                 duty=max(30.,duty-5.)
+            cmd=ControlCommand(duty/100.,angle)
+        if self.field_pace is not None:
+            # Additional physical-trial speed caps, never a clearance override.
+            # Start slowing before the ordinary nine-centimetre near-side stop.
+            sides=[q.distance_m for q in (sensors.left,sensors.right) if q.fresh(now,.18)]
+            if sides and min(sides)<.12:
+                duty=min(duty,30.+50.*max(0.,min(sides)-.09)/.03)
+            if f.status==RangeStatus.TIMEOUT:
+                duty=min(duty,30.,previous_duty)
             cmd=ControlCommand(duty/100.,angle)
         bridge=None
         recovery=None
