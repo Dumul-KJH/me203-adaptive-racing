@@ -59,6 +59,33 @@ class TestAngledRace(unittest.TestCase):
         self.assertEqual(self.inner.debug.turn_dir,-1)
         self.assertLess(cmd.steering_rad,-.25)
 
+    def test_confirmed_right_opening_triggers_at_159mm(self):
+        self.step(10.,left=.168,right=.60,front=.80)
+        cmd=self.step(10.0962,left=.159,right=.61,front=.80)
+        self.assertEqual(self.inner.debug.turn_dir,-1)
+        self.assertAlmostEqual(cmd.steering_rad,-.92*.3844)
+
+    def test_right_corner_retains_assist_on_outer_wall_bounce(self):
+        self.step(10.,left=.159,right=.60,front=.80)
+        self.step(10.0962,left=.110,right=.61,front=.80)
+        cmd=self.step(10.1924,left=.142,right=.62,front=.80)
+        self.assertEqual(self.inner.debug.turn_dir,-1)
+        self.assertAlmostEqual(cmd.steering_rad,-.92*.3844)
+
+    def test_confirmed_right_turn_full_lock_near_outer_wall(self):
+        self.step(10.,left=.155,right=.60,front=.80)
+        cmd=self.step(10.0962,left=.130,right=.61,front=.80)
+        self.assertAlmostEqual(cmd.steering_rad,-.3844)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+
+    def test_left_turn_unchanged_at_159mm(self):
+        self.step(10.,left=.60,right=.168,front=.80)
+        self.step(10.0962,left=.61,right=.159,front=.80)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        cmd=self.step(10.1924,left=.62,right=.118,front=.80)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertAlmostEqual(cmd.steering_rad,.92*.3844)
+
     def test_open_count_needs_new_sample(self):
         s=state(10.,left=.6,front=.48,right=.15)
         self.inner.step(s,TrackState(10.),10.)
