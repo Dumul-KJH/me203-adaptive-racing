@@ -445,7 +445,8 @@ class TapeAlignment:
         elapsed = now - self.since
         reliable = edge is not None and edge.center_offset_cm is not None
         aligned = self.aligned(edge)
-        before_red_stop = 0 <= red_row < self.stop_row
+        # With the downward camera, retreating onto the tape moves the red light above the frame (red_row < 0).
+        before_red_stop = red_row < self.stop_row
         if green and self.state not in ("CENTER_APPROACH", "CENTER_FINAL_CHECK"):
             return self.finish("ALIGN_ABORT", now, "green appeared before alignment finished")
 
@@ -459,8 +460,6 @@ class TapeAlignment:
                 if self.state != "CENTER_FINAL_CHECK" and self.forward_budget > 0 and before_red_stop:
                     self.enter("CENTER_APPROACH", now)
                     return 0.0, ALIGN_FORWARD_PWM, self.forward_budget
-                if self.forward_budget > 0 and red_row < 0 and not timed_out:
-                    return 0.0, 0.0, None
                 return self.finish("ALIGN_DONE", now, "heading and body centre confirmed")
 
             if not timed_out or aligned:
@@ -480,8 +479,6 @@ class TapeAlignment:
                 steer = self.correction_steer(edge)
                 self.enter("CENTER_FORWARD", now)
                 return steer, ALIGN_FORWARD_PWM, self.forward_budget
-            if self.forward_budget > 0 and red_row < 0:
-                return self.finish("ALIGN_ABORT", now, "red stop position unavailable for correction")
             return self.begin_reverse(now, searching=False)
 
         if self.state == "CENTER_BACK":
@@ -517,7 +514,9 @@ class TapeAlignment:
 
     @staticmethod
     def correction_steer(edge):
-        return float(np.clip(0.3 * edge.center_offset_cm + 2.5 * edge.heading_rad,
+        # Keep the effective lookahead (3.0 / 0.15 = 20 cm) ahead of the lens (12.5 cm from body centre)
+        # so forward correction straightens heading instead of amplifying it.
+        return float(np.clip(0.15 * edge.center_offset_cm + 3.0 * edge.heading_rad,
                              -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
 
 

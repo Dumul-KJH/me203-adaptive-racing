@@ -320,15 +320,35 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(rows[23]["state"], "STOP")
         self.assertTrue(any(r["state"] == "GO" and float(r["speed"]) > 0 for r in rows[24:]))
 
-    def test_camera_only_alignment_holds_forward_when_red_position_is_unknown(self):
+    def test_camera_only_alignment_corrects_within_budget_when_red_leaves_frame(self):
         alignment = line_tracing.TapeAlignment()
         alignment.start(0.0, 0.6)
         alignment.enter("CENTER_BACK_SETTLE", 0.0)
         alignment.forward_budget = 0.24
         edge = line_tracing.AlignmentEdge(math.radians(8), (2, 0), (4, 119), 1.2)
         self.assertEqual(alignment.step(0.26, edge, False, -1.0), (0.0, 0.0, None))
-        self.assertEqual(alignment.step(0.44, edge, False, -1.0), (0.0, 0.0, None))
-        self.assertEqual(alignment.state, "ALIGN_ABORT")
+        steer, speed, pulse = alignment.step(0.44, edge, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_FORWARD")
+        self.assertGreater(steer, 0.0)
+        self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
+        self.assertEqual(pulse, 0.24)
+        # Returning to the red stop line stops forward correction even before the budget expires.
+        self.assertEqual(alignment.step(0.50, edge, False, 0.62), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "CENTER_CHECK")
+        # At the red stop line, another correction must reverse rather than advance past it.
+        steer, speed, pulse = alignment.step(0.94, edge, False, 0.62)
+        self.assertEqual(alignment.state, "CENTER_BACK")
+        self.assertEqual(speed, -line_tracing.ALIGN_REVERSE_PWM)
+        self.assertEqual(pulse, line_tracing.ALIGN_REVERSE_MAX_S)
+
+    def test_alignment_correction_steer_straightens_converging_heading(self):
+        # Pose from real run 20261206_221611 (front already converging toward tape at -11.73 deg).
+        converging = line_tracing.AlignmentEdge(math.radians(-11.73), (60, 0), (85, 119), 3.56)
+        self.assertLess(line_tracing.TapeAlignment.correction_steer(converging), 0.0)
+        # Pure lateral offset at zero heading steers toward the tape.
+        for sign in (-1, 1):
+            lateral_only = line_tracing.AlignmentEdge(0.0, (60, 0), (60, 119), 1.5 * sign)
+            self.assertGreater(sign * line_tracing.TapeAlignment.correction_steer(lateral_only), 0.0)
 
     def test_vertical_edge_outside_body_centre_needs_lateral_correction(self):
         for direction in (-1, 1):
