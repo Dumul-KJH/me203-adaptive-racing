@@ -20,7 +20,7 @@ from racing.simulation.segment_closed_loop import RollingFilter
 from racing.simulation.segment_raceline import speed, NAMES
 
 
-def straight_prior(model,sensors,now):
+def straight_prior(model,sensors,now,allow_front_timeout=False):
     """Broad post-C6 straight prior; no guessed entry distance or exact s reset.
 
     One asynchronous snapshot, evaluated with deliberately broad noise.
@@ -30,11 +30,15 @@ def straight_prior(model,sensors,now):
     values=[]
     for name in NAMES:
         sample=getattr(sensors,name)
+        if (name=="front" and allow_front_timeout and sample.status==RangeStatus.TIMEOUT
+                and 0<=now-sample.captured_at_s<=.12):
+            values.append(None)
+            continue
         if not sample.fresh(now,.12) or not .04<sample.distance_m<=1.:
             return None,"missing_or_stale_echo"
         values.append(sample.distance_m)
     l,f,r=values
-    if not (.09<=l<=.30 and .09<=r<=.30 and .18<=f<=.80):
+    if not (.09<=l<=.30 and .09<=r<=.30 and (f is None or .18<=f<=.80)):
         return None,"not_clear_paired_corridor"
     stamps=[getattr(sensors,n).captured_at_s for n in NAMES]
     if max(stamps)-min(stamps)>.10:
@@ -51,6 +55,9 @@ def straight_prior(model,sensors,now):
     valid=np.ones(len(states),dtype=bool)
     for j,z in enumerate(values):
         pred=model.table.expected(states,j)
+        if z is None:
+            score+=np.log(np.where(np.isfinite(pred),.20,.80))
+            continue
         err=np.where(np.isfinite(pred),abs(pred-z),np.inf)
         valid&=err<=2.5*sigmas[j]
         score-=.5*(err/sigmas[j])**2
@@ -117,8 +124,17 @@ class EntryPace:
         self.last=None
         self.stop_reason=None
         self.last_front=None
+        self.front_stamp=None
+        self.front_timeouts=0
 
-    def command(self,base,sensors,now,previous_duty,uncertain,narrow=False):
+    def observe_front(self,f,now):
+        if self.front_stamp is None or f.captured_at_s>self.front_stamp:
+            self.front_stamp=f.captured_at_s
+            self.front_timeouts=self.front_timeouts+1 if f.status==RangeStatus.TIMEOUT else 0
+            if f.fresh(now,.18) and f.distance_m<=1.:
+                self.last_front=f
+
+    def command(self,base,sensors,now,previous_duty,uncertain,narrow=False,allow_timeout=False):
         dt=.032 if self.last is None else now-self.last
         self.last=now
         self.history=[(t,v) for t,v in self.history if now-t<=.50]
@@ -126,6 +142,7 @@ class EntryPace:
         recent=max(30.,max(v for _,v in self.history))
         if self.stop_reason:
             return STOP_REQUEST
+        self.observe_front(sensors.front,now)
         if base.motor_pwm<=0:
             if recent>30:
                 self.stop_reason="entry_baseline_stop_at_speed"
@@ -138,10 +155,19 @@ class EntryPace:
         real_front=f.fresh(now,.12) and f.distance_m<=1.
         if real_front:
             self.last_front=f
+        # A known empty entrance plus two distinct fresh misses is a
+        # provisional far observation, never an exact one-metre range.
+        side_evidence=(side.fresh(now,.12) and NARROW_RAW_MIN<=side.distance_m<=.30
+                       and 0<=now-l.captured_at_s<=.18 and
+                       (l.status==RangeStatus.TIMEOUT or l.fresh(now,.18)))
+        far=(allow_timeout and self.front_timeouts>=2 and f.status==RangeStatus.TIMEOUT
+             and 0<=now-f.captured_at_s<=.12 and side_evidence
+             and (self.last_front is None or self.last_front.distance_m>.52))
         # While braking retain the previous high-duty stopping envelope.
         def enough(duty,margin):
             vmax,stop,credit=self.pace.budget(max(recent,duty))
-            return real_front and f.distance_m>stop+vmax*max(0.,now-f.captured_at_s-credit)+margin
+            available=(f.distance_m if real_front else .75 if far else None)
+            return available is not None and available>stop+vmax*max(0.,now-f.captured_at_s-credit)+margin
         if recent>30 and not enough(recent,.02):
             # A lost ping does not create free space. Use only a recent
             # genuine clearance, reduced by upper-speed travel, while
@@ -159,7 +185,7 @@ class EntryPace:
         if self.cap==30:
             return base
         target=100*base.motor_pwm
-        maximum=min(self.cap,50 if uncertain else self.cap)
+        maximum=min(self.cap,50 if uncertain or far else self.cap)
         if narrow:
             # Near-contact corridors are not high-speed verified. Allow
             # intermediate boost only with two fresh, balanced echoes.
@@ -171,7 +197,7 @@ class EntryPace:
                     maximum=min(maximum,50)
             else:
                 maximum=30
-        if side_ok and left_ok and abs(base.steering_rad)<=.12 and real_front:
+        if side_ok and left_ok and abs(base.steering_rad)<=.12 and (real_front or far):
             for candidate in range(maximum,30,-5):
                 # Reserve approach clearance before registration. This is
                 # deliberately conservative until front geometry is known.
@@ -332,6 +358,7 @@ class EntryRacelineShadow:
         self.entry=EntrySync()
         self.baseline=AngledSupervisor(AngledController(p),replace(sp))
         self.narrow=AngledSupervisor(NarrowEntryController(p),replace(sp,side_contact_m=NARROW_RAW_MIN))
+        self.field_entry_open=False
         self.guard=ProposalSafety(replace(sp),p.vehicle.max_steering_rad,straight_cap,pace)
         self.seed=seed
         self.filter=None
@@ -377,15 +404,22 @@ class EntryRacelineShadow:
         if state.state!="TRACKING":
             try:
                 is_narrow=state.state=='ENTRY_PAIR'
-                active=self.narrow if is_narrow else self.baseline
+                active=self.narrow if is_narrow or self.field_pace is not None else self.baseline
+                if self.field_pace is not None and not is_narrow and not self.field_entry_open:
+                    # Retain the same supervisor's front history through the
+                    # opening. Restore normal clearance and right-wall target.
+                    self.field_entry_open=True
+                    self.narrow.sp.side_contact_m=self.baseline.sp.side_contact_m
+                    self.narrow.inner._right_reference=self.narrow.inner.c.right_ref_m
                 base=active.step(sensors,TrackState(now),now)
             except SupervisorStop as exc:
                 return stopped("entry_supervisor:"+exc.reason)
             if active.debug.turn_dir:
                 return stopped("unexpected_entry_turn_before_registration")
-            if self.field_pace is not None and not sensors.front.fresh(now,.18):
+            if self.field_pace is not None and sensors.front.status in (RangeStatus.INVALID,RangeStatus.MISSING):
                 base=STOP_REQUEST
-            base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate,narrow=is_narrow)
+            base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate,
+                                         narrow=is_narrow,allow_timeout=self.field_pace is not None)
             if self.entry_pace.stop_reason:
                 return stopped(self.entry_pace.stop_reason)
             if not state.anchor_candidate:
@@ -395,9 +429,11 @@ class EntryRacelineShadow:
                 self.accepted_echo={}
                 return ShadowStep(state.state,state.reason,base,base)
             if base.motor_pwm<=0:
+                if self.field_pace is not None and sensors.front.status==RangeStatus.TIMEOUT:
+                    return ShadowStep(state.state,"waiting_for_entry_front_confirmation",base,base)
                 return stopped("baseline_stop_at_sync")
             if self.filter is None:
-                prior,reason=straight_prior(self.model,sensors,now)
+                prior,reason=straight_prior(self.model,sensors,now,allow_front_timeout=(self.field_pace is not None and self.entry_pace.front_timeouts>=2))
                 if prior is None:
                     return ShadowStep(state.state,reason,base,base)
                 states,w=prior
@@ -435,7 +471,10 @@ class EntryRacelineShadow:
         for stamp,j,s in sorted(updates,key=lambda x:(x[0],x[1])):
             advance_to(cursor,stamp);cursor=stamp
             before=self.filter.stats["accepted"]
-            self.filter.observe(j,s.distance_m if s.status==RangeStatus.OK else None)
+            if self.field_pace is not None and s.status==RangeStatus.TIMEOUT:
+                self.filter.observe_timeout(j)
+            else:
+                self.filter.observe(j,s.distance_m if s.status==RangeStatus.OK else None)
             if self.filter.stats["accepted"]>before:
                 self.accepted_echo[j]=stamp
             elif s.status==RangeStatus.OK:
@@ -508,7 +547,7 @@ class EntryRacelineShadow:
             if sides and min(sides)<.12:
                 duty=min(duty,30.+50.*max(0.,min(sides)-.09)/.03)
             if f.status==RangeStatus.TIMEOUT:
-                duty=min(duty,30.,previous_duty)
+                duty=min(duty,50.)
             cmd=ControlCommand(duty/100.,angle)
         bridge=None
         recovery=None
