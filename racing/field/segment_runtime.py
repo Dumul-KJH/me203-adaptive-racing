@@ -5,7 +5,7 @@ No controller is allowed to send its proposal to GPIO here. Initial entry
 uses the existing low-speed angled controller/supervisor; the raceline
 candidate is independently checked against actual sensor evidence.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import time
 
@@ -15,6 +15,7 @@ from racing.field.segment_entry import EntrySync
 from racing.field.angled_race import AngledController, AngledSupervisor
 from racing.field.supervisor import SupervisorStop
 from racing.field.angled_pace import FastPacePlan
+from racing.field.segment_narrow_entry import NarrowEntryController, NARROW_RAW_MIN
 from racing.simulation.segment_closed_loop import RollingFilter
 from racing.simulation.segment_raceline import speed, NAMES
 
@@ -81,7 +82,7 @@ class EntryPace:
         self.last=None
         self.stop_reason=None
 
-    def command(self,base,sensors,now,previous_duty,uncertain):
+    def command(self,base,sensors,now,previous_duty,uncertain,narrow=False):
         dt=.032 if self.last is None else now-self.last
         self.last=now
         self.history=[(t,v) for t,v in self.history if now-t<=.50]
@@ -109,8 +110,19 @@ class EntryPace:
         if self.cap==30:
             return base
         target=100*base.motor_pwm
+        maximum=min(self.cap,50 if uncertain else self.cap)
+        if narrow:
+            # Near-contact corridors are not high-speed verified. Allow
+            # intermediate boost only with two fresh, balanced echoes.
+            paired=all(s.fresh(now,.12) and .06<=s.distance_m<=.30 for s in (l,side))
+            balanced=paired and abs(l.distance_m-side.distance_m+.0071)<=.02
+            if balanced:
+                side_ok=left_ok=True
+                if min(l.distance_m,side.distance_m)<.105:
+                    maximum=min(maximum,50)
+            else:
+                maximum=30
         if side_ok and left_ok and abs(base.steering_rad)<=.12 and real_front:
-            maximum=min(self.cap,50 if uncertain else self.cap)
             for candidate in range(maximum,30,-5):
                 # Reserve approach clearance before registration. This is
                 # deliberately conservative until front geometry is known.
@@ -226,6 +238,7 @@ class EntryRacelineShadow:
         self.p=p
         self.entry=EntrySync()
         self.baseline=AngledSupervisor(AngledController(p),sp)
+        self.narrow=AngledSupervisor(NarrowEntryController(p),replace(sp,side_contact_m=NARROW_RAW_MIN))
         self.guard=ProposalSafety(sp,p.vehicle.max_steering_rad,straight_cap,pace)
         self.seed=seed
         self.filter=None
@@ -270,12 +283,14 @@ class EntryRacelineShadow:
         base=None
         if state.state!="TRACKING":
             try:
-                base=self.baseline.step(sensors,TrackState(now),now)
+                is_narrow=state.state=='ENTRY_PAIR'
+                active=self.narrow if is_narrow else self.baseline
+                base=active.step(sensors,TrackState(now),now)
             except SupervisorStop as exc:
                 return stopped("entry_supervisor:"+exc.reason)
-            if self.baseline.debug.turn_dir:
+            if active.debug.turn_dir:
                 return stopped("unexpected_entry_turn_before_registration")
-            base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate)
+            base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate,narrow=is_narrow)
             if self.entry_pace.stop_reason:
                 return stopped(self.entry_pace.stop_reason)
             if not state.anchor_candidate:
