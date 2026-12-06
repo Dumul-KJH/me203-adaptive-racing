@@ -79,6 +79,7 @@ class EntryPace:
         self.pace=pace
         self.history=[]
         self.last=None
+        self.stop_reason=None
 
     def command(self,base,sensors,now,previous_duty,uncertain):
         dt=.032 if self.last is None else now-self.last
@@ -86,7 +87,11 @@ class EntryPace:
         self.history=[(t,v) for t,v in self.history if now-t<=.50]
         self.history.append((now,previous_duty))
         recent=max(30.,max(v for _,v in self.history))
+        if self.stop_reason:
+            return STOP_REQUEST
         if base.motor_pwm<=0:
+            if recent>30:
+                self.stop_reason="entry_baseline_stop_at_speed"
             return base
         f=sensors.front
         side=sensors.right
@@ -99,6 +104,7 @@ class EntryPace:
             vmax,stop,credit=self.pace.budget(max(recent,duty))
             return real_front and f.distance_m>stop+vmax*max(0.,now-f.captured_at_s-credit)+margin
         if recent>30 and not enough(recent,.02):
+            self.stop_reason="entry_high_speed_clearance"
             return STOP_REQUEST
         if self.cap==30:
             return base
@@ -118,8 +124,8 @@ class EntryPace:
 class ProposalSafety:
     """Independent stop gate. No synthetic front clearance from TIMEOUT.
 
-    Low-speed shadow only: 30% cap and the existing measured 30% front
-    stopping budget. No high-speed or physical supervisor certification.
+    Defaults to 30% and its existing provisional front stopping budget.
+    Higher caps are simulation only and use the existing pace budget.
     """
     def __init__(self,params,max_steer,cap=30,pace=None):
         self.sp=params
@@ -270,6 +276,8 @@ class EntryRacelineShadow:
             if self.baseline.debug.turn_dir:
                 return stopped("unexpected_entry_turn_before_registration")
             base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate)
+            if self.entry_pace.stop_reason:
+                return stopped(self.entry_pace.stop_reason)
             if not state.anchor_candidate:
                 self.filter=None
                 self.registration_count=0
@@ -335,9 +343,10 @@ class EntryRacelineShadow:
                 return ShadowStep(state.state,"provisional_pose_updating",base,base)
             if not self.entry.accept_registration(True):
                 return stopped("registration_state_invalid")
+            self.guard.history=list(self.entry_pace.history)
             return ShadowStep("TRACKING","moving_registration_candidate",base,base)
         angle,v=self.reference.command(xy,yaw,mean[0],v1,self.plan)
-        # Invert the provisional low-speed interpolation and use measured
+        # Invert the provisional speed interpolation and use measured
         # symmetric steering cap. Motion commands remain proposals.
         duty=max(25.,min(self.straight_cap,duty_for_speed(v),max(30.,previous_duty+150*dt)))
         angle=max(-self.p.vehicle.max_steering_rad,min(self.p.vehicle.max_steering_rad,angle))
