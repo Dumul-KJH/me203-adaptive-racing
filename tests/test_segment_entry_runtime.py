@@ -480,3 +480,47 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(run(sensors=echo(2.,l=.04,f=.90))[0])
         self.assertIsNone(run(sensors=echo(2.,f=.07))[0])
         self.assertIsNone(run(map_guard=SimpleNamespace(check=lambda *a:(False,"predicted_braking_gap")))[0])
+
+    def test_a_fast_05_curve_direction_bridge_uses_outer_wall(self):
+        from racing.field.segment_runtime import field_degraded_command,upcoming_turn_consensus,duty_for_speed
+        a=self.model.total
+        # The observed progress is near the first left turn after wrap.
+        states=np.array([[a+.57,0.,0.,.73],[a+.68,0.,0.,.73]])
+        mean=states.mean(axis=0)
+        std=np.array([.058,.008,.064,.072])
+        pf=SimpleNamespace(lost=False,p=states,w=np.array([.5,.5]),
+                           report=lambda _: (mean,std,np.zeros(2),0.))
+        self.assertEqual(upcoming_turn_consensus(self.model,states),1)
+        model=SimpleNamespace(total=a,pieces=self.model.pieces,
+             pose=lambda p:(np.column_stack((p[:,0],p[:,1])),np.zeros(len(p))),
+             table=SimpleNamespace(expected=lambda p,j:np.full(len(p),.16)))
+        ref=SimpleNamespace(command=lambda pos,*args:(.02 if pos[0]<a+.62 else .34,.63))
+        pace=FastPacePlan(straight_pct=80,corner_pct=50)
+        z=echo(2.,l=.21071107399154698,r=.12565427701315457,f=.8893365740134413)
+        guard=SimpleNamespace(check=lambda *args:(True,"nominal"))
+        def run(sample=z,previous=.180104229,history=None,map_guard=guard):
+            return field_degraded_command(model,ref,pf,None,2.,sample,
+                {2:1.96} if history is None else history,1.967,50.,previous,.63,pace,map_guard)
+        out,why=run()
+        self.assertIsNotNone(out,why)
+        self.assertEqual(why,"field_degraded_turn_feedback")
+        self.assertGreater(out[0],0.)
+        self.assertLessEqual(abs(out[0]-.180104229),.060001)
+        self.assertLessEqual(duty_for_speed(out[1]),35.00001)
+        # Changing only the inside range does not create a straight-centering correction.
+        self.assertEqual(out,run(echo(2.,l=.28,r=.12565427701315457,f=.8893365740134413))[0])
+        self.assertIsNone(run(history={0:1.96})[0])
+        self.assertIsNone(run(previous=-.18)[0])
+        self.assertIsNone(run(map_guard=SimpleNamespace(check=lambda *a:(False,"predicted_braking_gap")))[0])
+        self.assertIsNone(run(echo(2.,l=.04,r=.125,f=.89))[0])
+
+    def test_curve_observation_noise_preserves_map_support(self):
+        from racing.simulation.segment_closed_loop import RollingFilter
+        model=SimpleNamespace(table=SimpleNamespace(expected=lambda p,j:np.full(len(p),.15)))
+        pf=RollingFilter(model,self.ref,42,count=64)
+        pf.observe(0,.24)
+        self.assertEqual(pf.stats["mismatch"],1)
+        pf.observe(0,.24,transition=True)
+        self.assertEqual(pf.stats["accepted"],1)
+        pf.observe(0,.50,transition=True)
+        self.assertEqual(pf.stats["mismatch"],2)
