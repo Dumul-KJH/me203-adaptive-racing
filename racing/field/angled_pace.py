@@ -328,4 +328,7 @@ def main(argv=None):
 
 
 if __name__=="__main__":
-    raise SystemExit(main())
+    # run_once imports this module by its canonical name. Construct the
+    # plan there too so the opt-in class is identical under python -m.
+    from racing.field.angled_pace import main as canonical_main
+    raise SystemExit(canonical_main())
