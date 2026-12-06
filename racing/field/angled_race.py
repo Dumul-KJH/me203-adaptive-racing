@@ -37,6 +37,9 @@ class AngledCalibration:
     near_m: float = .09
     contact_m: float = .055
     front_turn_m: float = .52
+    # Front-assisted left bend: distinct near echoes plus a confirmed opening.
+    left_front_prepare_m: float = .65
+    left_front_hold_s: float = .30
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -83,6 +86,9 @@ class AngledController:
         self._front_stamp = None
         self._front_timeouts = 0
         self._last_front_ok = None
+        self._front_near_count = 0
+        self._last_near_front_at = None
+        self._front_left_assist = False
         self._pd_mode = None
         self._pd_stamps = None
         self._pd_error = 0.
@@ -140,6 +146,9 @@ class AngledController:
         self._pd_mode = None
         self._steer = 0.
         self._evidence = 0
+        self._front_left_assist = False
+        self._front_near_count = 0
+        self._last_near_front_at = None
         return ControlCommand(0., 0.)
 
     def step(self, sensors, track, now_s):
@@ -155,6 +164,10 @@ class AngledController:
         if self._front_stamp is None or f.captured_at_s > self._front_stamp:
             self._front_stamp = f.captured_at_s
             self._front_timeouts = self._front_timeouts+1 if f.status == RangeStatus.TIMEOUT else 0
+            near = f.fresh(now_s,c.max_age_s) and f.distance_m <= c.left_front_prepare_m
+            self._front_near_count = self._front_near_count+1 if near else 0
+            if near:
+                self._last_near_front_at = f.captured_at_s
         front = f.distance_m if f.fresh(now_s,c.max_age_s) and f.distance_m <= c.range_m else None
         if front is not None:
             self._last_front_ok = f
@@ -200,8 +213,22 @@ class AngledController:
 
         # An open side at the start is not a turn cue by itself.
         # Corner assistance requires an outer wall plus front/near-wall evidence.
+        # A confirmed left opening with a receding/oblique outer wall can
+        # require earlier steering. Far front reflections must not immediately
+        # reverse this turn. Keep the assist only while local side evidence
+        # persists and a near front echo was received within the bounded window.
+        recent_near = (self._last_near_front_at is not None and
+                       0 <= now_s-self._last_near_front_at <= c.left_front_hold_s)
+        if not (lo and r is not None and recent_near):
+            self._front_left_assist = False
+        if (lo and r is not None and r > c.outer_near_m and
+                self._front_near_count >= 2 and recent_near and
+                now_s-self._last_near_front_at <= c.max_age_s):
+            self._front_left_assist = True
         turn = 0
-        if lo and r is not None and (front_near or r <= c.outer_near_m):
+        if self._front_left_assist:
+            turn = 1
+        elif lo and r is not None and (front_near or r <= c.outer_near_m):
             turn = 1
         elif ro and l is not None and (front_near or l <= c.right_outer_near_m):
             turn = -1
@@ -212,8 +239,9 @@ class AngledController:
                 turn = -1
         if turn:
             self._evidence = turn
-            # No time-based lock: release as soon as local evidence disappears.
-            fraction = .92
+            # The bounded front-assisted left turn uses measured full lock.
+            # Other corners retain their previous fraction and thresholds.
+            fraction = 1. if turn == 1 and self._front_left_assist else .92
             if turn == -1 and ro and l is not None and l <= c.right_full_lock_m:
                 # CommandAdapter maps the common limit to measured full
                 # lock on the requested side. Contact stop remains intact.
