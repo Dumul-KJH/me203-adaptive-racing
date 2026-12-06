@@ -251,10 +251,12 @@ CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
 CENTER_BACK_END_CM = 15.0         # [CALIB] 13 -> 15, 12/04
 CENTER_BACK_MAX_S = 0.45          # safety limit per reverse (0.35 -> 0.45, 12/04; the car coasts after it)
 # Test mode: use a short right-steered reverse with room for the car to coast.
-CENTER_RIGHT_BACK_STEER = 0.82    # about 131 servo degrees at the default calibration
+CENTER_RIGHT_BACK_STEER = 0.75    # about 128 servo degrees at the default calibration
 CENTER_RIGHT_BACK_STEER_S = 0.12
+CENTER_RIGHT_BACK_MIN_S = 0.20     # minimum powered reverse before tape can end the move
 CENTER_RIGHT_BACK_MAX_S = 0.35
 CENTER_RIGHT_BACK_MIN_SIDE_CM = 4.5
+CENTER_RIGHT_BACK_MAX_HEADING_DEG = 15.0  # reject steep features near the light
 CENTER_RIGHT_BACK_LINE_CONFIRM = 3  # consecutive usable frames needed to end the reverse
 CENTER_FWD_REACQUIRE_S = 0.14      # maximum time since the tape was last seen
 CENTER_FWD_REACQUIRE_STEER = 0.22
@@ -824,6 +826,7 @@ class FinishAlignment:
         self.rear_error = self.clearance = None
         self.tries = self.no_wall = 0
         self.back_s = 0.0
+        self.back_started_at = self.fwd_started_at = None
         self.back_line_ready = 0
         self.seen_fwd = False
         self.last_end = None             # line end (cm) when the line was last seen in CENTER_FWD
@@ -868,6 +871,7 @@ class FinishAlignment:
     def _arrive(self, now):
         """At the line end: centre with another move, or stop for good."""
         self.end_ready = self.back_line_ready = 0
+        self.back_started_at = self.fwd_started_at = None
         if self.args.center and self.has_sonar and self.args.reapproach:
             if not self._good_enough() and self.tries < REAPPROACH_TRIES:
                 self.tries += 1
@@ -912,6 +916,11 @@ class FinishAlignment:
         if clearance is None or not CENTER_FWD_REACQUIRE_MIN_CM <= clearance <= CENTER_SIDE_MAX_CM:
             return None
         return math.copysign(CENTER_FWD_REACQUIRE_STEER, lateral_cm)
+
+    def _center_forward(self, now, steer):
+        if self.args.center_right_back and self.fwd_started_at is None:
+            self.fwd_started_at = now
+        return steer, CENTER_PWM
 
     def _light_zones(self, now, light, red_seen, green_seen):
         """Remember where the red light is and which green is background; count GO frames."""
@@ -964,6 +973,9 @@ class FinishAlignment:
 
     def update(self, now, light, line, sides=None):
         args = self.args
+        if (args.center_right_back and self.state.startswith("CENTER") and line["found"]
+                and abs(math.degrees(line["e_psi"])) > CENTER_RIGHT_BACK_MAX_HEADING_DEG):
+            line = {"found": False}
         if self.state == "FOLLOW" or self.state.startswith("CENTER"):
             self._centre(line, sides)
         red_seen = light["red"] >= args.light_min_frac
@@ -991,6 +1003,7 @@ class FinishAlignment:
                 elapsed -= CENTER_RIGHT_BACK_STEER_S
                 if elapsed < 0:
                     return self._back_steer(), 0.0
+                elapsed = now - self.back_started_at if self.back_started_at is not None else 0.0
                 back_max_s = CENTER_RIGHT_BACK_MAX_S
             wall = wall_centre_cm(sides)
             self.no_wall = 0 if wall is not None else self.no_wall + 1
@@ -1000,7 +1013,8 @@ class FinishAlignment:
                 # Require a usable line for several frames before driving forward again.
                 line_visible = line["found"] and (end is None or end >= CENTER_PSI_MIN_END_CM)
                 self.back_line_ready = self.back_line_ready + 1 if line_visible else 0
-                done = self.back_line_ready >= CENTER_RIGHT_BACK_LINE_CONFIRM
+                done = (elapsed >= CENTER_RIGHT_BACK_MIN_S
+                        and self.back_line_ready >= CENTER_RIGHT_BACK_LINE_CONFIRM)
                 reason = "line reacquired"
             else:
                 far_enough = line["found"] and (end is None or end >= args.center_back_end_cm)
@@ -1014,6 +1028,9 @@ class FinishAlignment:
                 print(f"[{now:5.2f}s] reverse done after {elapsed:.2f} s ({reason}), "
                       f"line {'seen' if line['found'] else 'NOT seen'}")
                 self.back_s = elapsed
+                if args.center_right_back and self.back_started_at is None:
+                    self.state = "ALIGN_ABORT"
+                    return 0.0, 0.0
                 self.seen_fwd = False
                 self.last_end = self.creep_s = self.fwd_line_hint = None
                 nxt = "CENTER_STRAIGHT" if args.reapproach else "CENTER_FWD"
@@ -1021,6 +1038,8 @@ class FinishAlignment:
                 if too_close:
                     self.state = "CENTER_REST" if args.reapproach else nxt
             else:
+                if args.center_right_back and self.back_started_at is None:
+                    self.back_started_at = now
                 return self._back_steer(), -args.reverse_pwm
 
         if self.state == "CENTER_STRAIGHT":
@@ -1081,6 +1100,10 @@ class FinishAlignment:
                 # The car is still rolling backwards: keep the reverse steering.
                 return self._back_steer(), 0.0
             if args.center_right_back:
+                if self.fwd_started_at is not None and now - self.fwd_started_at >= self.back_s:
+                    print(f"[{now:5.2f}s] forward reached reverse command time ({self.back_s:.2f} s)")
+                    self.state, self.since = "SETTLE", now
+                    return 0.0, 0.0
                 if side_wall_too_close(sides, CENTER_RIGHT_BACK_MIN_SIDE_CM):
                     print(f"[{now:5.2f}s] centring stopped: side wall too close")
                     self.state = "ALIGN_ABORT"
@@ -1088,7 +1111,7 @@ class FinishAlignment:
                 if not line["found"] and wall_centre_cm(sides) is None:
                     steer = self._forward_reacquire_steer(now, sides)
                     if steer is not None:
-                        return steer, CENTER_PWM
+                        return self._center_forward(now, steer)
                     print(f"[{now:5.2f}s] centring stopped: no usable line or side wall readings")
                     self.state = "ALIGN_ABORT"
                     return 0.0, 0.0
@@ -1115,7 +1138,7 @@ class FinishAlignment:
                           f"{self.last_end if self.last_end is not None else float('nan'):.1f} cm): "
                           f"creeping {self.creep_s - now:.2f} s")
                 if now < self.creep_s:
-                    return 0.0, CENTER_PWM
+                    return self._center_forward(now, 0.0)
                 print(f"[{now:5.2f}s] creep done: final stop")
                 self._final(now)
             elif not line["found"]:
@@ -1128,7 +1151,7 @@ class FinishAlignment:
                     # Line not visible yet after reversing (12/03: the move ended
                     # here and the car stayed ~15 cm back). Creep straight forward,
                     # at most as long as it reversed.
-                    return 0.0, CENTER_PWM
+                    return self._center_forward(now, 0.0)
             else:
                 wall = wall_centre_cm(sides)
                 slope = math.tan(self.psi)       # heading from a long enough line only
@@ -1141,8 +1164,8 @@ class FinishAlignment:
                 if not (args.center_right_back and wall is None and end is not None
                         and end < CENTER_PSI_MIN_END_CM):
                     steer += args.k_psi * self.psi
-                return (float(np.clip(steer, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT)),
-                        CENTER_PWM)
+                steer = float(np.clip(steer, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT))
+                return self._center_forward(now, steer)
             if self.state == "CENTER_BACK":
                 return 0.0, 0.0
 
