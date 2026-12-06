@@ -248,6 +248,9 @@ CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
 # from the near left wall), then a forward move that mainly keeps the heading.
 CENTER_BACK_END_CM = 15.0         # [CALIB] 13 -> 15, 12/04
 CENTER_BACK_MAX_S = 0.45          # safety limit per reverse (0.35 -> 0.45, 12/04; the car coasts after it)
+# Test mode: hold full right before moving and allow a slightly longer reverse.
+CENTER_RIGHT_BACK_STEER_S = 0.12
+CENTER_RIGHT_BACK_MAX_S = 0.50
 CENTER_HEADING_FIRST_DEG = 5.0    # reverse corrects only the heading while it is off by more than this
 CENTER_FWD_K_Y = 0.3              # forward move: lateral gain (line following uses K_Y 0.85)
 CENTER_PWM = 34                   # [CALIB] motor % forward in a centring move (34 starts the car from rest at the start line)
@@ -875,12 +878,14 @@ class FinishAlignment:
             self._final(now)
 
     def _back_steer(self):
-        if self.centre_rear is None or abs(math.degrees(self.psi)) > CENTER_HEADING_FIRST_DEG:
-            # Heading first. Reversing with the wheels to the right turns the
-            # nose to the left (psi < 0: nose right of the line -> steer right).
-            return -CENTER_K_PSI * self.psi
-        # Reversing: steer towards the side the rear axle should move to.
-        return CENTER_K_Y * self.centre_rear - CENTER_K_PSI * self.psi
+        if self.args.center_right_back:
+            # With the wheels to the right, reversing turns the nose left.
+            return 1.0
+        steer = -CENTER_K_PSI * self.psi
+        if self.centre_rear is not None and abs(math.degrees(self.psi)) <= CENTER_HEADING_FIRST_DEG:
+            # Add rear-axle centring once the heading is close.
+            steer += CENTER_K_Y * self.centre_rear
+        return float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT))
 
     def _light_zones(self, now, light, red_seen, green_seen):
         """Remember where the red light is and which green is background; count GO frames."""
@@ -955,6 +960,12 @@ class FinishAlignment:
                 # Let the car come to rest first. It still rolls forward here,
                 # so keep the wheels straight (see CENTER_PSI_MIN_END_CM).
                 return 0.0, 0.0
+            back_max_s = CENTER_BACK_MAX_S
+            if args.center_right_back:
+                elapsed -= CENTER_RIGHT_BACK_STEER_S
+                if elapsed < 0:
+                    return self._back_steer(), 0.0
+                back_max_s = CENTER_RIGHT_BACK_MAX_S
             wall = wall_centre_cm(sides)
             self.no_wall = 0 if wall is not None else self.no_wall + 1
             too_close = sides is not None and any(
@@ -962,7 +973,7 @@ class FinishAlignment:
             end = line.get("end_cm")
             far_enough = line["found"] and (end is None or end >= args.center_back_end_cm)
             done = far_enough or (line["found"] and self._centred() and elapsed > 0.1)
-            if done or too_close or elapsed >= CENTER_BACK_MAX_S:
+            if done or too_close or elapsed >= back_max_s:
                 # Back far enough (or the walls are out of reach): drive to the line end again.
                 reason = ("back far enough" if far_enough else "centred" if done
                           else "wall too close" if too_close else "time limit")
@@ -976,8 +987,7 @@ class FinishAlignment:
                 if too_close:
                     self.state = "CENTER_REST" if args.reapproach else nxt
             else:
-                steer = self._back_steer()
-                return float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), -args.reverse_pwm
+                return self._back_steer(), -args.reverse_pwm
 
         if self.state == "CENTER_STRAIGHT":
             # Keep reversing with straight wheels to get room for the re-approach.
@@ -1033,7 +1043,7 @@ class FinishAlignment:
             if elapsed < 0:
                 self.end_ready = 0
                 # The car is still rolling backwards: keep the reverse steering.
-                return float(np.clip(self._back_steer(), -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT)), 0.0
+                return self._back_steer(), 0.0
             if line["found"]:
                 self.seen_fwd = True
                 self.last_end = line.get("end_cm")
@@ -1211,6 +1221,8 @@ def main(argv=None, on_green=None):
     reap.add_argument("--no-reapproach", dest="reapproach", action="store_false",
                       help="centring: the older short back-and-forth moves")
     ap.set_defaults(reapproach=REAPPROACH)
+    ap.add_argument("--center-right-back", action="store_true",
+                    help="test full-right, longer reverse with --center --no-reapproach")
     ap.add_argument("--reapproach-back-s", type=float, default=REAPPROACH_BACK_S,
                     help="straight reverse (s) after the heading-first reverse")
     ap.add_argument("--center-back-end-cm", type=float, default=CENTER_BACK_END_CM,
@@ -1243,6 +1255,8 @@ def main(argv=None, on_green=None):
     ap.add_argument("--lost-turn-s", type=float, default=LOST_TURN_S,
                     help="after losing the line in a corner, keep turning for at most this long (0 = stop at once)")
     args = ap.parse_args(argv)
+    if args.center_right_back and (not args.center or args.reapproach):
+        ap.error("--center-right-back requires --center --no-reapproach")
     if not (math.isfinite(args.k_y) and math.isfinite(args.k_psi) and args.k_y >= 0 and args.k_psi >= 0
             and math.isfinite(args.heading_delay_s) and 0 <= args.heading_delay_s <= 0.5
             and math.isfinite(args.max_steer_rate) and 0 <= args.max_steer_rate <= 20
