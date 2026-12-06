@@ -108,6 +108,58 @@ def posterior_speed_cap(model,reference,pf,plan,nominal_speed):
     return float(np.quantile(limits.min(axis=1),.10))
 
 
+def field_degraded_command(model,reference,pf,plan,now,sensors,accepted_history,
+                           last_confident,previous_duty,previous_wheel,v_est,pace,map_guard):
+    """Short continuation after recent valid localization, never a pose reset.
+
+    Fresh raw front clearance, at least one recently map-matched side echo,
+    tight posterior, agreement and nominal braking footprint are required.
+    The guard is conditional on model accuracy, not a physical safety proof.
+    """
+    if last_confident is None or not 0<=now-last_confident<=.30:
+        return None,"grace_expired"
+    if pf is None or pf.lost or map_guard is None:
+        return None,"no_filter_or_map"
+    if any(getattr(sensors,n).status in (RangeStatus.INVALID,RangeStatus.MISSING)
+           for n in NAMES):
+        return None,"sensor_fault"
+    f=sensors.front
+    if not f.fresh(now,.18) or not 0<f.distance_m<=1.:
+        return None,"front_unconfirmed"
+    vmax,stop,credit=pace.budget(max(30.,previous_duty))
+    if f.distance_m<=stop+vmax*max(0.,now-f.captured_at_s-credit)+.10:
+        return None,"front_braking"
+    sides=[j for j,n in ((0,"left"),(2,"right"))
+           if getattr(sensors,n).fresh(now,.18)
+           and .09<=getattr(sensors,n).distance_m<=.30]
+    if not sides or any(getattr(sensors,n).fresh(now,.18)
+                       and getattr(sensors,n).distance_m<.09 for n in ("left","right")):
+        return None,"side_clearance"
+    evidence=sum(j in accepted_history and 0<=now-accepted_history[j]<=.24 for j in sides)
+    if not evidence:
+        return None,"recent_side_evidence_missing"
+    mean,spread,xy,yaw=pf.report([])
+    if spread[0]>.25 or spread[1]>.045 or spread[2]>.20:
+        return None,"posterior_wide"
+    c=np.cumsum(pf.w);c[-1]=1.
+    ids=np.searchsorted(c,(np.arange(16)+.5)/16)
+    states=pf.p[ids]
+    positions,headings=model.pose(states)
+    proposals=np.asarray([reference.command(pos,h,q[0],v_est,plan)
+                          for pos,h,q in zip(positions,headings,states)])
+    angle=float(np.median(proposals[:,0]))
+    if np.quantile(abs(proposals[:,0]-angle),.9)>.12:
+        return None,"steering_disagreement"
+    # Keep the normal plan, but no acceleration while degraded.
+    target=min(40.,max(25.,previous_duty),duty_for_speed(float(np.quantile(proposals[:,1],.1))))
+    if target<25.:
+        return None,"plan_below_moving_floor"
+    ok,detail=map_guard.check(pf,angle,previous_wheel,max(30.,previous_duty),v_est,evidence)
+    if not ok:
+        return None,detail
+    return (angle,speed(target)),"field_degraded_localization"
+
+
 class EntryPace:
     """Simulation-only acceleration with real echoes and recent-duty budget.
 
@@ -378,6 +430,9 @@ class EntryRacelineShadow:
         self.clock=None
         self.last={}
         self.accepted_echo={}
+        self.accepted_history={}
+        self.last_confident=None
+        self.localization_debug={}
         self.last_registration=None
         self.registration_count=0
         self.registration_travel=0.
@@ -454,6 +509,7 @@ class EntryRacelineShadow:
                 self.registration_count=0
                 self.registration_travel=0.
                 self.accepted_echo={}
+                self.accepted_history={}
                 return ShadowStep(state.state,state.reason,base,base)
             if base.motor_pwm<=0:
                 if self.field_pace is not None and sensors.front.status==RangeStatus.TIMEOUT:
@@ -471,6 +527,7 @@ class EntryRacelineShadow:
                 self.filter=pf
                 self.last={n:getattr(sensors,n).captured_at_s for n in NAMES}
                 self.accepted_echo={}
+                self.accepted_history={}
                 self.registration_travel=0.
                 self.registration_count=0
                 self.speed_nominal=speed(previous_duty)
@@ -495,6 +552,7 @@ class EntryRacelineShadow:
                 # Retain its original timestamp; INVALID/MISSING is different.
                 if s.status in (RangeStatus.INVALID,RangeStatus.MISSING):
                     self.accepted_echo.pop(j,None)
+                    self.accepted_history.pop(j,None)
                 if old<=s.captured_at_s<=now:
                     updates.append((s.captured_at_s,j,s))
         for stamp,j,s in sorted(updates,key=lambda x:(x[0],x[1])):
@@ -506,6 +564,7 @@ class EntryRacelineShadow:
                 self.filter.observe(j,s.distance_m if s.status==RangeStatus.OK else None)
             if self.filter.stats["accepted"]>before:
                 self.accepted_echo[j]=stamp
+                self.accepted_history[j]=stamp
             elif s.status==RangeStatus.OK:
                 # A contradictory genuine echo is not just a dropout.
                 self.accepted_echo.pop(j,None)
@@ -517,6 +576,12 @@ class EntryRacelineShadow:
         mean,spread,xy,yaw=report
         recent=sum(0<=now-t<=.20 for t in self.accepted_echo.values())
         localized=(recent>=2 and spread[0]<=.16 and spread[1]<=.045 and spread[2]<=.20)
+        if localized:
+            self.last_confident=now
+        self.localization_debug=dict(recent=recent,accepted_ages={NAMES[j]:now-t for j,t in self.accepted_echo.items()},
+             history_ages={NAMES[j]:now-t for j,t in self.accepted_history.items()},
+             filter_stats=dict(self.filter.stats),localized=bool(localized),
+             confident_age=None if self.last_confident is None else now-self.last_confident)
         if state.state!="TRACKING":
             self.registration_travel+=(v0+v1)*dt/2
             self.registration_count=self.registration_count+1 if localized else 0
@@ -532,6 +597,16 @@ class EntryRacelineShadow:
             return ShadowStep("TRACKING","moving_registration_candidate",base,base)
         angle,v=self.reference.command(xy,yaw,mean[0],v1,self.plan)
         degraded=False
+        field_degraded=False
+        if not localized and self.field_pace is not None:
+            fallback,why=field_degraded_command(self.model,self.reference,self.filter,self.plan,
+                now,sensors,self.accepted_history,self.last_confident,previous_duty,previous_wheel,
+                v1,self.field_pace,self.field_map_guard)
+            self.localization_debug['degraded_reason']=why
+            if fallback is not None:
+                angle,v=fallback
+                localized=True
+                field_degraded=True
         if not localized and self.simulation_timeout_guard is not None:
             # In simulation only, retain slow control if the posterior's
             # steering commands agree and its braking footprint is clear.
@@ -608,6 +683,8 @@ class EntryRacelineShadow:
                     return False,'map_or_side_mismatch'
                 return self.field_map_guard.check(self.filter,angle,previous_wheel,recent,v1,side_count)
         guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery,field_bridge)
+        if field_degraded and guarded.motor_pwm>0 and reason=="shadow_guard_pass":
+            reason="field_degraded_localization"
         if degraded and guarded.motor_pwm>0 and reason=="shadow_guard_pass":
             reason="simulated_degraded_localization"
         if guarded.motor_pwm<=0:
