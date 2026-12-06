@@ -21,3 +21,6 @@ jobs:
         run: |
           python -m racing.simulation.segment_closed_loop --profile all
           python -m racing.simulation.segment_closed_loop --profile 80/50 --quick --stress
+          python -m racing.simulation.segment_closed_loop --profile 80/50 --robust-reference --stress
+          python -m racing.simulation.segment_closed_loop --profile 80/50 --robust-reference --stationary-calibration --stress
+          python -m racing.simulation.segment_closed_loop --profile 100/80 --robust-reference --stationary-calibration
