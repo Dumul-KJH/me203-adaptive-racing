@@ -195,7 +195,7 @@ class SPlanner:
 
     def plan(self, observations, previous=0., direction=0, *,
              left=None, right=None, observed_direction=0,
-             preview=False, allowed_sign=0, turn_only=False):
+             preview=False, allowed_sign=0, turn_only=False, min_signed_steer=0.):
         pts=tuple((x,y) for x,y in observations
                   if math.isfinite(x) and math.isfinite(y) and x>0.
                   and .15<=math.hypot(x,y)<=.85)
@@ -226,6 +226,8 @@ class SPlanner:
             # During a pending reversal, search for another geometrically
             # supported candidate instead of forcing the previous angle.
             if allowed_sign and allowed_sign*steer<0.:
+                continue
+            if min_signed_steer>0. and direction*steer<min_signed_steer:
                 continue
             # Preserve the stronger continuity prior in degraded sensing.
             smooth=.0005 if preview else .002
