@@ -40,6 +40,10 @@ class AngledCalibration:
     # Front-assisted left bend: distinct near echoes plus a confirmed opening.
     left_front_prepare_m: float = .65
     left_front_hold_s: float = .30
+    turn_loss_hold_s: float = .18
+    turn_max_s: float = 5.
+    turn_exit_band_m: float = .025
+    turn_exit_samples: int = 2
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -89,6 +93,7 @@ class AngledController:
         self._front_near_count = 0
         self._last_near_front_at = None
         self._front_left_assist = False
+        self._reset_turn()
         self._pd_mode = None
         self._pd_stamps = None
         self._pd_error = 0.
@@ -97,6 +102,24 @@ class AngledController:
         self._last_now = None
         self._steer = 0.
         self._evidence = 0
+
+    def _reset_turn(self):
+        self._turn_dir = 0
+        self._turn_started = None
+        self._turn_seen = None
+        self._turn_fraction = .92
+        self._exit_count = 0
+        self._exit_stamps = None
+        self._exit_kind = None
+
+    def _exit_observed(self, kind, stamps):
+        # Count distinct observations, not control loop iterations.
+        if kind != self._exit_kind:
+            self._exit_kind, self._exit_count, self._exit_stamps = kind,0,None
+        if self._exit_stamps is None or all(a > b for a,b in zip(stamps,self._exit_stamps)):
+            self._exit_count += 1
+            self._exit_stamps = stamps
+        return self._exit_count >= self.c.turn_exit_samples
 
     def _side(self, name, sample, now):
         c = self.c
@@ -147,6 +170,7 @@ class AngledController:
         self._steer = 0.
         self._evidence = 0
         self._front_left_assist = False
+        self._reset_turn()
         self._front_near_count = 0
         self._last_near_front_at = None
         return ControlCommand(0., 0.)
@@ -237,16 +261,71 @@ class AngledController:
                 turn = 1
             elif r-l >= c.corner_diff_m and l <= .145 and r >= .19:
                 turn = -1
+        # The instantaneous cue arms a turn; continuity is decided separately.
+        # A fresh confirmed opposite opening can hand off immediately (S-bend).
+        # No C1..C6 index or fixed-duration steering command.
+        fraction = 1. if turn == 1 and self._front_left_assist else .92
+        if turn == -1 and ro and l is not None and l <= c.right_full_lock_m:
+            fraction = 1.
+        old = self._turn_dir
+        if turn and (not old or turn == old or (ro if turn == -1 else lo)):
+            if turn != old:
+                self._reset_turn()
+                self._turn_dir, self._turn_started = turn, now_s
+            self._turn_seen = now_s
+            self._turn_fraction = max(self._turn_fraction,fraction) if turn == old else fraction
+            self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
+        active = self._turn_dir
+        exit_pending = False
+        if active and turn != active:
+            opening = lo if active == 1 else ro
+            outer = r if active == 1 else l
+            outer_sample = sensors.right if active == 1 else sensors.left
+            ref = c.right_ref_m if active == 1 else c.left_ref_m
+            paired = l is not None and r is not None
+            centered = (outer is not None and abs(outer-ref) <= c.turn_exit_band_m)
+            # Two-wall exit: allow immediate release on a clearly centered
+            # pair; otherwise require two genuinely new pairs.
+            if paired:
+                balanced = (abs(l-c.left_ref_m) <= c.turn_exit_band_m and
+                            abs(r-c.right_ref_m) <= c.turn_exit_band_m)
+                if balanced or self._exit_observed("pair",(sensors.left.captured_at_s,
+                                                          sensors.right.captured_at_s)):
+                    self._reset_turn()
+                    active = 0
+                else:
+                    exit_pending = True
+            elif opening and outer is not None:
+                self._turn_seen = now_s
+                # The start/finish can be open on one side. Do not force a
+                # perpetual turn there: confirm return to outer-wall setpoint
+                # with clear front before handing back to single-wall PD.
+                clear_front = front_far or (front is not None and front > c.left_front_prepare_m)
+                if centered and clear_front:
+                    if self._exit_observed("single",(outer_sample.captured_at_s,)):
+                        self._reset_turn()
+                        active = 0
+                    else:
+                        exit_pending = True
+                else:
+                    self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
+            elif (outer is not None and self._turn_seen is not None and
+                  now_s-self._turn_seen <= c.turn_loss_hold_s):
+                # Brief loss of opening confirmation: retain direction but
+                # soften steering; never treat an unknown wall as confirmed.
+                exit_pending = True
+            else:
+                return self._stop("ANGLED_TURN_EVIDENCE_LOST")
+        turn = active
         if turn:
+            if now_s-self._turn_started > c.turn_max_s:
+                return self._stop("ANGLED_TURN_UNRESOLVED")
             self._evidence = turn
-            # The bounded front-assisted left turn uses measured full lock.
-            # Other corners retain their previous fraction and thresholds.
-            fraction = 1. if turn == 1 and self._front_left_assist else .92
-            if turn == -1 and ro and l is not None and l <= c.right_full_lock_m:
-                # CommandAdapter maps the common limit to measured full
-                # lock on the requested side. Contact stop remains intact.
-                fraction = 1.
-            goal = turn*max(turn*goal, fraction*limit)
+            if exit_pending:
+                # Taper toward zero without an opposite kick during handoff.
+                goal = turn*clamp(turn*goal,0.,.50*limit)
+            else:
+                goal = turn*max(turn*goal,self._turn_fraction*limit)
             mode = "ANGLED_CORNER"
             d.turn_dir, d.turn_source = turn, "ultrasonic"
         if l is not None and l < c.near_m:
@@ -257,7 +336,10 @@ class AngledController:
         if r is not None and r < c.near_m:
             goal = max(goal, .7*limit)
             d.near_wall = -1
-        if turn and turn*goal <= 0:
+        if turn and turn*goal < 0:
+            # A genuinely near inner wall may require opposite avoidance.
+            # Safety overrides continuity; clear the retained turn in that case.
+            self._reset_turn()
             d.turn_dir, d.turn_source, self._evidence = 0, "", 0
         goal = clamp(goal,-limit,limit)
         self._steer = clamp(goal,self._steer-t.rate_rad_s*dt,self._steer+t.rate_rad_s*dt)
@@ -303,7 +385,8 @@ class AngledSupervisor(SupervisedController):
         # samples may recover, but a real close obstacle must end the trial.
         reason = self.debug.stop_reason or self.debug.b_mode
         if reason in ("FRONT_CLEARANCE","ANGLED_FRONT_STOP","ANGLED_SIDE_STOP",
-                      "SIDE_CONTACT_LEFT","SIDE_CONTACT_RIGHT","ANGLED_BOTH_NEAR"):
+                      "SIDE_CONTACT_LEFT","SIDE_CONTACT_RIGHT","ANGLED_BOTH_NEAR",
+                      "ANGLED_TURN_EVIDENCE_LOST","ANGLED_TURN_UNRESOLVED"):
             raise SupervisorStop(reason)
         return cmd
 
