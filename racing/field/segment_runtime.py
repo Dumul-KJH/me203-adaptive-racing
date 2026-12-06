@@ -363,7 +363,10 @@ class EntryRacelineShadow:
             s=getattr(sensors,name)
             if s.captured_at_s>self.last.get(name,-math.inf):
                 self.last[name]=s.captured_at_s
-                self.accepted_echo.pop(j,None)
+                # A missed echo does not erase an earlier accepted sample.
+                # Retain its original timestamp; INVALID/MISSING is different.
+                if s.status in (RangeStatus.INVALID,RangeStatus.MISSING):
+                    self.accepted_echo.pop(j,None)
                 if old<=s.captured_at_s<=now:
                     updates.append((s.captured_at_s,j,s))
         for stamp,j,s in sorted(updates,key=lambda x:(x[0],x[1])):
@@ -372,6 +375,9 @@ class EntryRacelineShadow:
             self.filter.observe(j,s.distance_m if s.status==RangeStatus.OK else None)
             if self.filter.stats["accepted"]>before:
                 self.accepted_echo[j]=stamp
+            elif s.status==RangeStatus.OK:
+                # A contradictory genuine echo is not just a dropout.
+                self.accepted_echo.pop(j,None)
         advance_to(cursor,now)
         self.speed_nominal=v1
         report=self.filter.report([])
@@ -394,6 +400,23 @@ class EntryRacelineShadow:
             self.guard.last_front=self.entry_pace.last_front
             return ShadowStep("TRACKING","moving_registration_candidate",base,base)
         angle,v=self.reference.command(xy,yaw,mean[0],v1,self.plan)
+        degraded=False
+        if not localized and self.simulation_timeout_guard is not None:
+            # In simulation only, retain slow control if the posterior's
+            # steering commands agree and its braking footprint is clear.
+            side_count=sum(j in self.accepted_echo and 0<=now-self.accepted_echo[j]<=.24 for j in (0,2))
+            if side_count and spread[0]<=.35 and spread[1]<=.055 and spread[2]<=.28:
+                c=np.cumsum(self.filter.w); c[-1]=1.
+                ids=np.searchsorted(c,(np.arange(16)+.5)/16)
+                states=self.filter.p[ids]
+                positions,headings=self.model.pose(states)
+                proposals=np.asarray([self.reference.command(pos,h,q[0],v1,self.plan)
+                                      for pos,h,q in zip(positions,headings,states)])
+                agree=np.quantile(abs(proposals[:,0]-angle),.9)<=.16
+                if agree:
+                    localized=True
+                    degraded=True
+                    v=min(v,.317,float(np.quantile(proposals[:,1],.1)))
         # Invert the provisional speed interpolation and use measured
         # symmetric steering cap. Motion commands remain proposals.
         duty=max(25.,min(self.straight_cap,duty_for_speed(v),max(30.,previous_duty+150*dt)))
@@ -411,10 +434,16 @@ class EntryRacelineShadow:
             cmd=ControlCommand(duty/100.,angle)
         bridge=None
         if self.simulation_timeout_guard is not None:
-            side_count=sum(j in self.accepted_echo and 0<=now-self.accepted_echo[j]<=.20 for j in (0,2))
+            side_count=sum(j in self.accepted_echo and 0<=now-self.accepted_echo[j]<=.24 for j in (0,2))
             bridge=lambda recent:self.simulation_timeout_guard.check(
                 self.filter,angle,previous_wheel,recent,v1,side_count)
+        if degraded:
+            ok,detail=bridge(max(30.,previous_duty))
+            if not ok:
+                return stopped("degraded_"+detail)
         guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge)
+        if degraded and guarded.motor_pwm>0:
+            reason="simulated_degraded_localization"
         if guarded.motor_pwm<=0:
             self.terminal=reason
         return ShadowStep("TRACKING" if not self.terminal else "STOP",reason,cmd,guarded)
