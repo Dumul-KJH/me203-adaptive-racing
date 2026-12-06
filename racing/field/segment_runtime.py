@@ -226,7 +226,7 @@ class ProposalSafety:
         self.stamps={}
         self.faults=dict.fromkeys(NAMES,0)
 
-    def check(self,sensors,now,cmd,localized,previous_duty=0.,timeout_guard=None,recovery_guard=None):
+    def check(self,sensors,now,cmd,localized,previous_duty=0.,timeout_guard=None,recovery_guard=None,field_timeout_guard=None):
         if self.latched:
             return STOP_REQUEST,self.latched
         def stop(reason):
@@ -280,6 +280,16 @@ class ProposalSafety:
             if held:
                 cmd=ControlCommand(min(cmd.motor_pwm,max(.30,previous_duty/100.)),cmd.steering_rad)
                 reason="front_held_no_acceleration"
+            elif field_timeout_guard is not None:
+                # Actual TIMEOUT plus corroborating map/side evidence; no
+                # synthetic exact range. Do not erase a close real return.
+                if old is not None and old.distance_m<=stop_m+.10:
+                    return stop('timeout_after_close_front')
+                ok,detail=field_timeout_guard(recent)
+                if not ok:
+                    return stop('field_timeout_'+detail)
+                cmd=ControlCommand(min(cmd.motor_pwm,.50,max(.30,previous_duty/100.)),cmd.steering_rad)
+                reason='field_map_consistent_timeout'
             elif timeout_guard is not None:
                 # Explicitly simulation-only geometry. No invented range.
                 ok,detail=timeout_guard(recent)
@@ -336,9 +346,12 @@ class EntryRacelineShadow:
     Filter time is maintained at the most recent control tick; newly received
     samples older than that tick are not reapplied to the current pose.
     """
-    def __init__(self,model,reference,p,sp,seed=42,entry_cap=30,straight_cap=30,corner_cap=25,simulation_timeout_guard=None,field_pace=None):
+    def __init__(self,model,reference,p,sp,seed=42,entry_cap=30,straight_cap=30,corner_cap=25,simulation_timeout_guard=None,field_pace=None,field_map_guard=None):
         self.model=model;self.reference=reference
         self.field_pace=field_pace
+        self.field_map_guard=field_map_guard
+        if field_map_guard is not None and field_pace is None:
+            raise ValueError('field map guard requires explicit field pace')
         if field_pace is not None and simulation_timeout_guard is not None:
             raise ValueError('field pace cannot use simulated clearance')
         self.simulation_timeout_guard=simulation_timeout_guard
@@ -409,7 +422,7 @@ class EntryRacelineShadow:
                     # Retain the same supervisor's front history through the
                     # opening. Restore normal clearance and right-wall target.
                     self.field_entry_open=True
-                    self.narrow.sp.side_contact_m=self.baseline.sp.side_contact_m
+                    self.narrow.sp.side_contact_m=max(.05,self.baseline.sp.side_contact_m)
                     self.narrow.inner._right_reference=self.narrow.inner.c.right_ref_m
                 base=active.step(sensors,TrackState(now),now)
             except SupervisorStop as exc:
@@ -449,6 +462,8 @@ class EntryRacelineShadow:
                 self.speed_nominal=speed(previous_duty)
                 return ShadowStep(state.state,"provisional_pose_initialized",base,base)
         dt=now-old
+        if self.field_pace is not None:
+            self.entry_pace.observe_front(sensors.front,now)
         target=speed(previous_duty)
         v0=self.speed_nominal
         v1=v0+max(-3*dt,min(2*dt,target-v0))
@@ -569,7 +584,16 @@ class EntryRacelineShadow:
             ok,detail=bridge(max(30.,previous_duty))
             if not ok:
                 return stopped("degraded_"+detail)
-        guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery)
+        field_bridge=None
+        if self.field_map_guard is not None and self.entry_pace.front_timeouts>=2:
+            def field_bridge(recent):
+                pred=self.model.table.expected(self.filter.p,1)
+                compatible=float(self.filter.w[~np.isfinite(pred) | (pred>=.65)].sum())
+                side_count=sum(j in self.accepted_echo and 0<=now-self.accepted_echo[j]<=.20 for j in (0,2))
+                if compatible<.80 or not side_count:
+                    return False,'map_or_side_mismatch'
+                return self.field_map_guard.check(self.filter,angle,previous_wheel,recent,v1,side_count)
+        guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery,field_bridge)
         if degraded and guarded.motor_pwm>0 and reason=="shadow_guard_pass":
             reason="simulated_degraded_localization"
         if guarded.motor_pwm<=0:
