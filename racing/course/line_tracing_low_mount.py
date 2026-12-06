@@ -250,9 +250,10 @@ CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
 # from the near left wall), then a forward move that mainly keeps the heading.
 CENTER_BACK_END_CM = 15.0         # [CALIB] 13 -> 15, 12/04
 CENTER_BACK_MAX_S = 0.45          # safety limit per reverse (0.35 -> 0.45, 12/04; the car coasts after it)
-# Test mode: hold full right before moving and allow a slightly longer reverse.
+# Test mode: use a short full-right reverse with room for the car to coast.
 CENTER_RIGHT_BACK_STEER_S = 0.12
-CENTER_RIGHT_BACK_MAX_S = 1.00
+CENTER_RIGHT_BACK_MAX_S = 0.35
+CENTER_RIGHT_BACK_MIN_SIDE_CM = 4.5
 CENTER_RIGHT_BACK_LINE_CONFIRM = 3  # consecutive usable frames needed to end the reverse
 CENTER_HEADING_FIRST_DEG = 5.0    # reverse corrects only the heading while it is off by more than this
 CENTER_FWD_K_Y = 0.3              # forward move: lateral gain (line following uses K_Y 0.85)
@@ -783,6 +784,10 @@ class SideSonar:
         self.reader.close()
 
 
+def side_wall_too_close(sides, min_cm):
+    return sides is not None and any(d is not None and d < min_cm for d in sides.values())
+
+
 def wall_centre_cm(sides):
     """Corridor centre relative to the side sensors, + = to the right; None without both walls."""
     if sides is None:
@@ -972,8 +977,8 @@ class FinishAlignment:
                 back_max_s = CENTER_RIGHT_BACK_MAX_S
             wall = wall_centre_cm(sides)
             self.no_wall = 0 if wall is not None else self.no_wall + 1
-            too_close = sides is not None and any(
-                d is not None and d < CENTER_SIDE_MIN_CM for d in sides.values())
+            min_side_cm = CENTER_RIGHT_BACK_MIN_SIDE_CM if args.center_right_back else CENTER_SIDE_MIN_CM
+            too_close = side_wall_too_close(sides, min_side_cm)
             if args.center_right_back:
                 # Require a usable line for several frames before driving forward again.
                 line_visible = line["found"] and (end is None or end >= CENTER_PSI_MIN_END_CM)
@@ -1056,6 +1061,15 @@ class FinishAlignment:
                 self.end_ready = 0
                 # The car is still rolling backwards: keep the reverse steering.
                 return self._back_steer(), 0.0
+            if args.center_right_back:
+                if side_wall_too_close(sides, CENTER_RIGHT_BACK_MIN_SIDE_CM):
+                    print(f"[{now:5.2f}s] centring stopped: side wall too close")
+                    self.state = "ALIGN_ABORT"
+                    return 0.0, 0.0
+                if not line["found"] and wall_centre_cm(sides) is None:
+                    print(f"[{now:5.2f}s] centring stopped: no usable line or side wall readings")
+                    self.state = "ALIGN_ABORT"
+                    return 0.0, 0.0
             if line["found"]:
                 self.seen_fwd = True
                 self.last_end = line.get("end_cm")
@@ -1264,8 +1278,7 @@ def main(argv=None, on_green=None):
                       help="centring: the older short back-and-forth moves")
     ap.set_defaults(reapproach=REAPPROACH)
     ap.add_argument("--center-right-back", action="store_true",
-                    help="test full-right reverse until the line is visible, up to 1 s "
-                         "(requires --center --no-reapproach)")
+                    help="test a short full-right reverse (requires --center --no-reapproach)")
     ap.add_argument("--reapproach-back-s", type=float, default=REAPPROACH_BACK_S,
                     help="straight reverse (s) after the heading-first reverse")
     ap.add_argument("--center-back-end-cm", type=float, default=CENTER_BACK_END_CM,
