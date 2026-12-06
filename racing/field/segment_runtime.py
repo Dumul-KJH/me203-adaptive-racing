@@ -12,7 +12,7 @@ import time
 import numpy as np
 from racing.interfaces import ControlCommand, RangeStatus, STOP_REQUEST, TrackState
 from racing.field.segment_entry import EntrySync
-from racing.field.angled_race import AngledController, AngledSupervisor
+from racing.field.angled_race import AngledCalibration, AngledController, AngledSupervisor
 from racing.field.supervisor import SupervisorStop
 from racing.field.angled_pace import FastPacePlan
 from racing.field.segment_narrow_entry import NarrowEntryController, NARROW_RAW_MIN
@@ -243,7 +243,7 @@ class EntryPace:
             if f.fresh(now,.18) and f.distance_m<=1.:
                 self.last_front=f
 
-    def command(self,base,sensors,now,previous_duty,uncertain,narrow=False,allow_timeout=False):
+    def command(self,base,sensors,now,previous_duty,uncertain,narrow=False,allow_timeout=False,allow_boost=True):
         dt=.032 if self.last is None else now-self.last
         self.last=now
         self.history=[(t,v) for t,v in self.history if now-t<=.50]
@@ -291,7 +291,7 @@ class EntryPace:
                 return ControlCommand(min(base.motor_pwm,.30),base.steering_rad)
             self.stop_reason="entry_high_speed_clearance"
             return STOP_REQUEST
-        if self.cap==30:
+        if self.cap==30 or not allow_boost:
             return base
         target=100*base.motor_pwm
         maximum=min(self.cap,50 if uncertain or far else self.cap)
@@ -481,10 +481,11 @@ class EntryRacelineShadow:
         self.straight_cap=straight_cap
         self.corner_cap=corner_cap
         self.p=p
-        self.entry=EntrySync()
+        self.entry=EntrySync(retain_candidate=field_pace is not None)
         self.baseline=AngledSupervisor(AngledController(p),replace(sp))
         self.narrow=AngledSupervisor(NarrowEntryController(p),replace(sp,side_contact_m=NARROW_RAW_MIN))
         self.field_entry_open=False
+        self.field_corner_ready=False
         self.guard=ProposalSafety(replace(sp),p.vehicle.max_steering_rad,straight_cap,pace)
         self.seed=seed
         self.filter=None
@@ -542,15 +543,32 @@ class EntryRacelineShadow:
                     self.narrow.inner.open_confirmed=True
                     self.narrow.sp.side_contact_m=max(.05,self.baseline.sp.side_contact_m)
                     self.narrow.inner._right_reference=self.narrow.inner.c.right_ref_m
+                if self.field_pace is not None and state.anchor_candidate and not self.field_corner_ready:
+                    # Keep the independent supervisor and its real sensor
+                    # history. Replace only the straight-only inner policy.
+                    calibration=replace(AngledCalibration(),early_turn_enabled=True,
+                                        early_turn_v2_enabled=True)
+                    previous=active.inner
+                    corner=AngledController(self.p,calibration=calibration)
+                    corner._last_now=previous._last_now
+                    corner._steer=previous._steer
+                    corner._last_front_ok=self.entry_pace.last_front
+                    corner._front_stamp=self.entry_pace.front_stamp
+                    corner._front_timeouts=self.entry_pace.front_timeouts
+                    active.inner=corner
+                    self.field_corner_ready=True
                 base=active.step(sensors,TrackState(now),now)
             except SupervisorStop as exc:
                 return stopped("entry_supervisor:"+exc.reason)
-            if active.debug.turn_dir:
+            if active.debug.turn_dir and not self.field_corner_ready:
                 return stopped("unexpected_entry_turn_before_registration")
             if self.field_pace is not None and sensors.front.status in (RangeStatus.INVALID,RangeStatus.MISSING):
                 base=STOP_REQUEST
             base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate,
-                                         narrow=is_narrow,allow_timeout=self.field_pace is not None)
+                                         narrow=is_narrow,allow_timeout=self.field_pace is not None and not self.field_corner_ready,
+                                         allow_boost=not self.field_corner_ready or (
+                                             active.debug.b_mode=='ANGLED_PAIR' and not active.debug.turn_dir
+                                             and not active.debug.near_wall and not active.inner._lead_active))
             if self.entry_pace.stop_reason:
                 reason=self.entry_pace.stop_reason
                 if reason=="entry_baseline_stop_at_speed":
@@ -624,7 +642,7 @@ class EntryRacelineShadow:
                 self.filter.observe_timeout(j)
             else:
                 transition=False
-                if self.field_pace is not None and state.state=="TRACKING" and not self.filter.lost:
+                if self.field_pace is not None and (state.state=="TRACKING" or self.field_corner_ready) and not self.filter.lost:
                     # A bounded sample of the posterior determines whether
                     # a common curve is imminent; no fixed corner reset.
                     cdf=np.cumsum(self.filter.w);cdf[-1]=1.
@@ -650,7 +668,9 @@ class EntryRacelineShadow:
         self.localization_debug=dict(recent=recent,accepted_ages={NAMES[j]:now-t for j,t in self.accepted_echo.items()},
              history_ages={NAMES[j]:now-t for j,t in self.accepted_history.items()},
              filter_stats=dict(self.filter.stats),localized=bool(localized),
-             confident_age=None if self.last_confident is None else now-self.last_confident)
+             confident_age=None if self.last_confident is None else now-self.last_confident,
+             entry_corner_ready=self.field_corner_ready,
+             entry_control_mode=None if base is None else active.debug.b_mode)
         if state.state!="TRACKING":
             self.registration_travel+=(v0+v1)*dt/2
             self.registration_count=self.registration_count+1 if localized else 0
