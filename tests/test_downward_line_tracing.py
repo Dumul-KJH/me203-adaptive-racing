@@ -1,6 +1,7 @@
 """Hardware-free coverage for downward camera perception and line following."""
 import csv
 import io
+import math
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -91,6 +92,40 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(live["front_offset_mm"], replay["front_offset_mm"])
         self.assertGreater(float(live["front_offset_mm"]), 0)
         self.assertLess(float(override["front_offset_mm"]), 0)
+
+    def test_front_axle_steering_reaches_body_front_target_on_a_known_circle(self):
+        controller = line_tracing.CurveSteering(wheelbase_m=0.18, front_from_rear_m=0.219)
+        for radius in (-0.7, 0.7):
+            yaw = math.copysign(0.05, radius)
+            forward = radius * math.sin(yaw) + controller.front_from_rear_m * (math.cos(yaw) - 1)
+            right = radius * (1 - math.cos(yaw)) + controller.front_from_rear_m * math.sin(yaw)
+            path = line_tracing.VisibleTapePath(0, forward, right, None, 0, np.array([]))
+            self.assertAlmostEqual(controller.wheel_angle(path), math.atan(controller.wheelbase_m / radius))
+
+    def test_curve_follow_reports_curvature_steers_toward_curve_and_stops_on_loss(self):
+        y, x = np.indices((line_tracing.PROC_H, line_tracing.PROC_W))
+        centers = 72 + 0.002 * (line_tracing.PROC_H - 1 - y) ** 2
+        gray = np.where(np.abs(x - centers) <= 27, 230, 30).astype(np.uint8)
+        curve = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        for direction, frame in ((1, curve), (-1, curve[:, ::-1])):
+            with self.subTest(direction=direction):
+                rows = self.run_tracing([frame] * 3 + [np.full_like(curve, 30)],
+                                        "--curve-follow", "--lens-to-rear-axle-mm", "243", "--save-every", "1")
+                self.assertEqual(len(rows), 4)
+                tracking = rows[2]
+                self.assertEqual(tracking["found"], "1")
+                self.assertGreater(direction * float(tracking["path_curvature_inv_m"]), 0)
+                self.assertGreater(direction * float(tracking["target_right_mm"]), 0)
+                self.assertGreater(direction * float(tracking["requested_wheel_deg"]), 0)
+                self.assertGreater(direction * (float(tracking["angle"]) - 94), 0)
+                self.assertEqual(float(tracking["speed"]), line_tracing.SPEED_CURVE)
+                self.assertEqual(rows[3]["speed"], "0.0")
+                self.assertEqual(rows[3]["requested_wheel_deg"], "")
+
+        pose_only = self.run_tracing([curve] * 2, "--curve-follow")[-1]
+        self.assertEqual(pose_only["speed"], "0.0")
+        self.assertNotEqual(pose_only["path_curvature_inv_m"], "")
+        self.assertEqual(pose_only["requested_wheel_deg"], "")
 
     def test_offline_follow_only_uses_clipped_tape_after_full_confirmation(self):
         full = self.tape(85)

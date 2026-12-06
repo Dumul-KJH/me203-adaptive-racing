@@ -14,6 +14,7 @@ Alignment trial (enable only when the area behind the car is clear):
     python3 -m racing.course.line_tracing --center --save-every 5
 Offline test (works on a PC too, no motors/camera needed):
     python3 line_tracing.py --images <image folder> --save-every 1
+Curve following uses the measured lens-to-rear-axle distance (see --curve-follow).
 Camera frames default to a 180-degree rotation for the downward mount.
 Image folders default to normal orientation because saved debug images are already corrected.
 
@@ -29,7 +30,9 @@ import csv
 import math
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -82,6 +85,9 @@ E_Y_CLAMP = 1.5
 FOLLOW_CONFIRM_FRAMES = 2
 FOLLOW_STEER_LIMIT = 0.8
 FOLLOW_STEER_RATE = 4.0          # Maximum normalized steering change per second
+CURVE_MIN_SPAN_ROWS = PROC_H // 3
+# Measured rear-axle circle radii at steer -0.8 / +0.8 (see fusion/params.py).
+LEFT_TEST_RADIUS_M, RIGHT_TEST_RADIUS_M = 1.095 / 2, 0.930 / 2
 
 # ---- Traffic light (thresholds checked on Lab 8 red/green images) ----
 USE_LIGHT = True
@@ -274,6 +280,56 @@ def detect_line(small, color_mask=None):
                e_psi=float(math.atan(-a)))          # + when the line leans right going up
     return out
 
+
+@dataclass(frozen=True)
+class VisibleTapePath:
+    front_offset_m: float
+    preview_forward_m: float
+    preview_right_m: float
+    curvature_inv_m: Optional[float]
+    curve_turn_rad: float
+    fitted_columns: np.ndarray
+
+
+def fit_visible_path(line, width=PROC_W, height=PROC_H):
+    """Fit tape centres on the ground, with forward/right positive from the lens."""
+    if not line["found"]:
+        return None
+    rows, xs = line["rows"], line["xs"]
+    span = rows[-1] - rows[0]
+    if span < MIN_ROWS - 1 or len(rows) < 0.8 * (span + 1):
+        return None
+
+    camera_height_m = CAMERA_HEIGHT_MM / 1000
+    x_scale = 2 * camera_height_m * math.tan(math.radians(CAMERA_HFOV_DEG / 2)) / width
+    y_scale = 2 * camera_height_m * math.tan(math.radians(CAMERA_VFOV_DEG / 2)) / height
+    forward = ((height - 1) / 2 - rows) * y_scale
+    center_column = (width - 1) / 2 + CAM_X_OFFSET * width / 2
+    right = (xs - center_column) * x_scale
+    degree = 2 if span >= CURVE_MIN_SPAN_ROWS else 1
+    fit = np.polynomial.Polynomial.fit(forward, right, degree)
+    fitted = fit(forward)
+    if np.sqrt(np.mean((right - fitted) ** 2)) > EDGE_FIT_MAX_RESIDUAL_PX * x_scale:
+        return None
+
+    near, far = float(forward[-1]), float(forward[0])
+    front = -LENS_AHEAD_OF_BODY_MM / 1000
+    if far <= front:
+        return None
+    slope = fit.deriv()
+    # The front is just below the image. Only continue the near tangent to that point.
+    at = max(front, near)
+    offset = fit(at) + (front - at) * slope(at)
+    curvature = None
+    turn = 0.0
+    if degree == 2:
+        mid = (near + far) / 2
+        curvature = float(fit.deriv(2)(mid) / (1 + slope(mid) ** 2) ** 1.5)
+        turn = math.atan(slope(far)) - math.atan(slope(near))
+    return VisibleTapePath(float(offset), far - front, float(fitted[0]), curvature, turn,
+                           fitted / x_scale + center_column)
+
+
 def tape_pose(line, body_center_cm):
     """Return line position at the body centre (cm) and heading (radians)."""
     if not line["found"] or line["edge"]:
@@ -441,6 +497,12 @@ class LineController:
         self.prev_e_y = None
         self.prev_steer = 0.0
 
+    def follow_target(self, target, dt):
+        target = float(np.clip(target, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT))
+        step_limit = FOLLOW_STEER_RATE * min(max(dt, 0.0), 0.05)
+        self.prev_steer += float(np.clip(target - self.prev_steer, -step_limit, step_limit))
+        return self.prev_steer
+
     def update(self, e_y, e_psi, dt):
         d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
         self.prev_e_y = e_y
@@ -452,10 +514,31 @@ class LineController:
                         / (FOLLOW_RECOVERY_OFFSET - FOLLOW_LATERAL_DEADBAND))
             capped_heading = min(abs(heading), FOLLOW_OPPOSING_HEADING_RATIO * abs(lateral))
             heading = math.copysign((1.0 - blend) * abs(heading) + blend * capped_heading, heading)
-        target = np.clip(lateral + heading + K_D * d, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT)
-        step_limit = FOLLOW_STEER_RATE * min(max(dt, 0.0), 0.05)
-        self.prev_steer += float(np.clip(target - self.prev_steer, -step_limit, step_limit))
-        return self.prev_steer
+        return self.follow_target(lateral + heading + K_D * d, dt)
+
+
+@dataclass(frozen=True)
+class CurveSteering:
+    wheelbase_m: float
+    front_from_rear_m: float
+
+    def wheel_angle(self, path):
+        """Return the bicycle front-wheel angle (right positive) to reach the visible target."""
+        f, y = path.preview_forward_m, path.preview_right_m
+        # The body front and target must lie on the same circle about (0, radius)
+        # in rear-axle coordinates. Expand (front_from_rear + f)^2 - front_from_rear^2.
+        return math.atan2(2 * self.wheelbase_m * y, f * (2 * self.front_from_rear_m + f) + y * y)
+
+    def wheel_limit(self, direction):
+        radius = LEFT_TEST_RADIUS_M if direction < 0 else RIGHT_TEST_RADIUS_M
+        return math.atan2(self.wheelbase_m, radius)
+
+    def steer_for_angle(self, wheel_angle):
+        return FOLLOW_STEER_LIMIT * wheel_angle / self.wheel_limit(wheel_angle)
+
+    def angle_for_servo(self, servo_angle):
+        steer = (servo_angle - SERVO_CENTER) / (STEER_DIR * STEER_RANGE)
+        return steer * self.wheel_limit(steer) / FOLLOW_STEER_LIMIT
 
 
 def speed_for(steer):
@@ -595,7 +678,7 @@ class ImageFolder:
 # 6. Debug image
 # =====================================================================
 
-def annotate(small, line, light, state, steer, angle, speed):
+def annotate(small, line, light, state, steer, angle, speed, path=None):
     s = 4
     vis = cv2.resize(small, (PROC_W * s, PROC_H * s), interpolation=cv2.INTER_NEAREST)
     overlay = vis.copy()
@@ -607,10 +690,15 @@ def annotate(small, line, light, state, steer, angle, speed):
     if line["found"]:
         for y, x in zip(line["rows"][::3], line["xs"][::3]):
             cv2.circle(vis, (int(x * s), int(y * s)), 3, (0, 255, 0), -1)
-        a, b = line["a"], line["b"]
-        p1 = (int(b * s), 0)
-        p2 = (int((a * (PROC_H - 1) + b) * s), (PROC_H - 1) * s)
-        cv2.line(vis, p1, p2, (0, 0, 255), 2)
+        if path is None:
+            a, b = line["a"], line["b"]
+            p1 = (int(b * s), 0)
+            p2 = (int((a * (PROC_H - 1) + b) * s), (PROC_H - 1) * s)
+            cv2.line(vis, p1, p2, (0, 0, 255), 2)
+        else:
+            points = np.rint(s * np.column_stack((path.fitted_columns, line["rows"]))).astype(np.int32)
+            cv2.polylines(vis, [points], False, (0, 0, 255), 2)
+            cv2.circle(vis, tuple(points[0]), 5, (255, 255, 0), -1)
         txt = (f"front offset={line['lateral_mm']:+.1f}mm "
                f"e_psi={math.degrees(line['e_psi']):+.1f}deg")
         if line["edge"]:
@@ -639,6 +727,9 @@ def main():
     ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
     ap.add_argument("--no-light", action="store_true", help="ignore the traffic light (line tracing only)")
     ap.add_argument("--no-wait", action="store_true", help="start immediately without Enter")
+    ap.add_argument("--curve-follow", action="store_true", help="aim the body front along the fitted tape path")
+    ap.add_argument("--lens-to-rear-axle-mm", type=float,
+                    help="measured horizontal lens-to-rear-axle distance for --curve-follow")
     ap.add_argument("--center", "--center-right-back", dest="center", action="store_true",
                     help="enable the optional stop and tape-alignment trial")
     ap.add_argument("--center-body-distance-cm", type=float, default=LENS_TO_BODY_CENTER_CM,
@@ -652,11 +743,29 @@ def main():
     offline = args.images is not None
     camera_orientation = args.camera_orientation or ("normal" if offline else "rotate-180")
     dry = args.dry or offline
+    curve_steering = None
+    if args.lens_to_rear_axle_mm is not None:
+        if not args.curve_follow:
+            ap.error("--lens-to-rear-axle-mm requires --curve-follow")
+        from racing.fusion.params import VehicleParams
+
+        vehicle = VehicleParams()
+        rear_to_front_m = (args.lens_to_rear_axle_mm - LENS_AHEAD_OF_BODY_MM) / 1000
+        if vehicle.wheelbase_m is None or not vehicle.wheelbase_m <= rear_to_front_m <= vehicle.length_m:
+            ap.error("check --lens-to-rear-axle-mm: the axles must lie between the front and rear of the body")
+        curve_steering = CurveSteering(vehicle.wheelbase_m, rear_to_front_m)
+    elif args.curve_follow and not dry:
+        ap.error("--curve-follow requires a measured --lens-to-rear-axle-mm for driving")
     use_light = USE_LIGHT and not args.no_light
     print(f"Lens height: {CAMERA_HEIGHT_MM:g} mm; lens ahead of body: "
           f"{LENS_AHEAD_OF_BODY_MM:g} mm; body front row: "
           f"{front_reference_row(PROC_H):.1f} (image rows 0 to {PROC_H - 1})")
     print(f"Camera orientation: {camera_orientation}")
+    if args.curve_follow:
+        if curve_steering is None:
+            print("Curve following: path diagnostics only; no lens-to-rear-axle measurement supplied")
+        else:
+            print(f"Curve following: lens to rear axle {args.lens_to_rear_axle_mm:g} mm")
 
     run_dir = Path(__file__).resolve().parent / "logs" / time.strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -664,7 +773,9 @@ def main():
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "edge", "front_offset_mm", "center_offset_cm", "center_heading_deg",
-                  "left_cm", "right_cm", "align_state", "align_tries", "align_reason", "camera_orientation"])
+                  "left_cm", "right_cm", "align_state", "align_tries", "align_reason", "camera_orientation",
+                  "path_curvature_inv_m", "path_front_offset_mm", "target_ahead_of_front_mm", "target_right_mm",
+                  "requested_wheel_deg", "estimated_command_wheel_deg"])
 
     src = ImageFolder(args.images) if offline else PiCam()
     car = Car(dry)
@@ -724,6 +835,8 @@ def main():
             pose = tape_pose(line, args.center_body_distance_cm) if alignment is not None else None
             sides = None
             pulse_s = None
+            path = None
+            requested_wheel = None
             if state == "FOLLOW" and pose is not None and red_cnt < LIGHT_CONFIRM:
                 pre_stop_pose = (now, pose)
 
@@ -766,13 +879,21 @@ def main():
                 elif state != old_state:
                     print(f"[{now:5.2f}s] {state}, attempt {alignment.tries}")
             elif state == "FOLLOW":
-                if not line["found"]:
+                if args.curve_follow:
+                    path = fit_visible_path(line)
+                if not line["found"] or (args.curve_follow and path is None):
                     line_streak = 0
                 elif not line["edge"]:
                     line_streak += 1
                 elif line_streak < FOLLOW_CONFIRM_FRAMES:
                     line_streak = 0  # Clipped tape may only sustain confirmed tracking.
-                if line_streak >= FOLLOW_CONFIRM_FRAMES:
+                if line_streak >= FOLLOW_CONFIRM_FRAMES and curve_steering is not None:
+                    requested_wheel = curve_steering.wheel_angle(path)
+                    steer = ctrl.follow_target(curve_steering.steer_for_angle(requested_wheel), dt)
+                    tight_turn = abs(path.curve_turn_rad) > math.radians(FOLLOW_HEADING_DEADBAND_DEG)
+                    outside_limit = abs(requested_wheel) > curve_steering.wheel_limit(requested_wheel)
+                    speed = SPEED_CURVE if line["edge"] or tight_turn or outside_limit else speed_for(steer)
+                elif line_streak >= FOLLOW_CONFIRM_FRAMES and not args.curve_follow:
                     steer = ctrl.update(line["e_y"], line["e_psi"], dt)
                     speed = SPEED_CURVE if line["edge"] else speed_for(steer)
                 else:
@@ -814,7 +935,14 @@ def main():
                           alignment.state if alignment is not None else "",
                           alignment.tries if alignment is not None else "",
                           alignment.reason if alignment is not None else "",
-                          camera_orientation])
+                          camera_orientation,
+                          f"{path.curvature_inv_m:.3f}" if path is not None and path.curvature_inv_m is not None else "",
+                          f"{path.front_offset_m * 1000:.2f}" if path is not None else "",
+                          f"{path.preview_forward_m * 1000:.2f}" if path is not None else "",
+                          f"{path.preview_right_m * 1000:.2f}" if path is not None else "",
+                          f"{math.degrees(requested_wheel):.2f}" if requested_wheel is not None else "",
+                          f"{math.degrees(curve_steering.angle_for_servo(angle)):.2f}"
+                          if requested_wheel is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 mm = f"{line['lateral_mm']:+.1f}mm" if line["found"] else "--"
@@ -825,11 +953,11 @@ def main():
                       f"proc={proc_ms:4.1f}ms loop={loop_ms:5.1f}ms")
 
             if args.save_every and frame_i % args.save_every == 0:
-                vis = annotate(small, line, light, state, steer, angle, speed)
+                vis = annotate(small, line, light, state, steer, angle, speed, path)
                 name = Path(src.name).stem if offline else f"{frame_i:05d}"
                 cv2.imwrite(str(run_dir / f"{name}.jpg"), vis)
             if args.show:
-                cv2.imshow("line_tracing", annotate(small, line, light, state, steer, angle, speed))
+                cv2.imshow("line_tracing", annotate(small, line, light, state, steer, angle, speed, path))
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
             frame_i += 1
