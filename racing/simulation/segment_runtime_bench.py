@@ -24,7 +24,7 @@ from racing.simulation.segment_raceline import generate, MOUNTS, NAMES, speed
 
 
 def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
-              drop=.0,noise=.005,delay=.008,max_seconds=150.):
+              drop=.0,noise=.005,delay=.008,max_seconds=150.,entry_cap=30,straight_cap=30,corner_cap=25):
     rng=np.random.default_rng(seed)
     p=FusionParams()
     from dataclasses import replace
@@ -32,12 +32,12 @@ def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
     p.speed=replace(p.speed,front_stop_m=.17)
     sp=AngledSupervisorParams(front_stop_m=.17,v_max_mps=.60,front_reliable_range_m=1.,
                               side_contact_m=.04,front_age_credit_s=.08)
-    controller=EntryRacelineShadow(model,ref,p,sp,seed)
+    controller=EntryRacelineShadow(model,ref,p,sp,seed,entry_cap,straight_cap,corner_cap)
     d=Dimensions(width=.42)
     walls=simulator_track(d).walls
     cloud=cKDTree(np.asarray([q[:2] for q in samples(d,.005)]))
     dt=.032; now=10.; latest={n:RangeSample(now,RangeStatus.MISSING) for n in NAMES}
-    duty=steer=0.; transitions=[]; counts=Counter()
+    duty=steer=0.; transitions=[]; counts=Counter(); peak_entry=0.
     # Exercise only the topological entry prefix, not invented gate geometry.
     # Three full pair cycles, four full open-left cycles.
     for i in range(21):
@@ -50,11 +50,12 @@ def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
         counts[out.state]+=1
         if not transitions or transitions[-1]!=out.state:transitions.append(out.state)
         duty=100*out.guarded.motor_pwm;steer=out.guarded.steering_rad
+        peak_entry=max(peak_entry,duty)
         if out.state=="STOP":
-            return dict(status="prefix_stop",reason=out.reason,transitions=transitions,
+            return dict(status="prefix_stop",reason=out.reason,transitions=transitions,entry_cap=entry_cap,straight_cap=straight_cap,corner_cap=corner_cap,
                         simulated_only=True,entrance_geometry_verified=False,actuation_enabled=False)
     if controller.entry.state!="ENTRY_OPEN":
-        return dict(status="prefix_not_open",reason=controller.entry.reason,transitions=transitions,
+        return dict(status="prefix_not_open",reason=controller.entry.reason,transitions=transitions,entry_cap=entry_cap,straight_cap=straight_cap,corner_cap=corner_cap,
                     simulated_only=True,entrance_geometry_verified=False,actuation_enabled=False)
     true_s=model.total+start_s
     pos,h=model.pose(np.array([[true_s,offset,heading,1.]]))
@@ -79,6 +80,7 @@ def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
         if out.state=="STOP":
             status="runtime_stop";why=out.reason;break
         duty=100*out.guarded.motor_pwm
+        if handoff is None:peak_entry=max(peak_entry,duty)
         goal=out.guarded.steering_rad
         steer+=float(np.clip(goal-steer,-6*dt,6*dt))
         target=speed(duty)*scale
@@ -94,8 +96,10 @@ def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
         if true_s-initial_s>=3*model.total:
             status="complete";why="three_model_laps";break
     return dict(status=status,reason=why,seed=seed,start_s=start_s,offset=offset,heading=heading,
-                scale=scale,drop=drop,transitions=transitions,counts=dict(counts),
-                handoff_s=handoff,time_s=round((i+1)*dt,3),distance_m=round(true_s-initial_s,4),
+                scale=scale,drop=drop,entry_cap=entry_cap,straight_cap=straight_cap,corner_cap=corner_cap,
+                peak_entry_pct=peak_entry,synthetic_prefix_s=21*dt,transitions=transitions,counts=dict(counts),
+                handoff_s=handoff,time_s=round((i+1)*dt,3),
+                synthetic_elapsed_s=round((i+22)*dt,3),distance_m=round(true_s-initial_s,4),
                 laps=(true_s-initial_s)/model.total,minimum_sampled_gap_m=min_gap if math.isfinite(min_gap) else None,
                 median_pose_error_m=float(np.median(errors)) if errors else None,
                 compute_ms_p95=float(np.percentile(controller.compute_ms,95)),
@@ -105,14 +109,17 @@ def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--quick",action="store_true")
+    ap.add_argument("--profile",choices=("low","80/50","100/80"),default="low")
+    ap.add_argument("--entry-cap",type=int,choices=(30,50,60,80),default=30)
     args=ap.parse_args()
     model=LocalMap(Dimensions(width=.42));ref=Reference(generate(margin=.075))
     cases=[dict(seed=7),dict(seed=19,start_s=.12,offset=.02,heading=.08,scale=.93,drop=.10)]
     if not args.quick:
         cases.extend([dict(seed=41,start_s=.20,offset=-.02,heading=-.08,scale=1.07,drop=.10),
                       dict(seed=11,start_s=.02,noise=0.)])
+    straight,corner={"low":(30,25),"80/50":(80,50),"100/80":(100,80)}[args.profile]
     for kw in cases:
-        print(json.dumps(benchmark(model,ref,**kw),allow_nan=False),flush=True)
+        print(json.dumps(benchmark(model,ref,entry_cap=args.entry_cap,straight_cap=straight,corner_cap=corner,**kw),allow_nan=False),flush=True)
 
 
 if __name__=="__main__":
