@@ -1,0 +1,26 @@
+name: Integrated raceline runtime benchmark
+on:
+  push:
+    branches: [feat/segment-raceline-shadow]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+      - run: python -m pip install numpy==1.26.4 scipy==1.13.1
+      - run: python -m unittest discover -s tests -p 'test_segment_entry_runtime.py' -v
+      - name: Integrated runtime cases
+        run: |
+          python -m racing.simulation.segment_runtime_bench --quick --profile low --entry-cap 30
+          python -m racing.simulation.segment_runtime_bench --quick --profile 80/50 --entry-cap 30
+          python -m racing.simulation.segment_runtime_bench --quick --profile 80/50 --entry-cap 50
+          python -m racing.simulation.segment_runtime_bench --quick --profile 80/50 --entry-cap 80
+          python -m racing.simulation.segment_runtime_bench --quick --profile 100/80 --entry-cap 80
