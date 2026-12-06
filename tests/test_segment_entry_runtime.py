@@ -217,3 +217,28 @@ class RuntimeTests(unittest.TestCase):
         self.assertLessEqual(cmd.motor_pwm,.50)
         cmd=pace.command(base,echo(1.2,l=.07,r=.077,f=.9),1.2,30.,False,narrow=False)
         self.assertEqual(cmd.motor_pwm,.30)
+
+    def test_recent_front_echo_timeout_holds_without_acceleration(self):
+        guard=ProposalSafety(self.params(),.384,80,FastPacePlan(straight_pct=80,corner_pct=50))
+        self.assertEqual(guard.check(echo(1.,f=.8),1.,ControlCommand(.5,0.),True,50.)[0].motor_pwm,.5)
+        cmd,reason=guard.check(echo(1.1,f=None),1.1,ControlCommand(.8,0.),True,50.)
+        self.assertEqual(reason,"front_held_no_acceleration")
+        self.assertLessEqual(cmd.motor_pwm,.5)
+
+    def test_map_timeout_bridge_opt_in_and_does_not_override_real_close(self):
+        guard=ProposalSafety(self.params(),.384,80,FastPacePlan(straight_pct=80,corner_pct=50))
+        cmd,reason=guard.check(echo(1.,f=None),1.,ControlCommand(.8,0.),True,30.,
+                               lambda duty:(True,"nominal"))
+        self.assertEqual(reason,"simulated_map_timeout")
+        self.assertEqual(cmd.motor_pwm,.3)
+        cmd,reason=guard.check(echo(1.1,f=.09),1.1,ControlCommand(.3,0.),True,30.,
+                               lambda duty:(True,"nominal"))
+        self.assertEqual(reason,"front_clearance")
+        self.assertEqual(cmd.motor_pwm,0.)
+
+    def test_map_timeout_bridge_rejects_failed_prediction(self):
+        guard=ProposalSafety(self.params(),.384)
+        cmd,reason=guard.check(echo(1.,f=None),1.,ControlCommand(.25,0.),True,25.,
+                               lambda duty:(False,"predicted_braking_gap"))
+        self.assertEqual(reason,"map_timeout_predicted_braking_gap")
+        self.assertEqual(cmd.motor_pwm,0.)
