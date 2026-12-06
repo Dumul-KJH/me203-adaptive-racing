@@ -341,6 +341,8 @@ def run_race(hardware, resolved, rec, run_dir: Path, dry: bool, max_run_s: float
                     perception_mode=getattr(track,"perception_mode",""),
                     path_steer_rad=self.inner.path_steer_rad,
                     path_entry_count=self.inner.path_entry_count,
+                    approach_weight=self.inner.approach_weight,
+                    approach_target_rad=self.inner.approach_target,
                     path_strong_bend=self.inner.path_strong_bend,
                     s_left_seen=self.inner.s_left_seen,s_right_seen=self.inner.s_right_seen,
                     s_left_frames=self.inner.s_left_frames,s_right_frames=self.inner.s_right_frames,
