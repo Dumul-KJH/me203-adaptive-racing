@@ -559,3 +559,44 @@ class RuntimeTests(unittest.TestCase):
         out,reason=guard.check(echo(1.2,f=.07),1.2,ControlCommand(0.,0.),False,30.,pause_uncertain=True)
         self.assertEqual(reason,"front_clearance")
         self.assertTrue(guard.latched)
+
+    def test_field_entry_topology_does_not_revert_at_corner(self):
+        e=EntrySync(retain_candidate=True)
+        e.feed(echo(1.),1.)
+        e.feed(echo(1.1),1.1)
+        e.feed(echo(1.2,l=.44),1.2)
+        self.assertEqual(e.feed(echo(1.3,l=.44),1.3).state,"ENTRY_OPEN")
+        for t in (1.4,1.5,1.6):
+            out=e.feed(echo(t),t)
+        self.assertTrue(out.anchor_candidate)
+        self.assertTrue(e.feed(echo(1.7,l=.40,r=.12,f=.55),1.7).anchor_candidate)
+        self.assertTrue(e.feed(echo(1.8,l=.40,r=.06,f=.55),1.8).anchor_candidate)
+        # Retaining the entrance fact does not claim map registration.
+        self.assertNotEqual(e.state,"TRACKING")
+
+    def test_field_entry_can_turn_while_registration_pending(self):
+        pace=FastPacePlan(straight_pct=80,corner_pct=50)
+        x=EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params(),
+                            entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace)
+        # Keep filter initialization pending: no plausible map pose is a
+        # valid reason to defer registration, not to enforce straight travel.
+        from unittest.mock import patch
+        with patch("racing.field.segment_runtime.straight_prior",return_value=(None,"map_mismatch")):
+            x.step(echo(1.,f=.9),1.)
+            x.step(echo(1.1,f=.9),1.1)
+            x.step(echo(1.2,l=.44,r=.17,f=.9),1.2,30.)
+            x.step(echo(1.3,l=.44,r=.17,f=.9),1.3,30.)
+            for t in (1.4,1.5,1.6):
+                out=x.step(echo(t,f=.9),t,30.)
+            self.assertEqual(out.state,"SYNC_CANDIDATE",out.reason)
+            self.assertTrue(x.field_corner_ready)
+            self.assertIsNone(x.filter)
+            for t in (1.7,1.8):
+                out=x.step(echo(t,l=.44,r=.12,f=.45),t,30.)
+            self.assertEqual(out.state,"SYNC_CANDIDATE",out.reason)
+            self.assertGreater(out.guarded.steering_rad,.12)
+            self.assertGreater(out.guarded.motor_pwm,0.)
+            self.assertLessEqual(out.guarded.motor_pwm,.30)
+            out=x.step(echo(1.9,l=.44,r=.035,f=.45),1.9,30.)
+            self.assertEqual(out.state,"STOP",out.reason)
+            self.assertEqual(out.guarded.motor_pwm,0.)
