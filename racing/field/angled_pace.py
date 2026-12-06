@@ -40,7 +40,7 @@ class PacePlan:
 
     def __post_init__(self):
         if not (all(math.isfinite(v) and v > 0 for k,v in vars(self).items()
-                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled'))
+                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled','exit_flow_enabled'))
                 and 30 <= self.straight_pct <= 100
                 and 25 <= self.corner_pct <= min(self._corner_limit(),self.straight_pct)
                 and self.speed30_mps < self.speed80_est_mps < self.speed100_est_mps):
@@ -85,6 +85,7 @@ class FastPacePlan(PacePlan):
     front_recheck_enabled: int = 1
     corner_preview_enabled: int = 1
     early_turn_enabled: int = 0
+    exit_flow_enabled: int = 0
 
     def _corner_limit(self):
         return 60.
@@ -100,7 +101,7 @@ class FastPacePlan(PacePlan):
                 and 0 < self.arc_relax_fraction <= .08
                 and 0 < self.accel_pct_s <= 150.
                 and all(type(v) is int and v in (0,1) for v in
-                        (self.side_recheck_enabled,self.front_recheck_enabled,self.corner_preview_enabled,self.early_turn_enabled))):
+                        (self.side_recheck_enabled,self.front_recheck_enabled,self.corner_preview_enabled,self.early_turn_enabled,self.exit_flow_enabled))):
             raise ValueError("fast pace parameters outside trial envelope")
 
 
@@ -125,6 +126,9 @@ class PaceDebug(SupervisedDebug):
     corner_outer_pred_m: float = 0.
     early_turn_dir: int = 0
     early_turn_source: str = ""
+    exit_flow_active: bool = False
+    exit_flow_pred_m: float = 0.
+    exit_flow_target_pct: float = 0.
 
 
 def corrected_copy(data):
@@ -169,6 +173,13 @@ class PacedSupervisor(AngledSupervisor):
         self._preview_until=-math.inf
         self._preview_side=""
         self._clear_arc()
+        self._clear_exit_flow()
+
+    def _clear_exit_flow(self):
+        self._exit_flow_until=-math.inf
+        self._exit_flow_samples={}
+        self._exit_flow_pred=0.
+        self._exit_flow_target_pct=0.
 
     def _clear_arc(self):
         self._arc_key=None
@@ -492,17 +503,76 @@ class PacedSupervisor(AngledSupervisor):
         self._corner_phase="corner_entry"
         return entry,"corner_entry_limit",False
 
+    def _exit_flow_target(self,base,sensors,now):
+        """Accelerate while the existing PD recenters after confirmed exit.
+        Ray trends are warnings, not body velocity. Do not alter steering,
+        front budget or zero commands. Cancel on ambiguity or closing gap.
+        """
+        p,c=self.pace,self.inner.c
+        b=self.inner.debug
+        self._exit_flow_pred=0.
+        self._exit_flow_target_pct=0.
+        if not p.exit_flow_enabled or now>=self._exit_flow_until:
+            self._clear_exit_flow()
+            return None
+        l,r,f=sensors.left,sensors.right,sensors.front
+        duty=base.motor_pwm*100.
+        valid=(duty>0 and b.mode=="ANGLED_PAIR" and not b.turn_dir
+               and not b.opening_side and not b.near_wall
+               and not self.inner._lead_active and now>=self._preview_until
+               and all(s.fresh(now,c.max_age_s) for s in (l,r,f))
+               and abs(l.captured_at_s-r.captured_at_s)<=.10
+               and .105<l.distance_m<=.27 and .105<r.distance_m<=.27
+               and abs(l.distance_m-c.left_ref_m)<=.085
+               and abs(r.distance_m-c.right_ref_m)<=.085
+               and abs(base.steering_rad)<=.26 and .65<f.distance_m<=c.range_m)
+        if not valid:
+            self._clear_exit_flow()
+            return duty,"exit_flow_cancel",False
+        predicted=[]
+        for name,sample in (("left",l),("right",r)):
+            old=self._exit_flow_samples.get(name)
+            stamp,d=sample.captured_at_s,sample.distance_m
+            if old is None:
+                rate=0.
+            elif stamp>old[0]:
+                interval=stamp-old[0]
+                rate=min(0.,(d-old[1])/interval) if .04<=interval<=.15 else -1.
+            elif stamp==old[0]:
+                rate=old[2]
+            else:
+                self._clear_exit_flow()
+                return duty,"exit_flow_cancel",False
+            self._exit_flow_samples[name]=(stamp,d,rate)
+            predicted.append(d+rate*.14)
+        gap=min(predicted)
+        if gap<=.105:
+            self._clear_exit_flow()
+            return duty,"exit_flow_cancel",False
+        self._exit_flow_pred=gap
+        q_gap=max(0.,min(1.,(gap-.105)/.045))
+        q_steer=max(0.,min(1.,(.26-abs(base.steering_rad))/.16))
+        target=min(p.straight_pct,35.+25.*min(q_gap,q_steer))
+        if not (self._eligible_front(f,now,target,.15)
+                and self._eligible_front(f,now,self._pace_recent_pct,.12)):
+            self._clear_exit_flow()
+            return duty,"exit_flow_cancel",False
+        self._exit_flow_target_pct=max(duty,target)
+        return self._exit_flow_target_pct,"exit_flow_recenter",False
+
     def _fast_target(self,base,sensors,now):
         p,c=self.pace,self.inner.c
         b=self.inner.debug
         l,f,r=sensors.left,sensors.front,sensors.right
         base_pct=base.motor_pwm*100.
         if base_pct<=0:
+            self._clear_exit_flow()
             self._clear_arc()
             self._straight_count=0
             self._straight_stamps=None
             return base_pct,"base_stop",False
         if p.early_turn_enabled and self.inner._lead_active and not b.turn_dir:
+            self._clear_exit_flow()
             self._clear_arc()
             self._straight_count=0
             self._straight_stamps=None
@@ -514,14 +584,22 @@ class PacedSupervisor(AngledSupervisor):
                 and abs(r.distance_m-c.right_ref_m)<=p.side_error_m
                 and abs(base.steering_rad)<=p.straight_steer_rad)
         if now<self._preview_until and b.mode=="ANGLED_PAIR":
+            self._clear_exit_flow()
             self._straight_count=0
             self._straight_stamps=None
             return base_pct,"corner_preview_brake",False
+        flow=self._exit_flow_target(base,sensors,now)
+        if flow is not None and flow[1]=="exit_flow_cancel":
+            self._straight_count=0
+            self._straight_stamps=None
+            if b.mode=="ANGLED_PAIR":
+                return flow
+            flow=None
         if p.corner_pct>40 and b.mode=="ANGLED_PAIR":
             # The normal controller has already confirmed the exit with
             # distinct paired echoes. Permit a bounded intermediate pace
             # only while those echoes still support a centred corridor.
-            if (now<self._exit_armed_until and not b.turn_dir and not b.opening_side
+            if (not p.exit_flow_enabled and now<self._exit_armed_until and not b.turn_dir and not b.opening_side
                     and not b.near_wall and all(s.fresh(now,c.max_age_s) for s in (l,r,f))
                     and abs(l.distance_m-c.left_ref_m)<=.035
                     and abs(r.distance_m-c.right_ref_m)<=.035
@@ -539,8 +617,9 @@ class PacedSupervisor(AngledSupervisor):
                 self._straight_count+=1
                 self._straight_stamps=stamps
             if self._straight_count>=p.straight_confirm:
+                self._clear_exit_flow()
                 return p.straight_pct,"straight_boost",False
-            return base_pct,"straight_confirming",False
+            return flow if flow is not None else (base_pct,"straight_confirming",False)
         # Hold (never increase) an already active straight boost over ONE
         # timeout, only with fresh genuine previous front clearance. No
         # synthetic timeout range and no new confirmation from old data.
@@ -555,6 +634,8 @@ class PacedSupervisor(AngledSupervisor):
                 return min(self._applied_pct,p.straight_pct),"one_timeout_hold",True
         self._straight_count=0
         self._straight_stamps=None
+        if flow is not None:
+            return flow
         if p.corner_pct>40:
             return self._phased_corner(base,sensors,now)
         if (p.corner_pct>base_pct and b.mode=="ANGLED_CORNER"
@@ -584,18 +665,22 @@ class PacedSupervisor(AngledSupervisor):
         self._pace_recent_pct=recent
         self._pace_budget(recent)
         if self._side_recheck is not None:
+            self._clear_exit_flow()
             self._clear_arc()
             return self._recheck_step(sensors,track,now_s,recent)
         if self._front_recheck is not None:
+            self._clear_exit_flow()
             self._clear_arc()
             return self._front_recheck_step(sensors,track,now_s,recent)
         self._preview_corner(sensors,now_s)
         front_candidate=self._front_spike_candidate(sensors,now_s,recent)
         candidate=self._side_spike_candidate(sensors,now_s,recent)
         prior_steer=self.inner._steer
+        prior_turn=self.inner._turn_dir
         try:
             base=super().step(sensors,track,now_s)
         except SupervisorStop as exc:
+            self._clear_exit_flow()
             self._clear_arc()
             b=self.inner.debug
             if (front_candidate and exc.reason=="FRONT_CLEARANCE" and not self._latched
@@ -617,14 +702,22 @@ class PacedSupervisor(AngledSupervisor):
             return self._recheck_output(now_s,"side_recheck_trigger",prior_steer)
         if isinstance(p,FastPacePlan):
             if now_s<self._front_recovery_until:
+                self._clear_exit_flow()
                 self._clear_arc()
                 return self._front_recheck_output(now_s,"front_recovery_low_duty",
                     base.steering_rad,min(25.,base.motor_pwm*100.))
             if now_s<self._side_recovery_until:
+                self._clear_exit_flow()
                 self._clear_arc()
                 # Do not inherit pre-stop straight confirmations or boost.
                 return self._recheck_output(now_s,"side_recovery_low_duty",
                     base.steering_rad,min(25.,base.motor_pwm*100.))
+            b=self.inner.debug
+            if (p.exit_flow_enabled and prior_turn and not b.turn_dir
+                    and b.mode=="ANGLED_PAIR" and base.motor_pwm>0
+                    and not b.near_wall and not b.opening_side):
+                self._clear_exit_flow()
+                self._exit_flow_until=now_s+.65
             target,reason,held=self._fast_target(base,sensors,now_s)
             requested=target
             base_pct=base.motor_pwm*100.
@@ -642,7 +735,10 @@ class PacedSupervisor(AngledSupervisor):
                                  corner_phase=self._corner_phase,corner_clear_samples=self._arc_count,
                                  corner_outer_pred_m=self._arc_pred,
                                  early_turn_dir=self.inner._lead_active,
-                                 early_turn_source=self.inner._lead_source)
+                                 early_turn_source=self.inner._lead_source,
+                                 exit_flow_active=now_s<self._exit_flow_until,
+                                 exit_flow_pred_m=self._exit_flow_pred,
+                                 exit_flow_target_pct=self._exit_flow_target_pct)
             return ControlCommand(target/100.,base.steering_rad)
         b=self.inner.debug
         raw=(sensors.left,sensors.right,sensors.front)
@@ -694,6 +790,7 @@ def main(argv=None):
     ap.add_argument("--no-front-recheck",action="store_true",help="disable stationary front echo recheck")
     ap.add_argument("--no-corner-preview",action="store_true",help="disable side trend early braking")
     ap.add_argument("--early-turn",action="store_true",help="opt-in V6 bounded paired-trend early steering")
+    ap.add_argument("--exit-flow",action="store_true",help="opt-in V7 simultaneous PD recentering and bounded acceleration")
     ap.add_argument("--accept-estimated",action="store_true",
                     help="explicit acknowledgement of unverified high-speed model")
     ap.add_argument("--measurements",type=Path,default=Path("config/field_measurements.json"))
@@ -707,8 +804,8 @@ def main(argv=None):
         ap.error("battery must be positive finite")
     if args.corner>args.straight:
         ap.error("corner exceeds straight cap")
-    if args.early_turn and not args.fast:
-        ap.error("early turn requires --fast")
+    if (args.early_turn or args.exit_flow) and not args.fast:
+        ap.error("early turn and exit flow require --fast")
     if args.corner>40 and not args.fast:
         ap.error("corner above 40 requires --fast")
     if args.drive and (args.straight>30 or args.corner>25) and not args.accept_estimated:
@@ -725,14 +822,15 @@ def main(argv=None):
         pace=replace(pace,side_recheck_enabled=int(not args.no_side_recheck),
                      front_recheck_enabled=int(not args.no_front_recheck),
                      corner_preview_enabled=int(not args.no_corner_preview),
-                     early_turn_enabled=int(args.early_turn))
+                     early_turn_enabled=int(args.early_turn),
+                     exit_flow_enabled=int(args.exit_flow))
     tuning=AngledTuning()
     resolve_m1(data,tuning)
     print("PACED: provisional motion model, no camera. Original file unchanged.")
     print("Coast user correction: 30=0.37 mm, 80=2 mm, 100=2.5 mm.")
     print(f"Straight cap {pace.straight_pct:g}%, corner cap {pace.corner_pct:g}%; fast={args.fast}, acceleration={pace.accel_pct_s:g} pct/s.")
     if args.fast:
-        print(f"FAST V{6 if pace.early_turn_enabled else 5}: side_recheck={pace.side_recheck_enabled}, front_recheck={pace.front_recheck_enabled}, corner_preview={pace.corner_preview_enabled}, phased_corner={int(pace.corner_pct>40)}, early_turn={pace.early_turn_enabled}")
+        print(f"FAST V{7 if pace.exit_flow_enabled else (6 if pace.early_turn_enabled else 5)}: side_recheck={pace.side_recheck_enabled}, front_recheck={pace.front_recheck_enabled}, corner_preview={pace.corner_preview_enabled}, phased_corner={int(pace.corner_pct>40)}, early_turn={pace.early_turn_enabled}, exit_flow={pace.exit_flow_enabled}")
     for duty in sorted({30,pace.straight_pct,pace.corner_pct}):
         v,stop,_=pace.budget(duty)
         print(f"PWM {duty:g}%: provisional speed bound {v:.3f} m/s, front budget {100*stop:.2f} cm")
