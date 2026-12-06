@@ -16,6 +16,7 @@ class NarrowEntryController(AngledController):
     def reset(self):
         super().reset()
         self._right_reference=None
+        self.open_confirmed=False
 
     def step(self,sensors,track,now_s):
         self.debug=StepDebug()
@@ -33,15 +34,15 @@ class NarrowEntryController(AngledController):
             return self._stop("ANGLED_SIDE_STOP")
         d.left_ok=l.fresh(now_s,.18) and NARROW_RAW_MIN<=l.distance_m<=.30
         d.right_ok=r.fresh(now_s,.18) and NARROW_RAW_MIN<=r.distance_m<=.30
-        if not d.right_ok or abs(l.captured_at_s-r.captured_at_s)>.10:
+        if abs(l.captured_at_s-r.captured_at_s)>.10:
             return self._stop("ENTRY_NARROW_UNKNOWN")
-        if d.left_ok:
+        if d.left_ok and d.right_ok:
             error=c.offset_gain*(l.distance_m-r.distance_m-c.left_ref_m+c.right_ref_m)
             # Track local corridor width rather than ordinary track wall reference.
             self._right_reference=(l.distance_m+r.distance_m+c.right_ref_m-c.left_ref_m)/2
             goal=self._pd("ENTRY_NARROW_PAIR",error,(l.captured_at_s,r.captured_at_s))
             d.mode="ENTRY_NARROW_PAIR"
-        elif (self._right_reference is not None and 0<=now_s-l.captured_at_s<=.18 and
+        elif (d.right_ok and self._right_reference is not None and 0<=now_s-l.captured_at_s<=.18 and
                 (l.status==RangeStatus.TIMEOUT or
                  (l.status==RangeStatus.OK and .30<l.distance_m<=1.))):
             # Accept the entire wide-return interval above the paired-wall
@@ -51,6 +52,15 @@ class NarrowEntryController(AngledController):
             error=2*c.offset_gain*(self._right_reference-r.distance_m)
             goal=self._pd("ENTRY_NARROW_EXIT",error,(r.captured_at_s,))
             d.mode="ENTRY_NARROW_EXIT"
+        elif (self.open_confirmed and d.left_ok and .09<=l.distance_m<=.30
+                and 0<=now_s-r.captured_at_s<=.18 and
+                (r.status==RangeStatus.TIMEOUT or
+                 (r.status==RangeStatus.OK and .30<r.distance_m<=1.))):
+            # After the first opening, a genuine left wall can guide the
+            # vehicle if the right beam returns a wide echo. No fake range.
+            error=2*c.offset_gain*(l.distance_m-c.left_ref_m)
+            goal=self._pd("ENTRY_RETURN_LEFT",error,(l.captured_at_s,))
+            d.mode="ENTRY_RETURN_LEFT"
         else:
             return self._stop("ENTRY_NARROW_UNKNOWN")
         limit=min(.12,self.p.vehicle.max_steering_rad)
@@ -58,5 +68,5 @@ class NarrowEntryController(AngledController):
         self._steer=clamp(goal,self._steer-self.t.rate_rad_s*dt,self._steer+self.t.rate_rad_s*dt)
         d.offset_m=error
         d.ultrasonic_steer=self._steer
-        d.target_pwm=self.t.cap_pct/100.
+        d.target_pwm=(self.t.floor_pct if d.mode=='ENTRY_RETURN_LEFT' else self.t.cap_pct)/100.
         return ControlCommand(d.target_pwm,self._steer)
