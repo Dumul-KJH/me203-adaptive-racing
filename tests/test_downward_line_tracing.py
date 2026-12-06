@@ -35,7 +35,6 @@ class DownwardLineTracingTest(unittest.TestCase):
                     self.assertTrue(line["found"])
                     self.assertEqual(line["edge"], side)
                     self.assertGreater(sign * line["lateral_mm"], 0)
-                    self.assertIsNone(line_tracing.tape_pose(line, line_tracing.LENS_TO_BODY_CENTER_CM))
 
     def test_missing_bottom_strip_is_rejected(self):
         frame = self.tape(115, 0.14)
@@ -256,28 +255,61 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertTrue(any(float(r["speed"]) < 0 and r["recovery_attempts"] == "2" for r in rows[57:]))
         self.assertEqual(rows[-1]["speed"], "0.0")
 
-    def test_camera_only_alignment_reverses_and_confirms_a_centred_stop(self):
-        offset, centred = self.tape(100), self.tape(72)
-        red_offset, red_centred = offset.copy(), centred.copy()
-        for frame in (red_offset, red_centred):
+    @staticmethod
+    def left_edge(slope=0.0):
+        y, x = np.indices((line_tracing.PROC_H, line_tracing.PROC_W))
+        gray = np.where(x >= 105 + slope * (y - 60), 230, 30).astype(np.uint8)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    def test_alignment_uses_only_rising_edges_and_rejects_coloured_or_ambiguous_edges(self):
+        frame = self.left_edge(0.2)
+        self.assertFalse(line_tracing.detect_line(frame)["found"])
+        self.assertAlmostEqual(line_tracing.detect_alignment_edge(frame).heading_rad, -math.atan(0.2), delta=0.01)
+        self.assertIsNone(line_tracing.detect_alignment_edge(frame[:, ::-1].copy()))
+
+        ambiguous = self.left_edge()
+        ambiguous[:, 20:60] = 230
+        self.assertIsNone(line_tracing.detect_alignment_edge(ambiguous))
+
+        coloured = np.full_like(frame, 30)
+        coloured[:, 90:130] = (0, 0, 255)
+        light = line_tracing.detect_light(coloured)
+        self.assertIsNone(line_tracing.detect_alignment_edge(coloured, light["color_mask"]))
+
+    def test_camera_only_alignment_reverses_and_confirms_a_vertical_left_edge(self):
+        tilted, upright = self.left_edge(0.2), self.left_edge()
+        red_tilted, red_upright = tilted.copy(), upright.copy()
+        for frame in (red_tilted, red_upright):
             frame[:32, 1:32] = (0, 0, 255)
-        frames = [offset] * 4 + [red_offset] * 20 + [red_centred] * 32
+        frames = [tilted] * 4 + [red_tilted] * 20 + [red_upright] * 32
         rows = self.run_tracing(frames, "--center")
-        self.assertTrue(any(r["state"] == "CENTER_BACK" and float(r["speed"]) < 0 for r in rows))
+        self.assertTrue(any(r["state"] == "CENTER_BACK" and float(r["speed"]) < 0
+                            and float(r["steer"]) > 0 for r in rows))
+        self.assertTrue(all(r["found"] == "0" for r in rows))  # The right tape edge is outside the image.
         self.assertTrue(all(r["left_cm"] == r["right_cm"] == "" for r in rows))
         self.assertEqual(rows[-1]["state"], "STOP")
         self.assertEqual(rows[-1]["align_state"], "ALIGN_DONE")
         self.assertEqual(rows[-1]["speed"], "0.0")
 
         # Live input in dry mode uses a mock camera but otherwise runs the real setup path.
-        self.assertEqual(len(self.run_tracing([offset], "--center", live=True)), 1)
+        self.assertEqual(len(self.run_tracing([tilted], "--center", live=True)), 1)
+
+    def test_vertical_left_edge_within_five_degrees_waits_for_green_without_reversing(self):
+        red = self.left_edge(math.tan(math.radians(4)))
+        green = red.copy()
+        red[:32, 1:32] = (0, 0, 255)
+        green[:32, 1:32] = (0, 255, 0)
+        rows = self.run_tracing([red] * 24 + [green] * 6, "--center")
+        self.assertTrue(all(float(r["speed"]) == 0 for r in rows[:24]))
+        self.assertEqual(rows[23]["state"], "STOP")
+        self.assertTrue(any(r["state"] == "GO" and float(r["speed"]) > 0 for r in rows[24:]))
 
     def test_camera_only_alignment_holds_forward_when_red_position_is_unknown(self):
         alignment = line_tracing.TapeAlignment()
         alignment.start(0.0, None, 0.6)
         alignment.enter("CENTER_BACK_SETTLE", 0.0)
         alignment.back_duration = 0.24
-        self.assertEqual(alignment.step(0.26, (1.2, 0.0), False, -1.0)[1:], (0.0, None))
+        self.assertEqual(alignment.step(0.26, math.radians(8), False, -1.0)[1:], (0.0, None))
         self.assertEqual(alignment.state, "CENTER_CHECK")
 
     def test_recovery_requires_a_bounded_pulse_and_a_settled_confirmation(self):

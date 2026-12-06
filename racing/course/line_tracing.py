@@ -113,8 +113,7 @@ FRAME_US = 33333                 # lock frame time (30 fps) so auto exposure can
 
 # ---- Optional tape alignment ----
 LENS_TO_BODY_CENTER_CM = 12.5    # Horizontal distance behind the lens
-ALIGN_OFFSET_CM = 0.8
-ALIGN_HEADING_DEG = 3.0
+ALIGN_HEADING_DEG = 5.0
 ALIGN_FRAMES = 3
 ALIGN_SETTLE_S = 0.25
 ALIGN_CHECK_S = 0.18
@@ -125,10 +124,8 @@ ALIGN_REVERSE_MAX_S = 0.35
 ALIGN_MAX_TRIES = 3
 ALIGN_REVERSE_PWM = 30
 ALIGN_FORWARD_PWM = 34
-ALIGN_MIN_TAPE_SPAN = 0.45       # Initial image threshold: fraction of image height
-ALIGN_MAX_TAPE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolution
-ALIGN_MAX_POSE_HEADING_DEG = 15.0
-ALIGN_HEADING_FIRST_DEG = 5.0
+ALIGN_MIN_EDGE_SPAN = 0.45       # Initial image threshold: fraction of image height
+ALIGN_MAX_EDGE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolution
 ALIGN_REVERSE_STEER_LIMIT = 0.75
 ALIGN_FORWARD_STEER_LIMIT = 0.45
 RECOVERY_STEER = 0.45           # Initial recovery steering, inside the alignment reverse limit.
@@ -335,29 +332,55 @@ def fit_visible_path(line, width=PROC_W, height=PROC_H):
                            fitted / x_scale + center_column)
 
 
-def tape_pose(line, body_center_cm):
-    """Return line position at the body centre (cm) and heading (radians)."""
-    if not line["found"] or line["edge"]:
-        return None
-    rows = line["rows"]
-    if (rows[-1] - rows[0] < ALIGN_MIN_TAPE_SPAN * PROC_H
-            or len(rows) < 0.8 * (rows[-1] - rows[0] + 1)):
-        return None
-    residual = line["xs"] - (line["a"] * rows + line["b"])
-    if float(np.sqrt(np.mean(residual ** 2))) > ALIGN_MAX_TAPE_RESIDUAL_PX:
-        return None
+@dataclass(frozen=True)
+class AlignmentEdge:
+    heading_rad: float
+    top: Tuple[int, int]
+    bottom: Tuple[int, int]
 
-    mm_per_x = 2 * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2)) / PROC_W
-    mm_per_y = 2 * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_VFOV_DEG / 2)) / PROC_H
-    tape_width_cm = float(np.median(line["mask"][rows].sum(axis=1))) * mm_per_x / 10
-    if not 0.9 <= tape_width_cm <= 3.2:
+
+def detect_alignment_edge(small, color_mask=None):
+    """Fit a single dark-to-light edge. Positive heading leans right toward the top."""
+    height, width = small.shape[:2]
+    margin = EDGE_MARGIN_PX
+    if width <= 2 * margin:
         return None
-    heading = math.atan(-line["a"] * mm_per_x / mm_per_y)
-    if abs(math.degrees(heading)) > ALIGN_MAX_POSE_HEADING_DEG:
-        return None
-    front_to_center_cm = body_center_cm - LENS_AHEAD_OF_BODY_MM / 10.0
-    offset = line["lateral_mm"] / 10.0 - front_to_center_cm * math.tan(heading)
-    return offset, heading
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    smooth = cv2.GaussianBlur(gray, (5, 3), 0).astype(np.int16)
+    saturation = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 1]
+    step = smooth[:, margin + 2:width - margin + 2] - smooth[:, margin - 2:width - margin - 2]
+    adjacent = smooth[:, margin + 1:width - margin + 1] - smooth[:, margin - 3:width - margin - 3]
+    following = smooth[:, margin + 3:width - margin + 3] - smooth[:, margin - 1:width - margin - 1]
+    contrast = smooth[:, 2 * margin:] - smooth[:, :width - 2 * margin]
+    rising = ((step >= EDGE_STEP_MIN) & (step > adjacent) & (step >= following)
+              & (contrast >= EDGE_CONTRAST_MIN) & (saturation[:, 2 * margin:] < SAT_MAX))
+    if color_mask is not None and color_mask.any():
+        excluded = cv2.dilate(color_mask, np.ones((5, 2 * margin + 1), np.uint8)) != 0
+        rising &= ~excluded[:, margin:width - margin]
+
+    evidence = rising.astype(np.uint8)
+    connected = cv2.morphologyEx(evidence, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(connected, connectivity=8)
+    candidate = None
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_HEIGHT] < ALIGN_MIN_EDGE_SPAN * height:
+            continue
+        rows, columns = np.nonzero((labels == index) & rising)
+        if not len(rows):
+            continue
+        span = rows[-1] - rows[0] + 1
+        if span < ALIGN_MIN_EDGE_SPAN * height or len(np.unique(rows)) < 0.8 * span:
+            continue
+        slope, intercept = np.polyfit(rows, columns + margin, 1)
+        residual = columns + margin - (slope * rows + intercept)
+        if abs(slope) > 1 or np.sqrt(np.mean(residual ** 2)) > ALIGN_MAX_EDGE_RESIDUAL_PX:
+            continue
+        if candidate is not None:
+            return None  # Two credible rising edges leave the tape identity ambiguous.
+        top, bottom = int(rows[0]), int(rows[-1])
+        candidate = AlignmentEdge(math.atan(-slope), (round(slope * top + intercept), top),
+                                  (round(slope * bottom + intercept), bottom))
+    return candidate
 
 
 class TapeAlignment:
@@ -378,8 +401,8 @@ class TapeAlignment:
         if state == "CENTER_CHECK":
             self.after_stop = None
 
-    def start(self, now, pose_before_stop, stop_row):
-        self.before_stop = pose_before_stop
+    def start(self, now, heading_before_stop, stop_row):
+        self.before_stop = heading_before_stop
         self.stop_row = stop_row
         self.enter("CENTER_CHECK", now)
 
@@ -388,20 +411,19 @@ class TapeAlignment:
         self.enter("ALIGN_ABORT", now)
         return 0.0, 0.0, None
 
-    def step(self, now, pose, green, red_row):
+    def step(self, now, heading, green, red_row):
         """Return steering, signed duty and an optional motor pulse duration."""
         elapsed = now - self.since
         if green:
             return self.abort(now, "green appeared before alignment finished")
+        aligned = heading is not None and abs(heading) <= math.radians(ALIGN_HEADING_DEG)
 
         if self.state == "CENTER_CHECK":
             if elapsed < ALIGN_SETTLE_S:
                 return self.steer, 0.0, None
 
-            if pose is not None:
-                self.after_stop = pose
-            offset, heading = pose if pose is not None else (math.inf, math.inf)
-            aligned = abs(offset) <= ALIGN_OFFSET_CM and abs(math.degrees(heading)) <= ALIGN_HEADING_DEG
+            if heading is not None:
+                self.after_stop = heading
             self.streak = self.streak + 1 if aligned else 0
             if self.streak >= ALIGN_FRAMES:
                 self.enter("ALIGN_DONE", now)
@@ -411,17 +433,14 @@ class TapeAlignment:
             if self.tries >= ALIGN_MAX_TRIES:
                 return self.abort(now, "alignment attempt limit reached")
 
-            pose = self.after_stop
-            if pose is None and self.tries == 0:
-                pose = self.before_stop
-            if pose is None:
-                return self.abort(now, "no reliable tape pose")
-            offset, heading = pose
-            if abs(offset) <= ALIGN_OFFSET_CM and abs(math.degrees(heading)) <= ALIGN_HEADING_DEG:
-                return self.abort(now, "centred pose was not confirmed after stopping")
-            lateral_term = 0.0 if abs(math.degrees(heading)) > ALIGN_HEADING_FIRST_DEG else 0.13 * offset
-            self.steer = float(np.clip(lateral_term - 4.0 * heading,
-                                       -ALIGN_REVERSE_STEER_LIMIT, ALIGN_REVERSE_STEER_LIMIT))
+            heading = self.after_stop
+            if heading is None and self.tries == 0:
+                heading = self.before_stop
+            if heading is None:
+                return self.abort(now, "no reliable left tape edge")
+            if abs(heading) <= math.radians(ALIGN_HEADING_DEG):
+                return self.abort(now, "vertical edge was not confirmed after stopping")
+            self.steer = float(np.clip(-4.0 * heading, -ALIGN_REVERSE_STEER_LIMIT, ALIGN_REVERSE_STEER_LIMIT))
             self.tries += 1
             self.back_duration = 0.0
             self.enter("CENTER_PRESTEER", now)
@@ -434,7 +453,7 @@ class TapeAlignment:
             return self.steer, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
 
         if self.state == "CENTER_BACK":
-            self.streak = self.streak + 1 if elapsed >= ALIGN_REVERSE_MIN_S and pose is not None else 0
+            self.streak = self.streak + 1 if elapsed >= ALIGN_REVERSE_MIN_S and heading is not None else 0
             if elapsed >= ALIGN_REVERSE_MAX_S or (elapsed >= ALIGN_REVERSE_MIN_S
                                                  and self.streak >= ALIGN_FRAMES):
                 self.back_duration = min(elapsed, ALIGN_REVERSE_MAX_S)
@@ -445,21 +464,20 @@ class TapeAlignment:
         if self.state == "CENTER_BACK_SETTLE":
             if elapsed < ALIGN_SETTLE_S:
                 return self.steer, 0.0, None
-            if pose is None:
-                return self.abort(now, "no reliable tape for forward correction")
-            offset, heading = pose
-            if (abs(offset) <= ALIGN_OFFSET_CM and abs(math.degrees(heading)) <= ALIGN_HEADING_DEG
-                    or self.back_duration <= 0 or not 0 <= red_row < self.stop_row):
+            if heading is None:
+                if elapsed < ALIGN_SETTLE_S + ALIGN_CHECK_S:
+                    return 0.0, 0.0, None
+                return self.abort(now, "no reliable left tape edge after reverse")
+            if aligned or self.back_duration <= 0 or not 0 <= red_row < self.stop_row:
                 self.enter("CENTER_CHECK", now)
                 return self.steer, 0.0, None
             self.enter("CENTER_FORWARD", now)
-            self.steer = float(np.clip(0.3 * offset + 2.5 * heading,
-                                       -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
+            self.steer = float(np.clip(2.5 * heading, -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
             return self.steer, ALIGN_FORWARD_PWM, self.back_duration
 
         if self.state == "CENTER_FORWARD":
-            if pose is None:
-                return self.abort(now, "lost tape while correcting forward")
+            if heading is None:
+                return self.abort(now, "lost left tape edge while correcting forward")
             if elapsed >= self.back_duration or not 0 <= red_row < self.stop_row:
                 self.enter("CENTER_CHECK", now)
                 return self.steer, 0.0, None
@@ -784,7 +802,7 @@ class ImageFolder:
 # 6. Debug image
 # =====================================================================
 
-def annotate(small, line, light, state, steer, angle, speed, path=None):
+def annotate(small, line, light, state, steer, angle, speed, path=None, alignment_edge=None):
     s = 4
     vis = cv2.resize(small, (PROC_W * s, PROC_H * s), interpolation=cv2.INTER_NEAREST)
     overlay = vis.copy()
@@ -811,6 +829,11 @@ def annotate(small, line, light, state, steer, angle, speed, path=None):
             txt += f" clipped {line['edge']}"
     else:
         txt = "no line"
+    if alignment_edge is not None and state.startswith("CENTER_"):
+        top = tuple(s * value for value in alignment_edge.top)
+        bottom = tuple(s * value for value in alignment_edge.bottom)
+        cv2.line(vis, top, bottom, (255, 255, 0), 2)
+        txt = f"left edge={math.degrees(alignment_edge.heading_rad):+.1f}deg"
     lines = [f"{state}  steer={steer:+.2f} angle={angle:.0f} speed={speed:.0f}", txt,
              f"red={light['red']:.3f}({light['red_bot']:.2f}) "
              f"green={light['green']:.3f}({light['green_bot']:.2f})"]
@@ -841,9 +864,9 @@ def main():
     ap.add_argument("--left-calibration", nargs=2, type=float, metavar=("SERVO_DEG", "RADIUS_MM"),
                     help="optional tighter left steering point: servo angle and measured rear-axle circle radius")
     ap.add_argument("--center", "--center-right-back", dest="center", action="store_true",
-                    help="enable the optional camera-only stop and tape-alignment trial")
+                    help="align the left tape edge to vertical after stopping for red")
     ap.add_argument("--center-body-distance-cm", type=float, default=LENS_TO_BODY_CENTER_CM,
-                    help="horizontal distance from the lens back to the vehicle centre")
+                    help="accepted for compatibility; --center now aligns heading only")
     args = ap.parse_args()
     if not math.isfinite(args.center_body_distance_cm) or args.center_body_distance_cm <= 0:
         ap.error("--center-body-distance-cm must be positive")
@@ -918,7 +941,7 @@ def main():
     frame_i = 0
     alignment = TapeAlignment() if args.center else None
     recovery = LineRecovery() if args.recover_line else None
-    pre_stop_pose = None
+    pre_stop_heading = None
     last_command_speed = 0.0
 
     try:
@@ -952,20 +975,23 @@ def main():
             light = detect_light(small) if use_light else {
                 "red": 0.0, "green": 0.0, "red_bot": -1.0, "green_bot": -1.0, "color_mask": None}
             line = detect_line(small, light["color_mask"])
+            alignment_edge = (detect_alignment_edge(small, light["color_mask"])
+                              if alignment is not None and (state == "FOLLOW" or state.startswith("CENTER_"))
+                              else None)
+            heading = alignment_edge.heading_rad if alignment_edge is not None else None
             proc_ms = (time.perf_counter() - p0) * 1e3
 
             red_cnt = red_cnt + 1 if light["red"] >= LIGHT_MIN_FRAC else 0
             green_cnt = green_cnt + 1 if light["green"] >= LIGHT_MIN_FRAC else 0
             signal_seen = red_cnt > 0 or green_cnt > 0
 
-            pose = tape_pose(line, args.center_body_distance_cm) if alignment is not None else None
             pulse_s = None
             path = None
             requested_wheel = None
             steering_limited = None
             exit_trim_deg = None
-            if state == "FOLLOW" and pose is not None and red_cnt < LIGHT_CONFIRM:
-                pre_stop_pose = (now, pose)
+            if state == "FOLLOW" and heading is not None and red_cnt < LIGHT_CONFIRM:
+                pre_stop_heading = (now, heading)
 
             # ---- State transitions ----
             recovering = state.startswith("RECOVERY_") and state != "RECOVERY_FAILED"
@@ -975,8 +1001,8 @@ def main():
                     print(f"[{now:5.2f}s] red light -> STOP")
                     if alignment is not None:
                         previous = None
-                        if pre_stop_pose is not None and now - pre_stop_pose[0] <= ALIGN_LOOKBACK_S:
-                            previous = pre_stop_pose[1]
+                        if pre_stop_heading is not None and now - pre_stop_heading[0] <= ALIGN_LOOKBACK_S:
+                            previous = pre_stop_heading[1]
                         stop_time = now if offline else time.monotonic() - t_start
                         alignment.start(stop_time, previous, light["red_bot"])
                         state = alignment.state
@@ -993,11 +1019,11 @@ def main():
                 if not offline:
                     now = time.monotonic() - t_start
                 steer, speed, pulse_s = alignment.step(
-                    now, pose, green_cnt >= LIGHT_CONFIRM and red_cnt == 0,
+                    now, heading, green_cnt >= LIGHT_CONFIRM and red_cnt == 0,
                     light["red_bot"] if red_cnt else -1.0)
                 state = alignment.state
                 if state == "ALIGN_DONE":
-                    print(f"[{now:5.2f}s] Tape alignment complete -> STOP")
+                    print(f"[{now:5.2f}s] Left tape edge aligned -> STOP")
                     state = "STOP"
                     green_cnt = 0
                 elif state == "ALIGN_ABORT":
@@ -1051,7 +1077,7 @@ def main():
                         recovery_now = now if offline else time.monotonic() - t_start
                         if recovery.start(recovery_now):
                             state = recovery.state
-                            pre_stop_pose = None
+                            pre_stop_heading = None
                             print(f"[{now:5.2f}s] line lost -> {state}")
             elif state in ("STOP", "ALIGN_ABORT"):
                 speed = 0.0
@@ -1083,8 +1109,8 @@ def main():
                           f"{proc_ms:.1f}", f"{loop_ms:.1f}",
                           line.get("edge", ""),
                           f"{line['lateral_mm']:.2f}" if line["found"] else "",
-                          f"{pose[0]:.2f}" if pose is not None else "",
-                          f"{math.degrees(pose[1]):.2f}" if pose is not None else "",
+                          "",  # Retain the old body-centre offset column for CSV readers.
+                          f"{math.degrees(heading):.2f}" if heading is not None else "",
                           "", "",  # Retain the old sonar columns for CSV readers.
                           alignment.state if alignment is not None else "",
                           alignment.tries if alignment is not None else "",
@@ -1112,11 +1138,11 @@ def main():
                       f"proc={proc_ms:4.1f}ms loop={loop_ms:5.1f}ms")
 
             if args.save_every and frame_i % args.save_every == 0:
-                vis = annotate(small, line, light, state, steer, angle, speed, path)
+                vis = annotate(small, line, light, state, steer, angle, speed, path, alignment_edge)
                 name = Path(src.name).stem if offline else f"{frame_i:05d}"
                 cv2.imwrite(str(run_dir / f"{name}.jpg"), vis)
             if args.show:
-                cv2.imshow("line_tracing", annotate(small, line, light, state, steer, angle, speed, path))
+                cv2.imshow("line_tracing", annotate(small, line, light, state, steer, angle, speed, path, alignment_edge))
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
             frame_i += 1
