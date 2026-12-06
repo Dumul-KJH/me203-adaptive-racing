@@ -35,7 +35,8 @@ class PacePlan:
     coast100_user_m: float = .0025
 
     def __post_init__(self):
-        if not (all(math.isfinite(v) and v > 0 for v in vars(self).values())
+        if not (all(math.isfinite(v) and v > 0 for k,v in vars(self).items()
+                    if k != 'side_recheck_enabled')
                 and 30 <= self.straight_pct <= 100
                 and 25 <= self.corner_pct <= min(40,self.straight_pct)
                 and self.speed30_mps < self.speed80_est_mps < self.speed100_est_mps):
