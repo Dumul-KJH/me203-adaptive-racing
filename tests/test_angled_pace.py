@@ -615,6 +615,105 @@ class TestFastPace(unittest.TestCase):
         self.assertLessEqual(cmd.motor_pwm,.30)
         self.assertFalse(self.sup.debug.exit_flow_active)
 
+    def test_v8_exit_wait_then_resumes_on_fresh_safe_pair(self):
+        self.pace=replace(self.pace,exit_flow_enabled=1,adaptive_exit_enabled=1)
+        self.sup.pace=self.pace
+        t,_=self.enter_exit_flow()
+        cmd=self.step(t+.0962,left=.22,right=.101)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertTrue(self.sup.debug.exit_flow_active)
+        self.assertEqual(self.sup.debug.pace_reason,"exit_flow_wait")
+        self.assertEqual(self.sup.debug.exit_flow_reason,"side_margin")
+        cmd=self.step(t+.1924,left=.20,right=.135)
+        self.assertGreater(cmd.motor_pwm,.30)
+        self.assertTrue(self.sup.debug.exit_flow_active)
+        self.assertEqual(self.sup.debug.pace_reason,"exit_flow_recenter")
+
+    def test_v8_exit_wait_never_uses_retained_echo_to_resume(self):
+        self.pace=replace(self.pace,exit_flow_enabled=1,adaptive_exit_enabled=1)
+        self.sup.pace=self.pace
+        t,_=self.enter_exit_flow()
+        s=state(t+.0962,left=.22,right=.101)
+        self.sup.step(s,TrackState(t+.0962),t+.0962)
+        for dt in (.032,.064):
+            cmd=self.sup.step(s,TrackState(t+.0962+dt),t+.0962+dt)
+            self.assertLessEqual(cmd.motor_pwm,.30)
+            self.assertEqual(self.sup.debug.pace_reason,"exit_flow_wait")
+
+    def test_v8_exit_front_timeout_waits_for_new_clear_echo(self):
+        self.pace=replace(self.pace,exit_flow_enabled=1,adaptive_exit_enabled=1)
+        self.sup.pace=self.pace
+        t,_=self.enter_exit_flow()
+        cmd=self.step(t+.0962,left=.20,right=.135,front=None)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertTrue(self.sup.debug.exit_flow_active)
+        cmd=self.step(t+.1924,left=.19,right=.145,front=.85)
+        self.assertGreater(cmd.motor_pwm,.30)
+
+    def test_v8_exit_new_opening_ends_retry_window(self):
+        self.pace=replace(self.pace,exit_flow_enabled=1,adaptive_exit_enabled=1)
+        self.sup.pace=self.pace
+        t,_=self.enter_exit_flow()
+        cmd=self.step(t+.0962,left=.22,right=.70)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertFalse(self.sup.debug.exit_flow_active)
+
+    def test_v8_exit_hard_stop_unchanged(self):
+        self.pace=replace(self.pace,exit_flow_enabled=1,adaptive_exit_enabled=1)
+        self.sup.pace=self.pace
+        t,_=self.enter_exit_flow()
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.0962,left=.22,right=.118,front=.08)
+
+    def enable_early_turn_v2(self):
+        self.enable_early_turn()
+        self.pace=replace(self.pace,early_turn_v2_enabled=1)
+        self.sup.pace=self.pace
+        self.inner.c=replace(self.inner.c,early_turn_v2_enabled=True)
+
+    def test_v8_c3_asynchronous_opening_and_outer_drop(self):
+        self.enable_early_turn_v2()
+        t=self.accelerate()
+        self.step(t+.032,left=.174,right=.169,front=.962)
+        a=t+.0962
+        s=SensorData(sample(a,.724),sample(t+.064,.962),sample(t+.032,.169))
+        cmd=self.sup.step(s,TrackState(a),a)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.sup.debug.early_turn_dir,0)
+        b=t+.1282
+        s=SensorData(sample(a,.724),sample(t+.064,.962),sample(b,.133))
+        cmd=self.sup.step(s,TrackState(b),b)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.sup.debug.early_turn_source,"opening_outer_trend")
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertGreater(cmd.steering_rad,.15)
+        at=t+.1924
+        s=SensorData(sample(at,None),sample(t+.16,.923),sample(b,.133))
+        self.sup.step(s,TrackState(at),at)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+
+    def test_v8_opening_alone_never_presteers(self):
+        self.enable_early_turn_v2()
+        t=self.accelerate()
+        for i in range(1,4):
+            cmd=self.step(t+i*.0962,left=.72,right=.17)
+            self.assertEqual(self.inner.debug.turn_dir,0)
+            self.assertEqual(self.sup.debug.early_turn_dir,0)
+            self.assertLessEqual(cmd.motor_pwm,.30)
+
+    def test_v8_open_start_never_presteers_without_pair_history(self):
+        self.enable_early_turn_v2()
+        for i,right in enumerate((.17,.15,.14)):
+            cmd=self.step(10+i*.0962,left=None,right=right)
+            self.assertEqual(self.inner.debug.turn_dir,0)
+            self.assertEqual(self.sup.debug.early_turn_dir,0)
+
+    def test_v8_option_dependencies(self):
+        with self.assertRaises(ValueError):
+            FastPacePlan(adaptive_exit_enabled=1)
+        with self.assertRaises(ValueError):
+            FastPacePlan(early_turn_v2_enabled=1)
+
     def test_fast_plan_limits(self):
         with self.assertRaises(ValueError):
             FastPacePlan(accel_pct_s=200.)
