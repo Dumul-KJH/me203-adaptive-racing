@@ -43,7 +43,9 @@ class NarrowEntryController(AngledController):
             d.mode="ENTRY_NARROW_PAIR"
         elif (self._right_reference is not None and 0<=now_s-l.captured_at_s<=.18 and
                 (l.status==RangeStatus.TIMEOUT or
-                 (l.status==RangeStatus.OK and .35<=l.distance_m<=1.))):
+                 (l.status==RangeStatus.OK and .30<l.distance_m<=1.))):
+            # Accept the entire wide-return interval above the paired-wall
+            # threshold; .30-.35 is neither a fault nor a topology proof.
             # Before the opening is confirmed, maintain the locally observed
             # right-wall reference, not the wider normal-track reference.
             error=2*c.offset_gain*(self._right_reference-r.distance_m)
