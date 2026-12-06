@@ -2137,6 +2137,106 @@ class PriorityRaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(self.c.tune,s_curve_path=False).validate()
 
+    def continuity_setup(self,corner=3):
+        self.exam_s_entry_setup(corner=corner)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
+                            s_curve_path=True,bend_continuity=True).validate()
+        # 172206_race1, 3.188 / 3.221 s, before the committed turn.
+        self.early_paths=(
+            ((.448275,-.095743),(.498801,.040375),(.562900,.108487),
+             (.596701,.113477),(.664395,.156077)),
+            ((.445638,.055894),(.475311,.069332),(.527683,.098396),
+             (.570332,.103409),(.625588,.163761),(.644938,.176158)))
+
+    def test_continuity_early_observed_branch_before_turn(self):
+        self.continuity_setup()
+        for _ in range(3):
+            self.tick(l=.20,r=.10)
+        self.tick(l=.20,r=.10,path=self.early_paths[0],kind="BEND",curvature=-.911)
+        self.assertIsNone(self.c.turn_at)
+        self.assertEqual(self.c.early_bend_count,1)
+        self.assertEqual(self.c.approach_weight,0.)
+        out=self.tick(l=.20,r=.10,path=self.early_paths[1],kind="BEND",curvature=.554)
+        self.assertIsNone(self.c.turn_at)
+        self.assertEqual(self.c.approach_weight,1.)
+        self.assertGreater(self.c.requested,.06)
+        self.assertLessEqual(self.c.requested,self.c.p.vehicle.max_steering_rad*.45)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_continuity_straight_and_wrong_cue_keep_pd(self):
+        self.continuity_setup()
+        for _ in range(3):
+            self.tick(l=.20,r=.10)
+        for _ in range(2):
+            self.tick(l=.20,r=.10,path=self.early_paths[1],kind="BEND",d=-1,curvature=.554)
+        self.assertEqual(self.c.approach_weight,0.)
+        self.assertEqual(self.c.early_bend_count,0)
+        self.tick(path=self.early_paths[1],kind="STRAIGHT")
+        self.assertEqual(self.c.approach_weight,0.)
+        self.assertIsNone(self.c.turn_at)
+
+    def test_continuity_early_branch_vetoed_by_clearance(self):
+        self.continuity_setup()
+        for _ in range(3):
+            self.tick(l=.10,r=.20)
+        for path in self.early_paths:
+            self.tick(l=.10,r=.20,path=path,kind="BEND",curvature=.554)
+        self.assertEqual(self.c.approach_weight,0.)
+        self.assertIsNone(self.c.turn_at)
+
+    def test_continuity_recorded_s_zero_fit_rejected(self):
+        from racing.field.s_curve import SPlanner
+        self.integrated_s_setup()
+        self.c.tune=replace(self.c.tune,bend_continuity=True).validate()
+        # 172206_race1, 8.865 -> 8.898 s: witnessed strong left bend
+        # followed by a mixed, short and poorly ordered centerline.
+        strong=((.359446,.001135),(.381744,.122672),
+                (.399138,.246230),(.417669,.292546))
+        weak=((.315924,-.082608),(.345282,.098503),
+              (.363268,.023651),(.376963,.260400))
+        out=self.tick(l=.26,r=.12,path=strong,kind="BEND",curvature=2.239)
+        self.assertGreater(self.c.s_plan.steering,.20)
+        before=self.c.s_plan_stamp
+        self.c.s_left_seen=True
+        out=self.tick(l=.26,r=.12,path=weak,kind="BEND",curvature=2.481)
+        self.assertTrue(self.c.s_continuity_rejected)
+        self.assertGreater(self.c.requested,.10)
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertIn(self.c.debug.mode,("PRIORITY_S_CURVE","PRIORITY_S_PATH_HOLD"))
+        self.assertGreaterEqual(self.c.s_plan_stamp,before)
+
+    def test_continuity_keeps_real_s_reversal_and_exit(self):
+        self.integrated_s_setup()
+        self.c.tune=replace(self.c.tune,bend_continuity=True).validate()
+        for _ in range(3):
+            self.tick(path=self.s_left,kind="BEND",d=1,curvature=1.5)
+        self.assertTrue(self.c.s_left_seen)
+        for _ in range(3):
+            out=self.tick(path=self.s_right,kind="BEND",d=-1,curvature=-1.5)
+            self.assertLess(self.c.requested,-.08)
+            self.assertGreater(out.motor_pwm,0.)
+        self.assertTrue(self.c.s_right_seen)
+        self.tick(path=self.s_straight,kind="STRAIGHT",curvature=0.,heading=0.,bilateral=True)
+        self.assertEqual(self.c.corner,6)
+
+    def test_continuity_does_not_override_hard_stop(self):
+        self.continuity_setup()
+        for _ in range(2):
+            out=self.tick(l=.20,r=.10,f=.10,path=self.early_paths[1],kind="BEND",curvature=2.)
+            self.assertEqual(out.motor_pwm,0.)
+        self.integrated_s_setup()
+        self.c.tune=replace(self.c.tune,bend_continuity=True).validate()
+        self.tick(path=self.s_left,kind="BEND",d=1,curvature=2.)
+        out=self.tick(l=.15,r=.025,path=self.s_left,kind="BEND",d=1,curvature=2.)
+        self.assertEqual(out.motor_pwm,0.)
+
+    def test_continuity_flag_conflicts(self):
+        self.continuity_setup()
+        self.assertFalse(Tuning().bend_continuity)
+        for changes in (dict(unified_path=True),dict(approach_preview=True),dict(s_curve_path=False)):
+            with self.assertRaises(ValueError):
+                replace(self.c.tune,**changes).validate()
+
     def approach_preview_setup(self,corner=3,enabled=True):
         self.exam_s_entry_setup(corner=corner)
         self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
