@@ -1,0 +1,17 @@
+name: Field trial contract
+on:
+  push:
+    branches: [feat/segment-raceline-shadow]
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+      - run: python -m unittest discover -s tests -p 'test_segment_trial.py' -v
+      - run: python -m racing.field.segment_trial --help
