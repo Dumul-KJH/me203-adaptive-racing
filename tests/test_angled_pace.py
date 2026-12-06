@@ -358,6 +358,83 @@ class TestFastPace(unittest.TestCase):
         self.step(t+.0962,right=.133)
         self.assertEqual(self.sup.debug.corner_preview_side,"")
 
+    def test_phased_corner_cap_is_opt_in_and_bounded(self):
+        self.assertEqual(FastPacePlan(straight_pct=80,corner_pct=60).corner_pct,60)
+        with self.assertRaises(ValueError):
+            PacePlan(straight_pct=80,corner_pct=50)
+        with self.assertRaises(ValueError):
+            FastPacePlan(straight_pct=80,corner_pct=65)
+
+    def enter_phased_corner(self):
+        self.pace=replace(self.pace,corner_pct=60)
+        self.sup.pace=self.pace
+        self.step(10.,left=.70,right=.12)
+        cmd=self.step(10.0962,left=.70,right=.12)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertLessEqual(cmd.motor_pwm,.40)
+        return 10.0962
+
+    def test_phased_corner_waits_then_reaches_cap(self):
+        at=self.enter_phased_corner()
+        for i in range(1,4):
+            cmd=self.step(at+i*.0962,left=.70,right=.20)
+            self.assertLessEqual(cmd.motor_pwm,.40)
+        for i in range(4,8):
+            cmd=self.step(at+i*.0962,left=.70,right=.20)
+        self.assertAlmostEqual(cmd.motor_pwm,.60)
+        self.assertEqual(self.sup.debug.corner_phase,"corner_arc")
+        self.assertGreaterEqual(self.sup.debug.corner_clear_samples,2)
+        self.assertAlmostEqual(self.sup.debug.corner_outer_pred_m,.20)
+
+    def test_phased_corner_falling_outer_echo_immediately_removes_boost(self):
+        at=self.enter_phased_corner()
+        for i in range(1,8):
+            cmd=self.step(at+i*.0962,left=.70,right=.20)
+        self.assertAlmostEqual(cmd.motor_pwm,.60)
+        cmd=self.step(at+8*.0962,left=.70,right=.12)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertLess(self.sup.debug.corner_outer_pred_m,.105)
+        self.assertEqual(self.sup.debug.corner_clear_samples,0)
+
+    def test_phased_corner_retained_samples_do_not_confirm(self):
+        at=self.enter_phased_corner()
+        for i in range(1,4):
+            self.step(at+i*.0962,left=.70,right=.20)
+        t=at+3*.0962
+        s=state(t,left=.70,right=.20)
+        for dt in (.032,.064,.096):
+            cmd=self.sup.step(s,TrackState(t+dt),t+dt)
+            self.assertLessEqual(cmd.motor_pwm,.40)
+        self.assertLess(self.sup.debug.corner_clear_samples,2)
+
+    def test_phased_corner_recent_high_duty_keeps_entry_low(self):
+        self.pace=replace(self.pace,corner_pct=60)
+        self.sup.pace=self.pace
+        t=self.accelerate()
+        self.step(t+.0962,left=.70,right=.12)
+        cmd=self.step(t+.1924,left=.70,right=.20)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertEqual(self.sup.debug.corner_phase,"corner_entry")
+        self.assertAlmostEqual(self.sup.sp.front_stop_m,self.pace.budget(80)[1])
+
+    def test_phased_corner_front_timeout_or_near_side_cuts_boost(self):
+        at=self.enter_phased_corner()
+        for i in range(1,8):
+            cmd=self.step(at+i*.0962,left=.70,right=.20)
+        self.assertAlmostEqual(cmd.motor_pwm,.60)
+        cmd=self.step(at+8*.0962,left=.70,right=.20,front=None)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertEqual(self.sup.debug.corner_clear_samples,0)
+        cmd=self.step(at+9*.0962,left=.70,right=.065)
+        self.assertLessEqual(cmd.motor_pwm,.25)
+
+    def test_phased_corner_close_front_remains_terminal(self):
+        at=self.enter_phased_corner()
+        for i in range(1,8):
+            self.step(at+i*.0962,left=.70,right=.20)
+        with self.assertRaises(SupervisorStop):
+            self.step(at+8*.0962,left=.70,right=.20,front=.08)
+
     def test_fast_plan_limits(self):
         with self.assertRaises(ValueError):
             FastPacePlan(accel_pct_s=200.)
