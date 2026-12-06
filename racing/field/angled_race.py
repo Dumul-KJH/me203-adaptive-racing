@@ -70,6 +70,8 @@ class AngledCalibration:
     open_arc_min_fraction: float = .88
     # General bend widening is opt-in for the fast pacing experiment.
     general_arc_relax_fraction: float = 0.
+    # V6 opt-in: bounded steering preparation, not a new turn latch.
+    early_turn_enabled: bool = False
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -149,6 +151,19 @@ class AngledController:
         self._last_now = None
         self._steer = 0.
         self._evidence = 0
+        self._lead_reset()
+
+    def _lead_reset(self):
+        self._lead_samples={"left":None,"right":None}
+        self._lead_previous={"left":None,"right":None}
+        self._lead_center_stamps=None
+        self._lead_center_count=0
+        self._lead_center_at=-math.inf
+        self._lead_pair_stamps=None
+        self._lead_dir=0
+        self._lead_until=-math.inf
+        self._lead_active=0
+        self._lead_source=""
 
     def _reset_turn(self):
         self._turn_dir = 0
@@ -225,6 +240,7 @@ class AngledController:
         self._front_near_count = 0
         self._front_clear_count = 0
         self._last_near_front_at = None
+        self._lead_reset()
         return ControlCommand(0., 0.)
 
     def _observe_open_arc(self, outer_sample, opening, now_s):
@@ -250,6 +266,110 @@ class AngledController:
             return ControlCommand(0.,self._steer)
         return self._stop("ANGLED_TURN_EVIDENCE_LOST")
 
+    def _early_turn(self,sensors,now,l,r,front):
+        """V6: distinguish coherent corner approach from a lone missing echo.
+        Only prepare after a recent stable two-wall corridor. A preview is
+        short-lived, low-duty and cannot establish a turn by itself.
+        """
+        c=self.c
+        self._lead_active=0
+        self._lead_source=""
+        if not c.early_turn_enabled:
+            return 0,0.
+        if self._turn_dir:
+            # No anticipation during S handoff or an established turn.
+            self._lead_reset()
+            return 0,0.
+        for name in ("left","right"):
+            sample=getattr(sensors,name)
+            last=self._lead_samples[name]
+            if last is None or sample.captured_at_s>last.captured_at_s:
+                self._lead_previous[name]=last
+                self._lead_samples[name]=sample
+            elif sample.captured_at_s<last.captured_at_s:
+                self._lead_reset()
+                return 0,0.
+        f=sensors.front
+        if not (f.fresh(now,c.max_age_s) and front is not None
+                and .55<front<=c.range_m):
+            self._lead_dir=0
+            self._lead_until=-math.inf
+            self._lead_center_count=0
+            self._lead_center_at=-math.inf
+            self._lead_center_stamps=None
+            return 0,0.
+        pair=(l is not None and r is not None and l>.10 and r>.10
+              and abs(sensors.left.captured_at_s-sensors.right.captured_at_s)<=.10)
+        if pair:
+            stamps=(sensors.left.captured_at_s,sensors.right.captured_at_s)
+            centered=(abs(l-c.left_ref_m)<=.025 and abs(r-c.right_ref_m)<=.025)
+            if centered:
+                if self._lead_center_stamps is None or all(
+                        a>b for a,b in zip(stamps,self._lead_center_stamps)):
+                    self._lead_center_count+=1
+                    self._lead_center_stamps=stamps
+                    if self._lead_center_count>=2:
+                        self._lead_center_at=now
+                self._lead_dir=0
+                self._lead_until=-math.inf
+                return 0,0.
+            else:
+                self._lead_center_count=0
+                self._lead_center_stamps=None
+            # Both current echoes must be new relative to their own last
+            # distinct observations. They need not arrive on the same tick.
+            if now-self._lead_center_at<=.35:
+                for direction,inside,outside,ir,orr in (
+                        (1,"left","right",c.left_ref_m,c.right_ref_m),
+                        (-1,"right","left",c.right_ref_m,c.left_ref_m)):
+                    a,b=getattr(sensors,inside),getattr(sensors,outside)
+                    pa,pb=self._lead_previous[inside],self._lead_previous[outside]
+                    if not (pa is not None and pb is not None
+                            and pa.status==RangeStatus.OK and pb.status==RangeStatus.OK
+                            and .04<=a.captured_at_s-pa.captured_at_s<=.15
+                            and .04<=b.captured_at_s-pb.captured_at_s<=.15
+                            and abs(pa.distance_m-ir)<=.035
+                            and abs(pb.distance_m-orr)<=.035):
+                        continue
+                    if (a.distance_m>=ir+.025 and b.distance_m<=orr-.020
+                            and a.distance_m-pa.distance_m>=.025
+                            and pb.distance_m-b.distance_m>=.018):
+                        if stamps!=self._lead_pair_stamps:
+                            self._lead_pair_stamps=stamps
+                            self._lead_dir=direction
+                            self._lead_until=now+.18
+                        break
+            if (self._lead_dir and now<self._lead_until
+                    and now-self._lead_center_at<=.35):
+                inside=l if self._lead_dir==1 else r
+                outside=r if self._lead_dir==1 else l
+                ir=c.left_ref_m if self._lead_dir==1 else c.right_ref_m
+                orr=c.right_ref_m if self._lead_dir==1 else c.left_ref_m
+                if inside>=ir+.025 and .10<outside<=orr-.020:
+                    self._lead_active=self._lead_dir
+                    self._lead_source="paired_trend"
+                    return self._lead_dir,.55
+        elif self._lead_dir and now<self._lead_until:
+            # A first wide/timeout echo is only supporting evidence after
+            # the paired trend, never an independent start or S cue.
+            inside=sensors.left if self._lead_dir==1 else sensors.right
+            outside=sensors.right if self._lead_dir==1 else sensors.left
+            inside_before=self._lead_previous["left" if self._lead_dir==1 else "right"]
+            outer= r if self._lead_dir==1 else l
+            if (inside_before is not None and inside_before.status==RangeStatus.OK
+                    and inside.captured_at_s>inside_before.captured_at_s
+                    and 0<=now-inside.captured_at_s<=c.max_age_s
+                    and (inside.status==RangeStatus.TIMEOUT or
+                         (inside.status==RangeStatus.OK and c.wall_max_m<inside.distance_m<=c.range_m))
+                    and outer is not None and .09<outer<=.18
+                    and outside.fresh(now,c.max_age_s)):
+                self._lead_active=self._lead_dir
+                self._lead_source="opening_after_trend"
+                return self._lead_dir,.80
+        self._lead_dir=0
+        self._lead_until=-math.inf
+        return 0,0.
+
     def step(self, sensors, track, now_s):
         c, t = self.c, self.t
         limit = self.p.vehicle.max_steering_rad
@@ -257,6 +377,8 @@ class AngledController:
         self._last_now = now_s
         self.debug = StepDebug()
         self._evidence = 0
+        self._lead_active=0
+        self._lead_source=""
         l, lo = self._side("left", sensors.left, now_s)
         r, ro = self._side("right", sensors.right, now_s)
         f = sensors.front
@@ -360,6 +482,7 @@ class AngledController:
                 self._front_near_count >= 2 and recent_near and
                 now_s-self._last_near_front_at <= c.max_age_s):
             self._front_left_assist = True
+        lead,lead_fraction=self._early_turn(sensors,now_s,l,r,front)
         turn = 0
         if self._front_left_assist:
             turn = 1
@@ -367,6 +490,10 @@ class AngledController:
             turn = 1
         elif ro and l is not None and (front_near or l <= c.right_outer_near_m):
             turn = -1
+        elif lead==1 and lo and r is not None and r<=.170:
+            turn=1
+        elif lead==-1 and ro and l is not None and l<=.180:
+            turn=-1
         elif front_near and l is not None and r is not None:
             if l-r >= c.corner_diff_m and r <= .145 and l >= .19:
                 turn = 1
@@ -444,6 +571,7 @@ class AngledController:
             else:
                 return self._pause_turn(now_s)
         if old and not active:
+            self._lead_reset()
             # Do not carry a corner/single-wall derivative across the exit.
             self._pd_mode = None
             goal = self._pd(mode,error,stamps)
@@ -496,6 +624,9 @@ class AngledController:
                 goal = turn*corner_fraction*limit
             mode = "ANGLED_CORNER"
             d.turn_dir, d.turn_source = turn, "ultrasonic"
+        if not turn and lead:
+            # Preview never relaxes the normal safety/avoidance limits.
+            goal=lead*max(lead*goal,lead_fraction*limit)
         if l is not None and l < c.near_m:
             if r is not None and r < c.near_m:
                 return self._stop("ANGLED_BOTH_NEAR")
@@ -513,7 +644,7 @@ class AngledController:
         self._steer = clamp(goal,self._steer-t.rate_rad_s*dt,self._steer+t.rate_rad_s*dt)
         self._steer = clamp(self._steer,-limit,limit)
         risk = clamp(abs(self._steer)/limit,0.,1.)
-        if turn or d.near_wall or front_near:
+        if turn or lead or d.near_wall or front_near:
             risk = 1.
         if mode != "ANGLED_PAIR":
             risk = max(.5,risk)
@@ -658,7 +789,8 @@ def run_once(data,tuning,battery,seconds,dry,label,pace=None):
     if pace is not None:
         from racing.field.angled_pace import PacedSupervisor, FastPacePlan
         if isinstance(pace,FastPacePlan):
-            calibration = replace(calibration,general_arc_relax_fraction=pace.arc_relax_fraction)
+            calibration = replace(calibration,general_arc_relax_fraction=pace.arc_relax_fraction,
+                                  early_turn_enabled=bool(pace.early_turn_enabled))
         hwparams = replace(hwparams,max_duty=pace.straight_pct)
         supervisor_class = PacedSupervisor
     else:
