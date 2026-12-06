@@ -46,6 +46,8 @@ class AngledCalibration:
     left_front_prepare_m: float = .65
     left_front_hold_s: float = .30
     turn_loss_hold_s: float = .18
+    # Allow several pings to recover, but do not drive blindly beyond hold.
+    turn_reacquire_s: float = .45
     turn_max_s: float = 5.
     turn_exit_band_m: float = .025
     turn_exit_samples: int = 2
@@ -200,6 +202,15 @@ class AngledController:
         self._last_near_front_at = None
         return ControlCommand(0., 0.)
 
+    def _pause_turn(self, now_s):
+        if (self._turn_dir and self._turn_seen is not None and
+                now_s-self._turn_seen <= self.c.turn_reacquire_s and
+                now_s-self._turn_started <= self.c.turn_max_s):
+            self.debug.mode = "ANGLED_TURN_PAUSE"
+            self.debug.turn_dir = self._turn_dir
+            return ControlCommand(0.,self._steer)
+        return self._stop("ANGLED_TURN_EVIDENCE_LOST")
+
     def step(self, sensors, track, now_s):
         c, t = self.c, self.t
         limit = self.p.vehicle.max_steering_rad
@@ -247,13 +258,8 @@ class AngledController:
                 (r is not None and r <= right_contact)):
             return self._stop("ANGLED_SIDE_STOP")
         if l is None and r is None:
-            if (self._turn_dir and self._turn_seen is not None and
-                    now_s-self._turn_seen <= c.turn_loss_hold_s):
-                # Stop drive on missing walls, but don't snap the servo to
-                # center or discard the turn on one invalid echo.
-                d.mode = "ANGLED_TURN_PAUSE"
-                d.turn_dir = self._turn_dir
-                return ControlCommand(0.,self._steer)
+            if self._turn_dir:
+                return self._pause_turn(now_s)
             return self._stop("ANGLED_NO_WALL")
 
         if l is not None and r is not None:
@@ -350,10 +356,11 @@ class AngledController:
                   now_s-self._turn_seen <= c.turn_loss_hold_s):
                 # One fresh wall remains during a brief cue loss or S handoff.
                 # Taper steering while awaiting new evidence; both unknown
-                # walls already stop above. Expiry ends the trial.
+                # walls already stop above. After the short moving hold,
+                # allow bounded zero-drive reacquisition instead of ending.
                 exit_pending = True
             else:
-                return self._stop("ANGLED_TURN_EVIDENCE_LOST")
+                return self._pause_turn(now_s)
         if old and not active:
             # Do not carry a corner/single-wall derivative across the exit.
             self._pd_mode = None
@@ -516,7 +523,20 @@ def run_once(data,tuning,battery,seconds,dry,label):
         sonar = RecordingSonar(hw.sonar,rec)
         inner = AngledController(p,tuning=tuning)
         cls = recording_controller_class(AngledSupervisor,rec,"angled",hw.clock)
-        controller = cls(inner,sp)
+        class StopRecordingController(cls):
+            def step(self,sensors,track,now_s):
+                try:
+                    return super().step(sensors,track,now_s)
+                except SupervisorStop as exc:
+                    from racing.field.hooks import sensor_columns
+                    detail = sensor_columns(sensors)
+                    detail.update(reason=exc.reason,now_s=now_s,
+                                  last_steering_rad=inner._steer,
+                                  supervisor=asdict(self.debug))
+                    rec.event("angled_terminal_stop",detail)
+                    print("STOP detail:",json.dumps(detail,default=str),flush=True)
+                    raise
+        controller = StopRecordingController(inner,sp)
         adapter = CommandAdapter(smap,hwparams,rec,True)
         with patched(rc,to_car_command=adapter):
             rc.race(car,dry,sonar,controller,hwparams,seconds,clock=hw.clock,
