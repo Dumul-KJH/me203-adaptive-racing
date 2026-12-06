@@ -68,6 +68,8 @@ class AngledCalibration:
     open_arc_clear_front_m: float = .70
     open_arc_relax_outer_m: float = .26
     open_arc_min_fraction: float = .88
+    # General bend widening is opt-in for the fast pacing experiment.
+    general_arc_relax_fraction: float = 0.
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -477,6 +479,18 @@ class AngledController:
                     blend = clamp((outer-c.open_exit_receded_m)/
                                   (c.open_arc_relax_outer_m-c.open_exit_receded_m),0.,1.)
                     corner_fraction -= blend*(corner_fraction-c.open_arc_min_fraction)
+                # For the fast trial, ease ordinary bend lock only on a
+                # clear, established arc with ample outer range. Never
+                # relax near the outer wall or while exit is ambiguous.
+                if (c.general_arc_relax_fraction > 0 and d.opening_side == turn
+                        and outer is not None and outer > .20
+                        and now_s-self._turn_started >= .35
+                        and f.fresh(now_s,c.max_age_s) and front is not None
+                        and front > c.open_arc_clear_front_m and self._front_clear_count >= 2
+                        and gap is not None and gap > c.corner_full_lock_gap_m):
+                    blend = clamp((outer-.20)/.06,0.,1.)
+                    corner_fraction = min(corner_fraction,
+                        self._turn_fraction*(1.-c.general_arc_relax_fraction*blend))
                 if gap is not None and gap <= c.corner_full_lock_gap_m:
                     corner_fraction = 1.
                 goal = turn*corner_fraction*limit
@@ -640,8 +654,11 @@ def run_once(data,tuning,battery,seconds,dry,label,pace=None):
     from racing.fusion import run_course as rc
 
     p,hwparams,sp,smap = resolve_m1(data,tuning)
+    calibration = AngledCalibration()
     if pace is not None:
-        from racing.field.angled_pace import PacedSupervisor
+        from racing.field.angled_pace import PacedSupervisor, FastPacePlan
+        if isinstance(pace,FastPacePlan):
+            calibration = replace(calibration,general_arc_relax_fraction=pace.arc_relax_fraction)
         hwparams = replace(hwparams,max_duty=pace.straight_pct)
         supervisor_class = PacedSupervisor
     else:
@@ -655,7 +672,7 @@ def run_once(data,tuning,battery,seconds,dry,label,pace=None):
                            camera=False,max_range_m=1.,motor=True,hw=hwparams)
         rec = RunRecorder(folder,metadata={
             "tool":"angled_race","dry":dry,"battery_v":battery,"camera":False,
-            "calibration":asdict(AngledCalibration()),"tuning":asdict(tuning),
+            "calibration":asdict(calibration),"tuning":asdict(tuning),
             "supervisor":asdict(sp),"steering_map":smap.describe(),
             "legacy_measurements_read_only":data,
             "speed_bound_provisional":True,
@@ -664,7 +681,7 @@ def run_once(data,tuning,battery,seconds,dry,label,pace=None):
         rec.event("race_start",{"dry":dry,"max_run_s":seconds})
         car = RecordingCarProxy(hw.car,rec,servo_duty_fn(False))
         sonar = RecordingSonar(hw.sonar,rec)
-        inner = AngledController(p,tuning=tuning)
+        inner = AngledController(p,calibration=calibration,tuning=tuning)
         cls = recording_controller_class(supervisor_class,rec,"angled",hw.clock)
         class StopRecordingController(cls):
             def step(self,sensors,track,now_s):
