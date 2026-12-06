@@ -392,3 +392,58 @@ class RuntimeTests(unittest.TestCase):
         # Do not relax true front or side contact checks.
         out=x.step(echo(1.8,l=.306,r=.172,f=.07),1.8,50.)
         self.assertEqual(out.guarded.motor_pwm,0.)
+
+    def test_a_fast_03_front_range_no_artificial_eighty_cm_gate(self):
+        z=echo(1.,l=.18157751149442447,r=.19828589901999294,f=.9396755970121831)
+        prior,reason=straight_prior(self.model,z,1.)
+        self.assertNotEqual(reason,"not_clear_paired_corridor")
+        self.assertIn(reason,("provisional_candidate","map_mismatch"))
+        # Map agreement remains independently required.
+        fake=SimpleNamespace(table=SimpleNamespace(bounds={"6:after":(0.,.78)},
+                    expected=lambda states,j:np.full(len(states),(.1815775,.9396756,.1982859)[j])))
+        prior,reason=straight_prior(fake,z,1.)
+        self.assertIsNotNone(prior,reason)
+
+    def test_a_fast_03_right_wide_after_open_uses_left_wall(self):
+        from racing.interfaces import TrackState
+        c=NarrowEntryController(FusionParams())
+        c.open_confirmed=True
+        z=SensorData(RangeSample(1.929,RangeStatus.OK,.15544965799131205),
+                     RangeSample(1.961,RangeStatus.OK,.8379013229873635),
+                     RangeSample(1.993,RangeStatus.OK,.7428345854978033))
+        cmd=c.step(z,TrackState(2.),2.)
+        self.assertEqual(c.debug.mode,"ENTRY_RETURN_LEFT")
+        self.assertGreater(cmd.motor_pwm,0.)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertLess(cmd.steering_rad,0.)
+        c.reset()
+        self.assertEqual(c.step(z,TrackState(2.),2.).motor_pwm,0.)
+        c.open_confirmed=True
+        self.assertEqual(c.step(echo(2.1,l=.015,r=.74,f=.84),TrackState(2.1),2.1).motor_pwm,0.)
+
+    def test_field_filter_starts_before_third_pair_without_forced_registration(self):
+        pace=FastPacePlan(straight_pct=80,corner_pct=50)
+        x=EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params(),
+                            entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace)
+        x.step(echo(1.),1.)
+        x.step(echo(1.1),1.1)
+        x.step(echo(1.2,l=None),1.2,30.)
+        x.step(echo(1.3,l=None),1.3,30.)
+        # Select a geometrically consistent actual model snapshot.
+        a,b=self.model.table.bounds["6:after"]
+        for progress in np.linspace(a+.05,b-.1,30):
+            q=np.asarray([[progress,0.,0.,1.]])
+            z=[self.model.table.expected(q,j)[0] for j in range(3)]
+            if not all(np.isfinite(z)):
+                continue
+            sample=echo(1.4,l=float(z[0]),r=float(z[2]),f=float(z[1]))
+            prior,_=straight_prior(self.model,sample,1.4)
+            if prior is not None:
+                break
+        else:
+            self.fail("no paired map snapshot")
+        out=x.step(sample,1.4,30.)
+        self.assertEqual(out.state,"ENTRY_OPEN",out.reason)
+        self.assertIsNotNone(x.filter,out.reason)
+        self.assertEqual(out.reason,"provisional_pose_initialized")
+        self.assertFalse(x.entry.result().anchor_candidate)
