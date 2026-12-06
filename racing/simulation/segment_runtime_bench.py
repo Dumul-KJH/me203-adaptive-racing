@@ -66,6 +66,7 @@ def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
     pos,h=model.pose(np.array([[true_s,offset,heading,1.]]))
     pos=pos[0];h=float(h[0]);v=speed(duty)*scale
     initial_s=true_s;min_gap=math.inf;handoff=None;errors=[];why="time_limit";status="timeout"
+    terminal_snapshot=None; peak_tracking=0.; speed_sum=0.; motion_ticks=0
     for i in range(int(max_seconds/dt)):
         j=i%3;now+=dt
         mx,my,mh=MOUNTS[j]
@@ -84,13 +85,25 @@ def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
             report=controller.filter.report([])
             if report is not None:errors.append(float(np.linalg.norm(report[2]-pos)))
         if out.state=="STOP":
-            status="runtime_stop";why=out.reason;break
+            status="runtime_stop";why=out.reason
+            report=controller.filter.report([]) if controller.filter is not None else None
+            terminal_snapshot=dict(true_s_m=float(true_s%model.total),
+                previous_pwm_pct=duty,actual_speed_mps=v,mapped_steering_rad=steer,
+                proposed_pwm_pct=100*out.proposal.motor_pwm,
+                proposed_steering_rad=out.proposal.steering_rad,
+                posterior_mean=report[0].tolist() if report is not None else None,
+                posterior_std=report[1].tolist() if report is not None else None,
+                echoes={n:dict(status=q.status.value,distance_m=q.distance_m,
+                               age_s=now-q.captured_at_s) for n,q in latest.items()})
+            break
         duty=100*out.guarded.motor_pwm
         if handoff is None:peak_entry=max(peak_entry,duty)
+        else:peak_tracking=max(peak_tracking,duty)
         goal=out.guarded.steering_rad
         steer+=float(np.clip(goal-steer,-6*dt,6*dt))
         target=speed(duty)*scale
         v+=float(np.clip(target-v,-3*dt,2*dt))
+        speed_sum+=v;motion_ticks+=1
         dh=v*math.tan(steer)/.18*dt
         pos+=v*dt*np.array([math.cos(h+dh/2),math.sin(h+dh/2)])
         h+=dh
@@ -103,7 +116,9 @@ def benchmark(model,ref,seed=7,start_s=.02,offset=0.,heading=0.,scale=1.,
             status="complete";why="three_model_laps";break
     return dict(status=status,reason=why,seed=seed,start_s=start_s,offset=offset,heading=heading,
                 scale=scale,drop=drop,entry_cap=entry_cap,straight_cap=straight_cap,corner_cap=corner_cap,
-                peak_entry_pct=peak_entry,narrow_prefix=narrow_prefix,map_timeout=map_timeout,reason_counts=dict(reasons),synthetic_prefix_s=21*dt,transitions=transitions,counts=dict(counts),
+                peak_entry_pct=peak_entry,peak_tracking_pct=peak_tracking,
+                mean_plant_speed_mps=speed_sum/max(1,motion_ticks),terminal_snapshot=terminal_snapshot,
+                narrow_prefix=narrow_prefix,map_timeout=map_timeout,reason_counts=dict(reasons),synthetic_prefix_s=21*dt,transitions=transitions,counts=dict(counts),
                 handoff_s=handoff,time_s=round((i+1)*dt,3),
                 synthetic_elapsed_s=round((i+22)*dt,3),distance_m=round(true_s-initial_s,4),
                 laps=(true_s-initial_s)/model.total,minimum_sampled_gap_m=min_gap if math.isfinite(min_gap) else None,
