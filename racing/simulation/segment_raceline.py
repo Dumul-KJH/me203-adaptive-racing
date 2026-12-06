@@ -194,6 +194,7 @@ def read_archive(path):
         if c["phase"]!=a["phase"] or abs(float(c["t"])-float(a["t"]))>.05:
             raise ValueError("control/command timestamp mismatch")
         c["duty_applied"]=float(a["duty_applied"])
+        c["wheel_expected_rad"]=float(a["wheel_expected_rad"])
         c["debug"]=json.loads(c["detail"])
     return controls
 
