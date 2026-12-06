@@ -38,6 +38,10 @@ class AngledCalibration:
     contact_m: float = .055
     front_turn_m: float = .52
     outer_near_m: float = .125
+    # Right-turn-only C5 correction: confirmed right opening plus earlier
+    # outer-wall approach. Preserve the validated left-turn thresholds.
+    right_outer_near_m: float = .160
+    right_full_lock_m: float = .140
     corner_diff_m: float = .085
 
 
@@ -199,7 +203,7 @@ class AngledController:
         turn = 0
         if lo and r is not None and (front_near or r <= c.outer_near_m):
             turn = 1
-        elif ro and l is not None and (front_near or l <= c.outer_near_m):
+        elif ro and l is not None and (front_near or l <= c.right_outer_near_m):
             turn = -1
         elif front_near and l is not None and r is not None:
             if l-r >= c.corner_diff_m and r <= .145 and l >= .19:
@@ -209,7 +213,12 @@ class AngledController:
         if turn:
             self._evidence = turn
             # No time-based lock: release as soon as local evidence disappears.
-            goal = turn*max(turn*goal, .92*limit)
+            fraction = .92
+            if turn == -1 and ro and l is not None and l <= c.right_full_lock_m:
+                # CommandAdapter maps the common limit to measured full
+                # lock on the requested side. Contact stop remains intact.
+                fraction = 1.
+            goal = turn*max(turn*goal, fraction*limit)
             mode = "ANGLED_CORNER"
             d.turn_dir, d.turn_source = turn, "ultrasonic"
         if l is not None and l < c.near_m:
