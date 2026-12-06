@@ -270,6 +270,7 @@ CENTER_RIGHT_BACK_LINE_CONFIRM = 3  # consecutive usable frames needed to end th
 CENTER_TAPE_CONFIRM = 3
 CENTER_TAPE_CHECK_S = 0.18        # time to confirm the tape after settling
 CENTER_TAPE_START_POSE_AGE_S = 0.50
+CENTER_TAPE_APPROACH_LOOKBACK_S = 0.25  # how far before the stop to look for a usable pose
 CENTER_FWD_REACQUIRE_S = 0.14      # maximum time since the tape was last seen
 CENTER_FWD_REACQUIRE_STEER = 0.22
 CENTER_FWD_REACQUIRE_MIN_CM = 7.0  # clearance on the side the car is turning toward
@@ -904,7 +905,7 @@ class FinishAlignment:
         self.last_end = None             # line end (cm) when the line was last seen in CENTER_FWD
         self.creep_s = None              # blind creep time left after losing the line sideways
         self.fwd_line_hint = None        # last tape timestamp and body offset in CENTER_FWD
-        self.tape_pose = self.last_tape_pose = None
+        self.tape_pose = self.tape_reverse_pose = None
         self.tape_aligned_frames = 0
         self.tape_reverse_steer = 0.0
         self.psi = 0.0                   # last camera heading (rad)
@@ -986,7 +987,12 @@ class FinishAlignment:
         look_back = self.view.near + self.args.lens_to_body_center_cm
         offset = line["lateral_cm"] - math.tan(heading) * look_back
         self.tape_pose = (offset, heading)
-        self.last_tape_pose = (now, offset, heading)
+        # The short strip at the light can flip the heading and the projected
+        # offset. Use a longer view before the stop or after the car settles.
+        if ((end is None or end >= CENTER_PSI_MIN_END_CM)
+                and (self.state == "FOLLOW" or (
+                    self.state == "CENTER_TAPE_CHECK" and now - self.since >= CENTER_PAUSE_S))):
+            self.tape_reverse_pose = (now, offset, heading)
 
     def _tape_is_centered(self):
         return (self.tape_pose is not None and abs(self.tape_pose[0]) <= CENTER_TOL_CM
@@ -1016,12 +1022,18 @@ class FinishAlignment:
             return self._tape_abort(now, "body position or heading is still outside tolerance")
         if not self.has_sonar or not sides or any(sides.get(k) is None for k in ("left", "right")):
             return self._tape_abort(now, "side clearance is unavailable")
-        if self.last_tape_pose is None:
-            return self._tape_abort(now, "body position relative to the tape is unavailable")
-        measured_at, offset, heading = self.last_tape_pose
-        if (now - measured_at > CENTER_TAPE_START_POSE_AGE_S
-                or (self.tries and measured_at < self.since + CENTER_PAUSE_S)):
-            return self._tape_abort(now, "body position relative to the tape is stale")
+        if self.tape_reverse_pose is None:
+            return self._tape_abort(now, "no usable tape pose for reverse steering")
+        measured_at, offset, heading = self.tape_reverse_pose
+        from_approach = measured_at < self.since
+        if from_approach:
+            fresh = (self.tries == 0 and self.since - measured_at <= CENTER_TAPE_APPROACH_LOOKBACK_S
+                     and elapsed <= CENTER_TAPE_START_POSE_AGE_S)
+        else:
+            fresh = (measured_at >= self.since + CENTER_PAUSE_S
+                     and now - measured_at <= CENTER_TAPE_START_POSE_AGE_S)
+        if not fresh:
+            return self._tape_abort(now, "usable tape pose for reverse steering is stale")
         if abs(offset) <= CENTER_TOL_CM and abs(math.degrees(heading)) <= CENTER_HEADING_TOL_DEG:
             return self._tape_abort(now, "the camera could not confirm the centered position")
 
@@ -1031,6 +1043,10 @@ class FinishAlignment:
         else:
             steer = -CENTER_K_Y * offset
         self.tape_reverse_steer = float(np.clip(steer, -CENTER_RIGHT_BACK_STEER, CENTER_RIGHT_BACK_STEER))
+        pose_source = "approach" if from_approach else "settled"
+        print(f"[{now:5.2f}s] tape reverse using {pose_source} pose at {measured_at:.3f} s, "
+              f"body offset {offset:+.2f} cm, heading {math.degrees(heading):+.1f} deg, "
+              f"steer {self.tape_reverse_steer:+.3f}")
         self.tries += 1
         # The car has already settled. Keep just the steering pre-position time.
         self.state, self.since = "CENTER_BACK", now - CENTER_PAUSE_S
