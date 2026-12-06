@@ -1,4 +1,4 @@
-"""Motor-free first-entry evidence collection, with operator-confirmed release.
+"""Motor-free first-entry evidence collection, with simulated green release.
 
 This probe never opens a motor, servo or camera. It records the complete
 arrival-time sequence, including TIMEOUT/INVALID, and stops at a paired
@@ -26,7 +26,7 @@ def probe(sonar,clock,max_seconds=8.,ready_seconds=.65,echo=print):
         green=not released and now-begin>=ready_seconds and state.ready_pairs>=2
         released=released or green
         sensors=SensorData(*(samples[n] for n in NAMES))
-        out=state.feed(sensors,now,green=green,gate_open=released)
+        out=state.feed(sensors,now,green=green)
         rows.append(dict(now_s=now,green=green,state=asdict(out),
                          samples={n:dict(captured_at_s=s.captured_at_s,status=s.status.value,
                                           distance_m=s.distance_m) for n,s in samples.items()}))
@@ -56,8 +56,6 @@ def main(argv=None):
         _,hw,_,_=resolve_m1(corrected_copy(json.loads(args.measurements.read_text())),AngledTuning())
         kwargs["hw"]=hw
         print("Disconnect motor power. Keep the car stationary at the traffic-light start.")
-        if input("Confirm entrance gate is open and path clear; type OPEN: ").strip()!="OPEN":
-            return 1
     hw=open_hardware(args.pc_fake,dry=True,sensors=NAMES,motor=False,
                      camera=False,max_range_m=1.,**kwargs)
     try:
