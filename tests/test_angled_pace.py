@@ -204,6 +204,73 @@ class TestFastPace(unittest.TestCase):
         t=self.accelerate()
         self.assertAlmostEqual(self.step(t+.0962,front=.67).motor_pwm,.80)
 
+    def trigger_right_spike(self):
+        t=self.accelerate()
+        self.step(t+.0962,left=.7457,front=.965,right=.1494)
+        at=t+.1924
+        cmd=self.step(at,left=None,front=.8457,right=.0243)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.sup.debug.mode,"ANGLED_SIDE_RECHECK")
+        self.assertEqual(self.sup.debug.pace_reason,"side_recheck_trigger")
+        self.assertEqual(self.sup.debug.side_recheck_side,"right")
+        return at
+
+    def test_actual_right_spike_stops_then_resumes_low_after_new_echoes(self):
+        at=self.trigger_right_spike()
+        for i in range(1,4):
+            cmd=self.step(at+i*.0962,left=None,right=.1494)
+            self.assertEqual(cmd.motor_pwm,0.)
+        cmd=self.step(at+4*.0962,left=None,right=.1494)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertEqual(self.sup.debug.pace_reason,"side_recheck_clear")
+        for i in range(5,10):
+            cmd=self.step(at+i*.0962)
+            self.assertLessEqual(cmd.motor_pwm,.25)
+        self.assertEqual(self.sup._straight_count,0)
+        self.assertEqual(self.sup._side_recheck_count,1)
+
+    def test_same_retained_close_echo_does_not_count_as_confirmation(self):
+        at=self.trigger_right_spike()
+        s=state(at,left=None,front=.8457,right=.0243)
+        for dt in (.032,.064):
+            cmd=self.sup.step(s,TrackState(at+dt),at+dt)
+            self.assertEqual(cmd.motor_pwm,0.)
+            self.assertEqual(self.sup.debug.side_recheck_clear,0)
+
+    def test_second_distinct_contact_ends_trial(self):
+        at=self.trigger_right_spike()
+        with self.assertRaises(SupervisorStop):
+            self.step(at+.0962,left=None,right=.025)
+
+    def test_persistent_gradual_close_is_not_recoverable(self):
+        t=self.accelerate()
+        self.step(t+.0962,left=.70,right=.07)
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.1924,left=None,right=.0243)
+
+    def test_recheck_never_restarts_without_clear_front(self):
+        at=self.trigger_right_spike()
+        for i in range(1,5):
+            cmd=self.step(at+i*.0962,left=None,right=.1494,front=None)
+            self.assertEqual(cmd.motor_pwm,0.)
+        with self.assertRaises(SupervisorStop):
+            self.step(at+5*.0962,left=None,right=.1494,front=.08)
+
+    def test_recovery_limit_and_disable(self):
+        self.pace=replace(self.pace,side_recheck_enabled=0)
+        self.sup.pace=self.pace
+        t=self.accelerate()
+        self.step(t+.0962,left=.7457,right=.1494)
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.1924,left=None,right=.0243)
+
+    def test_no_more_than_two_rechecks(self):
+        t=self.accelerate()
+        self.sup._side_recheck_count=2
+        self.step(t+.0962,left=.7457,right=.1494)
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.1924,left=None,right=.0243)
+
     def test_fast_plan_limits(self):
         with self.assertRaises(ValueError):
             FastPacePlan(accel_pct_s=200.)
