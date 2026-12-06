@@ -85,6 +85,7 @@ class Tuning:
     s_curve_path: bool = False  # measured-profile rolling C4+C5 planner
     approach_preview: bool = False  # opt-in bounded pre-turn camera steering
     unified_path: bool = False  # opt-in continuous local path/initial curvature
+    bend_continuity: bool = False  # bounded branch entry and S fit continuity
 
     def validate(self):
         ranges = {
@@ -134,6 +135,10 @@ class Tuning:
         if type(self.s_curve_path) is not bool or (self.s_curve_path and not (
                 self.path_turn and self.priority_side_near_m and self.progressive_turn)):
             raise ValueError("s_curve_path requires measured priority clearance, path_turn and progressive_turn")
+        if type(self.bend_continuity) is not bool or (self.bend_continuity and not (
+                self.path_turn and self.priority_side_near_m and self.s_curve_path
+                and not self.unified_path and not self.approach_preview)):
+            raise ValueError("bend_continuity requires measured non-unified profile without approach_preview")
         if type(self.unified_path) is not bool or (self.unified_path and not (
                 self.path_turn and self.priority_side_near_m and self.s_curve_path
                 and not self.approach_preview)):
