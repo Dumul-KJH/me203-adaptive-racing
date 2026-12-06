@@ -317,6 +317,10 @@ class AngledController:
                 exit_pending = True
             else:
                 return self._stop("ANGLED_TURN_EVIDENCE_LOST")
+        if old and not active:
+            # Do not carry a corner/single-wall derivative across the exit.
+            self._pd_mode = None
+            goal = self._pd(mode,error,stamps)
         turn = active
         if turn:
             if now_s-self._turn_started > c.turn_max_s:
