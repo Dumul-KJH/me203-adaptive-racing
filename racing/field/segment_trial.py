@@ -91,8 +91,12 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
                     shadow_failed=True
             if mode=="raceline":
                 if proposal is None or proposal.state=="STOP":
+                    if car is not None:car.drive(0)
+                    rec.event("raceline_terminal",dict(reason=None if proposal is None else proposal.reason,**sensor_columns(z)))
                     raise SupervisorStop("raceline:"+("unavailable" if proposal is None else proposal.reason))
                 cmd,state,reason=proposal.guarded,proposal.state,proposal.reason
+                if state in ("ENTRY_PAIR","ENTRY_OPEN","SYNC_CANDIDATE") and not z.front.fresh(now,.18):
+                    cmd=STOP_REQUEST;reason="entry_front_unknown"
             else:
                 cmd,state,reason=base.step(z,now)
             if not 0<=cmd.motor_pwm<=hwparams.max_duty/100.+1e-9:
