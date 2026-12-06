@@ -135,12 +135,12 @@ ALIGN_FORWARD_PWM = 28
 ALIGN_MIN_EDGE_SPAN = 0.35       # Require this span to estimate the tape at the body centre.
 ALIGN_MIN_SHORT_EDGE_SPAN = 0.20 # Recognize short lower edges without estimating body-centre offset.
 ALIGN_MAX_EDGE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolution
-ALIGN_FORWARD_STEER_LIMIT = 1.0  # Full steering authority within SERVO_LIMIT during alignment.
-ALIGN_REVERSE_STEER_LIMIT = 0.55 # Cap steered reverse so the narrow downward FOV keeps the white tape in view.
-ALIGN_S_RIGHT_STEER = 0.45       # Brief parking-style right jog when arriving angled right of the tape.
-ALIGN_S_RIGHT_S = 0.08
-ALIGN_S_STRAIGHT_S = 0.08
-ALIGN_S_LEFT_MAX_S = 0.40
+ALIGN_FORWARD_STEER_LIMIT = 0.70 # Larger turning radius during alignment to avoid cutting into the side wall.
+ALIGN_REVERSE_STEER_LIMIT = 0.45 # Gentle steered reverse so the narrow downward FOV keeps the white tape in view.
+ALIGN_S_RIGHT_STEER = 0.55       # Parking-style right jog when arriving angled right of the tape.
+ALIGN_S_RIGHT_S = 0.13
+ALIGN_S_STRAIGHT_S = 0.13
+ALIGN_S_LEFT_MAX_S = 0.30
 ALIGN_S_LEFT_STOP_DEG = 2.0      # End the S-maneuver left turn once heading is within 2 deg of vertical.
 RECOVERY_STEER = 0.45           # Initial steering for reverse recovery while following.
 RECOVERY_RECHECK_S = 0.55       # Wait for stable tape after the initial settle, with PWM off.
@@ -538,8 +538,8 @@ class TapeAlignment:
                 return ALIGN_S_RIGHT_STEER, ALIGN_FORWARD_PWM, None
             if elapsed < ALIGN_S_RIGHT_S + ALIGN_S_STRAIGHT_S:
                 return 0.0, ALIGN_FORWARD_PWM, None
-            if edge is not None and edge.heading_rad >= -math.radians(ALIGN_S_LEFT_STOP_DEG):
-                self.forward_budget = ALIGN_REVERSE_MAX_S if before_red_stop else 0.0
+            if edge is None or edge.heading_rad >= -math.radians(ALIGN_S_LEFT_STOP_DEG):
+                self.forward_budget = ALIGN_REVERSE_MAX_S if (edge is not None and before_red_stop) else 0.0
                 self.enter("CENTER_CHECK", now)
                 return 0.0, 0.0, None
             return -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_PWM, None
@@ -612,9 +612,10 @@ class TapeAlignment:
 
     @classmethod
     def reverse_correction_steer(cls, edge):
-        # In reverse, positive (right) steering swings the nose left (reducing negative heading) and tail right.
+        # In reverse, positive (right) steering swings the nose left (reducing negative heading),
+        # while negative (left) steering for positive c_off aims the nose right toward the tape for the forward pass.
         heading = -3.0 * edge.heading_rad
-        lateral = 0.15 * edge.center_offset_cm
+        lateral = -0.15 * edge.center_offset_cm
         if heading * lateral < 0:
             lateral *= cls._opposing_lateral_weight(edge.heading_rad)
         return float(np.clip(heading + lateral, -ALIGN_REVERSE_STEER_LIMIT, ALIGN_REVERSE_STEER_LIMIT))

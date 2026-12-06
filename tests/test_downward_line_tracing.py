@@ -349,11 +349,12 @@ class DownwardLineTracingTest(unittest.TestCase):
             rev = line_tracing.TapeAlignment.reverse_correction_steer(converging)
             self.assertGreaterEqual(rev, 0.40)
             self.assertLessEqual(rev, line_tracing.ALIGN_REVERSE_STEER_LIMIT)
-        # Pure lateral offset at zero heading steers toward the tape.
+        # Pure lateral offset at zero heading: forward steers toward the tape;
+        # reverse steers opposite so the nose aims toward the tape for the following forward pass.
         for sign in (-1, 1):
             lateral_only = line_tracing.AlignmentEdge(0.0, (60, 0), (60, 119), 1.5 * sign)
             self.assertGreater(sign * line_tracing.TapeAlignment.correction_steer(lateral_only), 0.0)
-            self.assertGreater(sign * line_tracing.TapeAlignment.reverse_correction_steer(lateral_only), 0.0)
+            self.assertLess(sign * line_tracing.TapeAlignment.reverse_correction_steer(lateral_only), 0.0)
 
     def test_center_forward_stops_at_red_without_aborting_when_tape_ends(self):
         alignment = line_tracing.TapeAlignment()
@@ -435,25 +436,34 @@ class DownwardLineTracingTest(unittest.TestCase):
             line_tracing.ALIGN_S_RIGHT_S + line_tracing.ALIGN_S_STRAIGHT_S + line_tracing.ALIGN_S_LEFT_MAX_S,
         )
         # Phase 2: straight
-        steer, speed, _ = alignment.step(1.66, right_angled, False, -1.0)
+        steer, speed, _ = alignment.step(1.71, right_angled, False, -1.0)
         self.assertEqual(steer, 0.0)
         self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
-        # Phase 3: full left until heading approaches vertical
-        steer, speed, _ = alignment.step(1.75, right_angled, False, -1.0)
+        # Phase 3: bounded left turn until heading approaches vertical
+        steer, speed, _ = alignment.step(1.84, right_angled, False, -1.0)
         self.assertEqual(steer, -line_tracing.ALIGN_FORWARD_STEER_LIMIT)
         self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
         straightened = line_tracing.AlignmentEdge(math.radians(-1.5), (60, 0), (63, 119), 0.4)
-        self.assertEqual(alignment.step(1.85, straightened, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(alignment.step(1.94, straightened, False, -1.0), (0.0, 0.0, None))
         self.assertEqual(alignment.state, "CENTER_CHECK")
         self.assertEqual(alignment.forward_budget, line_tracing.ALIGN_REVERSE_MAX_S)
         # Confirming alignment before the red stop advances straight to the red light via CENTER_APPROACH.
-        alignment.step(2.11, straightened, False, -1.0)
-        alignment.step(2.14, straightened, False, -1.0)
-        steer, speed, pulse = alignment.step(2.17, straightened, False, -1.0)
+        alignment.step(2.20, straightened, False, -1.0)
+        alignment.step(2.23, straightened, False, -1.0)
+        steer, speed, pulse = alignment.step(2.26, straightened, False, -1.0)
         self.assertEqual(alignment.state, "CENTER_APPROACH")
         self.assertEqual(steer, 0.0)
         self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
         self.assertEqual(pulse, line_tracing.ALIGN_REVERSE_MAX_S)
+
+        # Losing the tape edge during S-maneuver Phase 3 must stop immediately instead of turning blind into a wall.
+        lost_align = line_tracing.TapeAlignment()
+        lost_align.start(0.0, 0.35)
+        lost_align.tries = 1
+        lost_align.enter("CENTER_S_FORWARD", 1.0)
+        self.assertEqual(lost_align.step(1.27, None, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(lost_align.state, "CENTER_CHECK")
+        self.assertEqual(lost_align.forward_budget, 0.0)
 
         # Left-angled arrival skips S-maneuver and goes directly to closed-loop CENTER_FORWARD.
         left_align = line_tracing.TapeAlignment()
