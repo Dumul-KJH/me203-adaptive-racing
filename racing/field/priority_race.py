@@ -170,6 +170,10 @@ class PriorityRace(FusionController):
         self.approach_target=None
         self.unified_plan=None
         self.unified_source=""
+        self.s_continuity_rejected=False
+        self.early_bend_stamp=-math.inf
+        self.early_bend_count=0
+        self.early_bend_target=None
 
     @property
     def expected(self):
@@ -251,6 +255,9 @@ class PriorityRace(FusionController):
         self.path_entry_count=0
         self.far_entry_frames.clear()
         self.far_entry_stamp=-math.inf
+        self.early_bend_stamp=-math.inf
+        self.early_bend_count=0
+        self.early_bend_target=None
 
     def _reset_s_path(self):
         self.s_plan=None
@@ -369,6 +376,7 @@ class PriorityRace(FusionController):
         self.approach_target=None
         self.unified_plan=None
         self.unified_source="fallback" if t.unified_path else ""
+        self.s_continuity_rejected=False
         raw_l,raw_r=sensors.left,sensors.right
         self.guard_left.observe(raw_l,now,near)
         self.guard_right.observe(raw_r,now,near)
@@ -462,6 +470,31 @@ class PriorityRace(FusionController):
                        and sum(ok for _,ok in self.far_entry_frames)>=3)
         elif self.turn_at is None:
             self.far_entry_frames.clear()
+        # Additional conservative branch evidence for the non-unified
+        # measured profile. It is not a fixed map or a sonar-only turn.
+        early_target=None
+        early_enabled=(t.bend_continuity and not t.unified_path
+                       and self.cap_pct<=30 and self.armed
+                       and (path_mode or s_path_entry) and self.turn_at is None
+                       and not self.post_turn_dir)
+        if early_enabled and dbg.camera_ok and 0<=now-track.captured_at_s<=.15:
+            stamp=track.captured_at_s
+            candidate=self._early_branch_steer(track,self.expected)
+            if (stamp<=self.cue_stamp or self.cue_direction not in (0,self.expected)
+                    or candidate is None):
+                self.early_bend_count=0
+                self.early_bend_target=None
+            elif stamp>self.early_bend_stamp:
+                if stamp-self.early_bend_stamp>.12:
+                    self.early_bend_count=0
+                self.early_bend_stamp=stamp
+                self.early_bend_count=min(2,self.early_bend_count+1)
+                self.early_bend_target=candidate
+            if self.early_bend_count>=2 and stamp==self.early_bend_stamp:
+                early_target=self.early_bend_target
+        else:
+            self.early_bend_count=0
+            self.early_bend_target=None
         dbg.camera_corner=bool(self.cue_direction)
         pair=(l_sample.captured_at_s,r_sample.captured_at_s)
         normal=self._normal(l,r)
@@ -1015,6 +1048,17 @@ class PriorityRace(FusionController):
                 # Only C6 may use the single-direction observed-horizon
                 # fit. Keep exit witnesses based on the original path,
                 # and apply the same side trim and soft clamp afterwards.
+                if (t.bend_continuity and not t.unified_path and path_kind=="BEND"
+                        and dbg.camera_ok and 0<=now-track.captured_at_s<=.15
+                        and self.cue_direction in (0,d)
+                        and now-self.turn_at<=.45 and 0.<=d*steer<.14):
+                    # A small near-point pursuit angle can miss a visible
+                    # outer branch. Select a compatible observed branch
+                    # target, never blend two independent controllers.
+                    branch=self._early_branch_steer(track,d)
+                    if branch is not None and self._early_steer_safe(
+                            branch,now,raw_l,raw_r,f,front,stop,near):
+                        steer=d*max(d*steer,min(d*branch,maximum*.45))
                 if t.unified_path:
                     plan=self._unified_fit(track,now,dt,raw_l,raw_r,f,
                                            front,stop,near,maximum,d,active=True)
@@ -1387,7 +1431,19 @@ class PriorityRace(FusionController):
                 reverse=False
                 # Preview is a steering overlay, not another entry gate.
                 # Never reuse an old turn's final image on the handoff tick.
-                if (not t.unified_path and not handover_now and dbg.camera_ok
+                if (t.bend_continuity and not t.unified_path and not handover_now
+                        and early_target is not None and not opening and not observed_opening
+                        and self._normal(raw_l.distance_m,raw_r.distance_m)
+                        and self._early_steer_safe(early_target,now,raw_l,raw_r,f,
+                                                   front,stop,near)):
+                    # Mutually exclusive steering ownership. A stronger
+                    # existing safe away-wall command is not weakened.
+                    d=self.expected
+                    if d*early_target>d*steer:
+                        steer=d*min(d*early_target,maximum*.45)
+                        self.approach_target=steer
+                        self.approach_weight=1.
+                elif (not t.unified_path and not handover_now and dbg.camera_ok
                         and not opening and not observed_opening):
                     steer=self._approach_preview_steer(
                         steer,track,now,raw_l,raw_r,f,l,r,front,stop,near,maximum)
@@ -1603,6 +1659,25 @@ class PriorityRace(FusionController):
                         plan=fit(**{**kwargs,"observed_direction":0,"allowed_sign":1})
                 else:
                     self.s_path_reverse_frames=0
+                if (t.bend_continuity and not t.unified_path and self.cap_pct<=30
+                        and kind=="BEND" and self.s_path_direction==direction
+                        and self.cue_direction in (0,direction)
+                        and self.s_plan is not None
+                        and 0<=stamp-self.s_plan_stamp<=.15
+                        and direction*self.s_plan.steering>=.20
+                        and plan is not None and 0.<=direction*plan.steering<.06
+                        and track.curvature_inv_m is not None
+                        and abs(track.curvature_inv_m)>=1.2
+                        and front>stop+.10 and min(predicted_l,predicted_r)>=.08):
+                    # A single weak fit must not replace a witnessed
+                    # strong bend with full-speed straight. Refit ONLY
+                    # current observations with a bounded continuity gate.
+                    # If unsupported, leave the old stamp unchanged so
+                    # the existing 220 ms hold/stop watchdog still applies.
+                    minimum=.55*direction*self.s_plan.steering
+                    plan=fit(**{**kwargs,"allowed_sign":direction,
+                                "min_signed_steer":minimum})
+                    self.s_continuity_rejected=True
                 if plan is not None:
                     self.s_plan=plan
                     self.s_plan_stamp=stamp
@@ -1917,6 +1992,40 @@ class PriorityRace(FusionController):
             observed_direction=self.cue_direction if bend else 0,
             max_initial=None if active else maximum*(.65 if aligning else .45),
             clearance=max(.05,near))
+
+    def _early_branch_steer(self,track,direction):
+        # Signed distributed observations on the actual upcoming branch.
+        # Do not infer a bend from a single point or a noisy global
+        # curvature estimate; require lateral growth and forward span.
+        if (direction not in (-1,1) or track.perception_mode!="BEND"
+                or track.confidence<.6):
+            return None
+        pts=sorted((x,direction*y) for x,y in track.centerline
+                   if math.isfinite(x) and math.isfinite(y)
+                   and .25<=x<=.75 and direction*y>=0.)
+        if (len(pts)<3 or pts[-1][0]-pts[0][0]<.08
+                or pts[0][0]>.55 or median(y for _,y in pts)<.055
+                or median(y for _,y in pts[-2:])-median(y for _,y in pts[:2])<.045):
+            return None
+        # Use median signed curvature over the observed branch rather
+        # than an unobserved extrapolation or nearest-point-only pursuit.
+        angles=[math.atan2(2*self.p.vehicle.wheelbase_m*y,x*x+y*y)
+                for x,y in pts]
+        angle=median(angles)
+        return direction*angle if angle>=.035 else None
+
+    def _early_steer_safe(self,steer,now,raw_l,raw_r,f,front,stop,near):
+        if (not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15)
+                or not f.fresh(now,.15) or front is None or front<=stop+.10
+                or self.guard_left.active or self.guard_right.active
+                or self.guard_left.contact or self.guard_right.contact):
+            return False
+        left=raw_l.distance_m-.15*self.guard_left.closing_mps
+        right=raw_r.distance_m-.15*self.guard_right.closing_mps
+        inner,outer=(left,right) if steer>0. else (right,left)
+        k=abs(math.tan(steer))/self.p.vehicle.wheelbase_m
+        arc=(1.-math.cos(.15*k))/k if k>1e-8 else 0.
+        return inner-arc>=max(.12,near+.04) and outer>=max(.08,near+.02)
 
     def _approach_preview_steer(self,base,track,now,raw_l,raw_r,f,l,r,front,stop,near,maximum):
         """Bounded first-frame camera feedforward before committed TURN.
