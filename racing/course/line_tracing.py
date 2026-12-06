@@ -56,23 +56,24 @@ K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation rem
 # ---- Speed (motor PWM duty %) ----
 SPEED_STRAIGHT = 34              # [CALIB] at zero steering
 SPEED_CURVE = 30                 # [CALIB] at full steering (30% drove fine in Lab 9)
-SPEED_SEARCH = 30                # when the line is lost / creeping up to the light
 SPEED_GO = 40                    # speed when leaving on green
 
-# ---- Line detection (based on Lab 8 line_features.py, without its fixed brightness floor) ----
-PROC_W, PROC_H = 160, 120        # processing resolution
-ROI_TOP = 0.0                    # [CALIB] fraction of the image top to ignore (0 = use all)
-SAT_MAX = 90                     # max white saturation (rejects coloured objects)
-MIN_CONTRAST = 40                # line/background contrast below this -> "no line"
-MIN_ROWS = 6                     # fewer visible line rows than this -> "no line"
-CAM_X_OFFSET = -0.10             # [CALIB] (measured 11/24: e_y = -0.10 centred on straight) e_y read with --dry while the car sits centred on a straight line
-E_Y_CLAMP = 1.5                  # limit e_y spikes from extrapolation
+# ---- White tape detection ----
+PROC_W, PROC_H = 160, 120
+ROI_TOP = 0.0
+SAT_MAX = 90
+TAPE_WIDTH_MM = 20.0             # Nominal track tape width
+EDGE_STEP_MIN = 18               # Initial brightness step threshold (8-bit image)
+EDGE_CONTRAST_MIN = 25           # Initial tape-to-floor brightness difference
+MIN_ROWS = 16
+BOTTOM_SEARCH_ROWS = 18
+CAM_X_OFFSET = -0.10             # Calibrate with the car on the centre of a straight line
+E_Y_CLAMP = 1.5
 
-# ---- Lost line ----
-LOST_STEER = 0.8                 # steer this hard toward the last steering direction to search
-LOST_STOP_S = 1.5                # stop if the line is not found within this time
-EDGE_EY = 0.5                    # [CALIB] line touching the left/right image border with |e_y| above this
-                                 #         -> its slope is unreliable, steer fully toward that side
+# ---- Follow mode ----
+FOLLOW_CONFIRM_FRAMES = 2
+FOLLOW_STEER_LIMIT = 0.8
+FOLLOW_STEER_RATE = 4.0          # Maximum normalized steering change per second
 
 # ---- Traffic light (thresholds checked on Lab 8 red/green images) ----
 USE_LIGHT = True
@@ -145,47 +146,74 @@ def front_reference_row(height):
 
 
 def detect_line(small, color_mask=None):
-    """Fit x = a*y + b to per-row white-line centres and compute e_y, e_psi."""
+    """Fit the centres of paired dark-to-light and light-to-dark tape edges."""
     H, W = small.shape[:2]
     y0 = int(H * ROI_TOP)
-    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    saturation = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 1]
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    smooth = cv2.GaussianBlur(gray, (5, 3), 0).astype(np.int16)
+    # The step across four pixels is less sensitive to blur than a one-pixel difference.
+    step = smooth[:, 4:] - smooth[:, :-4]
+    pair_mask = np.zeros((H, W), dtype=np.uint8)
+    excluded = (cv2.dilate(color_mask, np.ones((5, 5), np.uint8)) != 0
+                if color_mask is not None and color_mask.any() else None)
+    nominal_width_px = (TAPE_WIDTH_MM * W /
+                        (2 * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2))))
+    min_width, max_width = 0.55 * nominal_width_px, 1.5 * nominal_width_px
+    previous_centre = None
 
-    otsu, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    # Otsu threshold only (no fixed floor) so detection follows scene brightness;
-    # frames without a real line are rejected by MIN_CONTRAST / MIN_ROWS below
-    m = ((gray > otsu) & (hsv[..., 1] < SAT_MAX)).astype(np.uint8)
-    m[:y0] = 0
-    if color_mask is not None and color_mask.any():
-        # remove pixels around coloured areas so saturated LED centres are not taken as line
-        m[cv2.dilate(color_mask, np.ones((9, 9), np.uint8)) > 0] = 0
+    for y in range(y0, H):
+        row = step[y, 1:-1]
+        left = np.flatnonzero((row >= EDGE_STEP_MIN) & (row > step[y, :-2])
+                              & (row >= step[y, 2:])) + 3
+        right = np.flatnonzero((row <= -EDGE_STEP_MIN) & (row < step[y, :-2])
+                               & (row <= step[y, 2:])) + 3
+        best = None
+        best_score = -math.inf
+        for x_left in left:
+            if x_left < 5:
+                continue
+            for x_right in right:
+                width = x_right - x_left
+                if not min_width <= width <= max_width or x_right >= W - 5:
+                    continue
+                middle = (x_left + x_right) // 2
+                if saturation[y, middle] >= SAT_MAX or (excluded is not None and excluded[y, middle]):
+                    continue
+                contrast = min(smooth[y, x_left + 5] - smooth[y, x_left - 5],
+                               smooth[y, x_right - 5] - smooth[y, x_right + 5],
+                               smooth[y, middle] - max(smooth[y, x_left - 5], smooth[y, x_right + 5]))
+                if contrast < EDGE_CONTRAST_MIN:
+                    continue
+                score = contrast - 0.5 * abs(width - nominal_width_px)
+                if previous_centre is not None:
+                    score -= 2 * abs(middle - previous_centre)
+                if score > best_score:
+                    best, best_score = (x_left, x_right, middle), score
+        if best is not None:
+            x_left, x_right, previous_centre = best
+            pair_mask[y, x_left:x_right + 1] = 1
 
-    out = {"found": False, "mask": m}
-    n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
-    if n <= 1:
+    out = {"found": False, "mask": pair_mask}
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(pair_mask, connectivity=8)
+    candidates = [k for k in range(1, count)
+                  if stats[k, cv2.CC_STAT_HEIGHT] >= MIN_ROWS
+                  and stats[k, cv2.CC_STAT_TOP] + stats[k, cv2.CC_STAT_HEIGHT] >= H - BOTTOM_SEARCH_ROWS]
+    if not candidates:
         return out
-    k = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
-    m = (lab == k).astype(np.uint8)
-    out["mask"] = m
-
-    on, off = gray[m > 0], gray[m == 0]
-    if len(off) == 0 or on.mean() - off.mean() < MIN_CONTRAST:
-        return out
-
+    k = max(candidates, key=lambda index: stats[index, cv2.CC_STAT_HEIGHT])
+    m = (labels == k).astype(np.uint8)
     counts = m.sum(axis=1)
-    rows = np.nonzero(counts >= 2)[0]
-    if len(rows) < MIN_ROWS:
-        return out
-    xs = (m[rows] * np.arange(W)).sum(axis=1) / counts[rows]
+    rows = np.flatnonzero(counts)
+    xs = (m[rows] @ np.arange(W)) / counts[rows]
+    out["mask"] = m
     a, b = np.polyfit(rows, xs, 1)                  # x = a*y + b (y grows downward)
 
     x_front = a * front_reference_row(H) + b
     half_ground_width = CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2))
     e_y = (x_front - (W - 1) / 2) / (W / 2) - CAM_X_OFFSET
     lateral_mm = e_y * half_ground_width
-    touch_l, touch_r = bool(m[:, :2].any()), bool(m[:, -2:].any())
-    edge = "L" if touch_l and not touch_r else ("R" if touch_r and not touch_l else "")
-    out.update(found=True, a=a, b=b, rows=rows, xs=xs, edge=edge,
+    out.update(found=True, a=a, b=b, rows=rows, xs=xs, edge="",
                lateral_mm=float(lateral_mm),
                e_y=float(np.clip(e_y, -E_Y_CLAMP, E_Y_CLAMP)),
                e_psi=float(math.atan(-a)))          # + when the line leans right going up
@@ -348,16 +376,20 @@ class TapeAlignment:
 
 class LineController:
     def __init__(self):
-        self.prev_e_y = None
+        self.reset()
 
     def reset(self):
         self.prev_e_y = None
+        self.prev_steer = 0.0
 
     def update(self, e_y, e_psi, dt):
         d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
         self.prev_e_y = e_y
         steer = K_Y * e_y + K_PSI * e_psi + K_D * d
-        return float(np.clip(steer, -1.0, 1.0))
+        target = np.clip(steer, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT)
+        step_limit = FOLLOW_STEER_RATE * min(max(dt, 0.0), 0.05)
+        self.prev_steer += float(np.clip(target - self.prev_steer, -step_limit, step_limit))
+        return self.prev_steer
 
 
 def speed_for(steer):
@@ -568,7 +600,8 @@ def main():
 
     state = "FOLLOW"
     red_cnt = green_cnt = 0
-    steer, last_steer = 0.0, 0.0
+    steer = 0.0
+    line_streak = 0
     t_prev = None
     sim_t = 0.0
     go_t = None
@@ -584,7 +617,6 @@ def main():
         if not offline and not dry and not args.no_wait:
             input("Press Enter to start (Ctrl+C to stop) ")
         t_start = time.monotonic()
-        last_seen_t = 0.0
 
         while True:
             loop_t0 = time.perf_counter()
@@ -612,7 +644,6 @@ def main():
 
             red_cnt = red_cnt + 1 if light["red"] >= LIGHT_MIN_FRAC else 0
             green_cnt = green_cnt + 1 if light["green"] >= LIGHT_MIN_FRAC else 0
-            light_visible = red_cnt > 0 or green_cnt > 0
 
             pose = tape_pose(line, args.center_body_distance_cm) if alignment is not None else None
             sides = None
@@ -659,25 +690,13 @@ def main():
                 elif state != old_state:
                     print(f"[{now:5.2f}s] {state}, attempt {alignment.tries}")
             elif state == "FOLLOW":
-                if line["found"]:
+                line_streak = line_streak + 1 if line["found"] else 0
+                if line_streak >= FOLLOW_CONFIRM_FRAMES:
                     steer = ctrl.update(line["e_y"], line["e_psi"], dt)
-                    if line["edge"] == "L" and line["e_y"] < -EDGE_EY:
-                        steer = -1.0          # line leaving the image on the left: turn fully left
-                    elif line["edge"] == "R" and line["e_y"] > EDGE_EY:
-                        steer = 1.0           # line leaving the image on the right: turn fully right
                     speed = speed_for(steer)
-                    last_seen_t, last_steer = now, steer
                 else:
                     ctrl.reset()
-                    lost = now - last_seen_t
-                    if light_visible:                 # line ends before the light: creep straight
-                        steer, speed = 0.0, SPEED_SEARCH
-                    elif lost < LOST_STOP_S:          # search by steering hard toward the last direction
-                        sign = 1.0 if last_steer >= 0 else -1.0
-                        steer = sign * max(abs(last_steer), LOST_STEER)
-                        speed = SPEED_SEARCH
-                    else:
-                        speed = 0.0
+                    steer, speed = 0.0, 0.0
             elif state in ("STOP", "ALIGN_ABORT"):
                 speed = 0.0
             else:  # GO
