@@ -27,6 +27,18 @@ SEED42 = (.00570526,-.04339764,-.05792497,-.01808209,.06310298,.06866862,
           .06070877,-.01366483,-.04800791,-.05394399,.01883894,.07035079,
           .05294027,-.04891792,-.07388463,-.04170050,-.02339662,-.04756098,
           -.06393822,-.06895798,-.07171338,-.05019119,.03347451,.05254330)
+# Independently optimized 0.075 m footprint margin; same 42 cm width and
+# 48-knot periodic spline. Generation still verifies dense geometry.
+SEED42_ROBUST = (0.0183403557,-0.0242480436,-0.0385379625,-0.0279566526,
+    0.0360825301,0.0473044546,0.0080465148,-0.0007628997,-0.0200770336,
+    0.0022363260,0.0000861223,-0.0000048082,-0.0000321058,0.0001332316,
+    -0.0005008207,0.0018700510,-0.0069793834,-0.0256885330,-0.0371325914,
+    -0.0000768209,0.0455025043,0.0394638706,-0.0105789670,-0.0188772611,
+    0.0067556818,-0.0114015039,-0.0274106583,-0.0389078886,-0.0062501446,
+    0.0443905214,0.0413619128,-0.0072330205,-0.0206465710,-0.0347903655,
+    0.0064048051,0.0453194698,0.0354478137,-0.0339524135,-0.0487427981,
+    -0.0260698737,-0.0294289148,-0.0409354453,-0.0418305996,-0.0447633766,
+    -0.0379065798,-0.0365949818,0.0260767458,0.0482085720)
 NAMES = ("left", "front", "right")
 MOUNTS = ((.240,.065,math.pi/3),(.261,0.,0.),(.240,-.065,-math.pi/3))
 LIMIT = .3844
@@ -78,9 +90,14 @@ def generate(width=.42, margin=.05, optimize=False):
             raise ValueError("optimizer did not produce a verified sampled candidate")
         offsets=np.asarray(result["knot_offsets_m"])
     else:
-        if abs(width-.42)>1e-9 or abs(margin-.05)>1e-9:
-            raise ValueError("cached seed is only for width .42 and margin .05; use --optimize")
-        offsets=np.asarray(SEED42)
+        if abs(width-.42)>1e-9:
+            raise ValueError("cached seeds require width .42; use --optimize")
+        if abs(margin-.05)<=1e-9:
+            offsets=np.asarray(SEED42)
+        elif abs(margin-.075)<=1e-9:
+            offsets=np.asarray(SEED42_ROBUST)
+        else:
+            raise ValueError("cached margins .05 or .075; use --optimize")
     # Match the existing optimizer's node sampling exactly.
     stride=max(1,math.ceil(total/(48*.08)))
     nodes=np.asarray([p[:3] for p in samples(d,total/(48*stride-.01))[::stride]])
