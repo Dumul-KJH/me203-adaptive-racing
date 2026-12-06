@@ -40,7 +40,7 @@ class PacePlan:
 
     def __post_init__(self):
         if not (all(math.isfinite(v) and v > 0 for k,v in vars(self).items()
-                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled'))
+                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled'))
                 and 30 <= self.straight_pct <= 100
                 and 25 <= self.corner_pct <= min(self._corner_limit(),self.straight_pct)
                 and self.speed30_mps < self.speed80_est_mps < self.speed100_est_mps):
@@ -84,6 +84,7 @@ class FastPacePlan(PacePlan):
     side_recheck_enabled: int = 1
     front_recheck_enabled: int = 1
     corner_preview_enabled: int = 1
+    early_turn_enabled: int = 0
 
     def _corner_limit(self):
         return 60.
@@ -99,7 +100,7 @@ class FastPacePlan(PacePlan):
                 and 0 < self.arc_relax_fraction <= .08
                 and 0 < self.accel_pct_s <= 150.
                 and all(type(v) is int and v in (0,1) for v in
-                        (self.side_recheck_enabled,self.front_recheck_enabled,self.corner_preview_enabled))):
+                        (self.side_recheck_enabled,self.front_recheck_enabled,self.corner_preview_enabled,self.early_turn_enabled))):
             raise ValueError("fast pace parameters outside trial envelope")
 
 
@@ -122,6 +123,8 @@ class PaceDebug(SupervisedDebug):
     corner_phase: str = ""
     corner_clear_samples: int = 0
     corner_outer_pred_m: float = 0.
+    early_turn_dir: int = 0
+    early_turn_source: str = ""
 
 
 def corrected_copy(data):
@@ -499,6 +502,11 @@ class PacedSupervisor(AngledSupervisor):
             self._straight_count=0
             self._straight_stamps=None
             return base_pct,"base_stop",False
+        if p.early_turn_enabled and self.inner._lead_active and not b.turn_dir:
+            self._clear_arc()
+            self._straight_count=0
+            self._straight_stamps=None
+            return min(base_pct,25.),"early_turn_prepare",False
         paired=(b.mode=="ANGLED_PAIR" and not b.turn_dir and not b.opening_side
                 and not b.near_wall and l.fresh(now,c.max_age_s)
                 and r.fresh(now,c.max_age_s)
@@ -632,7 +640,9 @@ class PacedSupervisor(AngledSupervisor):
                                  front_recheck_count=self._front_recheck_count,
                                  corner_preview_side=self._preview_side if now_s<self._preview_until else "",
                                  corner_phase=self._corner_phase,corner_clear_samples=self._arc_count,
-                                 corner_outer_pred_m=self._arc_pred)
+                                 corner_outer_pred_m=self._arc_pred,
+                                 early_turn_dir=self.inner._lead_active,
+                                 early_turn_source=self.inner._lead_source)
             return ControlCommand(target/100.,base.steering_rad)
         b=self.inner.debug
         raw=(sensors.left,sensors.right,sensors.front)
@@ -683,6 +693,7 @@ def main(argv=None):
     ap.add_argument("--no-side-recheck",action="store_true",help="restore immediate terminal side contact stop")
     ap.add_argument("--no-front-recheck",action="store_true",help="disable stationary front echo recheck")
     ap.add_argument("--no-corner-preview",action="store_true",help="disable side trend early braking")
+    ap.add_argument("--early-turn",action="store_true",help="opt-in V6 bounded paired-trend early steering")
     ap.add_argument("--accept-estimated",action="store_true",
                     help="explicit acknowledgement of unverified high-speed model")
     ap.add_argument("--measurements",type=Path,default=Path("config/field_measurements.json"))
@@ -696,6 +707,8 @@ def main(argv=None):
         ap.error("battery must be positive finite")
     if args.corner>args.straight:
         ap.error("corner exceeds straight cap")
+    if args.early_turn and not args.fast:
+        ap.error("early turn requires --fast")
     if args.corner>40 and not args.fast:
         ap.error("corner above 40 requires --fast")
     if args.drive and (args.straight>30 or args.corner>25) and not args.accept_estimated:
@@ -711,14 +724,15 @@ def main(argv=None):
         from dataclasses import replace
         pace=replace(pace,side_recheck_enabled=int(not args.no_side_recheck),
                      front_recheck_enabled=int(not args.no_front_recheck),
-                     corner_preview_enabled=int(not args.no_corner_preview))
+                     corner_preview_enabled=int(not args.no_corner_preview),
+                     early_turn_enabled=int(args.early_turn))
     tuning=AngledTuning()
     resolve_m1(data,tuning)
     print("PACED: provisional motion model, no camera. Original file unchanged.")
     print("Coast user correction: 30=0.37 mm, 80=2 mm, 100=2.5 mm.")
     print(f"Straight cap {pace.straight_pct:g}%, corner cap {pace.corner_pct:g}%; fast={args.fast}, acceleration={pace.accel_pct_s:g} pct/s.")
     if args.fast:
-        print(f"FAST V5: side_recheck={pace.side_recheck_enabled}, front_recheck={pace.front_recheck_enabled}, corner_preview={pace.corner_preview_enabled}, phased_corner={int(pace.corner_pct>40)}")
+        print(f"FAST V{6 if pace.early_turn_enabled else 5}: side_recheck={pace.side_recheck_enabled}, front_recheck={pace.front_recheck_enabled}, corner_preview={pace.corner_preview_enabled}, phased_corner={int(pace.corner_pct>40)}, early_turn={pace.early_turn_enabled}")
     for duty in sorted({30,pace.straight_pct,pace.corner_pct}):
         v,stop,_=pace.budget(duty)
         print(f"PWM {duty:g}%: provisional speed bound {v:.3f} m/s, front budget {100*stop:.2f} cm")
