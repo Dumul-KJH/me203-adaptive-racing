@@ -165,7 +165,7 @@ class ProposalSafety:
         self.stamps={}
         self.faults=dict.fromkeys(NAMES,0)
 
-    def check(self,sensors,now,cmd,localized,previous_duty=0.,timeout_guard=None):
+    def check(self,sensors,now,cmd,localized,previous_duty=0.,timeout_guard=None,recovery_guard=None):
         if self.latched:
             return STOP_REQUEST,self.latched
         def stop(reason):
@@ -228,13 +228,32 @@ class ProposalSafety:
                 reason="simulated_map_timeout"
             else:
                 return stop("high_speed_front_unknown" if recent>30 else "front_unknown")
-        for name in ("left","right"):
-            s=getattr(sensors,name)
-            if s.fresh(now,.18) and s.distance_m<.09:
-                return stop("near_side_"+name)
+        near=[name for name in ("left","right")
+              if getattr(sensors,name).fresh(now,.18) and getattr(sensors,name).distance_m<.09]
+        if near:
+            # Preserve the regular-track near-wall threshold. Experimental
+            # simulation-only avoidance (analogous to the existing V8 near
+            # response) does not lower the independent .05 raw stop floor.
+            if recovery_guard is None or len(near)!=1:
+                return stop("near_side_"+near[0])
+            direction=-1. if near[0]=="left" else 1.
+            angle=direction*max(.10,direction*cmd.steering_rad)
+            angle=float(np.clip(angle,-self.max_steer,self.max_steer))
+            ok,detail=recovery_guard(angle,max(30.,previous_duty))
+            if not ok:
+                return stop("near_recovery_"+detail)
+            return ControlCommand(min(cmd.motor_pwm,.30),angle),"simulated_near_recovery"
         if not any(getattr(sensors,name).fresh(now,.18) and
                    .09<=getattr(sensors,name).distance_m<=.30 for name in ("left","right")):
-            return stop("side_unknown")
+            # Only bounded recent map-consistent side evidence can support
+            # a missed-ping bridge. The map guard owns the evidence check.
+            if recovery_guard is None or any(getattr(sensors,n).status in
+                    (RangeStatus.INVALID,RangeStatus.MISSING) for n in ("left","right")):
+                return stop("side_unknown")
+            ok,detail=recovery_guard(cmd.steering_rad,max(30.,previous_duty))
+            if not ok:
+                return stop("side_recovery_"+detail)
+            return ControlCommand(min(cmd.motor_pwm,.30),cmd.steering_rad),"simulated_side_recovery"
         return cmd,reason
 
 
@@ -433,16 +452,19 @@ class EntryRacelineShadow:
                 duty=max(30.,duty-5.)
             cmd=ControlCommand(duty/100.,angle)
         bridge=None
+        recovery=None
         if self.simulation_timeout_guard is not None:
             side_count=sum(j in self.accepted_echo and 0<=now-self.accepted_echo[j]<=.24 for j in (0,2))
             bridge=lambda recent:self.simulation_timeout_guard.check(
                 self.filter,angle,previous_wheel,recent,v1,side_count)
+            recovery=lambda goal,recent:self.simulation_timeout_guard.check(
+                self.filter,goal,previous_wheel,recent,v1,side_count)
         if degraded:
             ok,detail=bridge(max(30.,previous_duty))
             if not ok:
                 return stopped("degraded_"+detail)
-        guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge)
-        if degraded and guarded.motor_pwm>0:
+        guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery)
+        if degraded and guarded.motor_pwm>0 and reason=="shadow_guard_pass":
             reason="simulated_degraded_localization"
         if guarded.motor_pwm<=0:
             self.terminal=reason
