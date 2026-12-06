@@ -296,3 +296,28 @@ class RuntimeTests(unittest.TestCase):
         cap=posterior_speed_cap(self.model,self.ref,f,plan,1.1)
         self.assertLess(cap,1.1)
         self.assertGreaterEqual(cap,.317)
+
+    def test_field_pace_uses_supplied_measured_budget_without_map_override(self):
+        pace=FastPacePlan(straight_pct=80,corner_pct=50,speed30_mps=.33,
+                          cycle_s=.11,read_p95_s=.05)
+        x=EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params(),
+                             entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace)
+        self.assertIs(x.guard.pace,pace)
+        self.assertIs(x.entry_pace.pace,pace)
+        self.assertEqual(x.guard.cap,80)
+        self.assertIsNone(x.simulation_timeout_guard)
+        with self.assertRaisesRegex(ValueError,"simulated clearance"):
+            EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params(),
+                entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace,
+                simulation_timeout_guard=object())
+        cmd,reason=x.guard.check(echo(1.,f=None),1.,ControlCommand(.6,0.),True,50.)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(reason,"high_speed_front_unknown")
+
+    def test_field_pace_does_not_move_on_missing_front_at_start(self):
+        pace=FastPacePlan(straight_pct=80,corner_pct=50)
+        x=EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params(),
+                             entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace)
+        x.step(echo(1.,f=None),1.)
+        cmd=x.step(echo(1.1,f=None),1.1)
+        self.assertEqual(cmd.guarded.motor_pwm,0.)
