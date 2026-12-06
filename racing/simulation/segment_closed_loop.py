@@ -158,12 +158,14 @@ class RollingFilter:
         self.p=self.p[ids].copy()
         self.w.fill(1/self.n)
 
-    def step(self,v,steer):
+    def step(self,v,steer,dt=DT):
+        if not math.isfinite(dt) or not 0<dt<=.15:
+            raise ValueError("invalid particle propagation interval")
         if self.lost:
             return
-        p=self.model.propagate(self.p,v,steer)
-        p[:,:3]+=self.rng.normal(0,[.018,.009,.05],(self.n,3))*math.sqrt(DT)
-        p[:,3]=np.clip(p[:,3]+self.rng.normal(0,.04*math.sqrt(DT),self.n),.55,1.45)
+        p=self.model.propagate(self.p,v,steer,dt=dt)
+        p[:,:3]+=self.rng.normal(0,[.018,.009,.05],(self.n,3))*math.sqrt(dt)
+        p[:,3]=np.clip(p[:,3]+self.rng.normal(0,.04*math.sqrt(dt),self.n),.55,1.45)
         prior=self.w@self.p[:,0]
         valid=(abs(p[:,1])<.12)&(abs(p[:,2])<.60)&(abs(p[:,0]-prior)<.50)
         self.p=p
