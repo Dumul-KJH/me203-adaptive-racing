@@ -165,6 +165,63 @@ class TestAngledRace(unittest.TestCase):
         self.step(10.8658,left=.186,front=.807,right=.165)
         self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
 
+    def test_c2_late_front_assist_cannot_enable_open_exit(self):
+        self.step(10.,left=.70,front=.885,right=.12)
+        self.step(10.0962,left=.70,front=.885,right=.115)
+        self.assertFalse(self.inner._turn_open_exit_allowed)
+        self.step(10.1924,left=.688,front=.445,right=.162)
+        self.step(10.2886,left=.70,front=.445,right=.180)
+        self.assertTrue(self.inner._front_left_assist)
+        self.assertFalse(self.inner._turn_open_exit_allowed)
+        # Even repeated straight-like outer readings must not release C2.
+        for i in range(1,20):
+            cmd=self.step(10.2886+i*.0962,left=.70,front=.972,right=.181)
+            self.assertEqual(self.inner.debug.turn_dir,1)
+            self.assertGreater(cmd.steering_rad,.85*.3844)
+            self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.step(12.2126,left=.196,front=.88,right=.139)
+        self.step(12.3088,left=.186,front=.80,right=.165)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
+
+    def test_open_finish_cannot_exit_without_outer_excursion(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        self.assertTrue(self.inner._turn_open_exit_allowed)
+        for i in range(1,22):
+            self.step(10.0962+i*.0962,left=.70,front=.85,right=.181)
+        self.assertFalse(self.inner._turn_outer_receded)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+
+    def test_open_finish_widens_only_after_distinct_clear_front_echoes(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        for i in range(1,8):
+            cmd=self.step(10.0962+i*.0962,left=.70,front=.41,right=.26)
+            self.assertAlmostEqual(cmd.steering_rad,.3844)
+        self.assertTrue(self.inner._turn_outer_receded)
+        at=10.8658
+        cmd=self.step(at,left=.70,front=.85,right=.26)
+        self.assertAlmostEqual(cmd.steering_rad,.3844)
+        # Reusing the same front ping does not confirm clear front twice.
+        s=SensorData(sample(at+.03,.70),sample(at,.85),sample(at+.03,.26))
+        cmd=self.inner.step(s,TrackState(at+.03),at+.03)
+        self.assertAlmostEqual(cmd.steering_rad,.3844)
+        cmd=self.step(10.962,left=.70,front=.85,right=.26)
+        self.assertAlmostEqual(cmd.steering_rad,.88*.3844)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        cmd=self.step(11.0582,left=.70,front=.41,right=.26)
+        self.assertAlmostEqual(cmd.steering_rad,.3844)
+
+    def test_open_finish_excursion_can_be_observed_in_wide_bridge(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        for i in range(1,3):
+            cmd=self.step(10.0962+i*.0962,left=.5629,front=.4138,right=.3829)
+            self.assertEqual(self.inner.debug.mode,"ANGLED_CORNER_WIDE")
+            self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertTrue(self.inner._turn_outer_receded)
+
     def test_front_assisted_open_finish_requires_four_centered_samples(self):
         self.step(10.,left=.73,front=.616,right=.166)
         self.step(10.0962,left=.364,front=.587,right=.163)
