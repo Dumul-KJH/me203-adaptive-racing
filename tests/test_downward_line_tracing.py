@@ -387,3 +387,42 @@ class DownwardLineTracingTest(unittest.TestCase):
                             for r in rows[20:42]))
         self.assertEqual(rows[42]["state"], "FOLLOW")
         self.assertTrue(any(float(r["speed"]) > 0 for r in rows[43:]))
+
+    def test_shadowed_bluish_bottom_tape_is_still_detected(self):
+        frame = self.tape(72, 0.25)
+        # Replicate the bluish car-body shadow observed near the bottom rows (S ~ 105).
+        shadow = frame[98:]
+        tape_px = shadow[..., 0] > 100
+        shadow[tape_px] = (170, 140, 100)
+        line = line_tracing.detect_line(frame)
+        self.assertTrue(line["found"])
+        self.assertEqual(line["edge"], "")
+
+    def test_slanted_clipped_tape_above_two_bottom_bands_is_detected(self):
+        # 30-degree slanted tape whose right edge leaves the frame around row 80.
+        frame = self.tape(86, 0.58)
+        line = line_tracing.detect_line(frame)
+        self.assertTrue(line["found"])
+        self.assertEqual(line["edge"], "right")
+        self.assertGreater(line["lateral_mm"], 0)
+
+    def test_straight_damping_does_not_trim_large_heading_or_corner_wheel_angles(self):
+        controller = line_tracing.CurveSteering(0.18, 0.219)
+        angled_path = line_tracing.VisibleTapePath(0.012, 0.046, -0.005, -0.5, 0.0, np.empty(0))
+        wheel = math.radians(-5.5)
+        self.assertEqual(controller.soften_straight(angled_path, wheel, False), wheel)
+        corner_path = line_tracing.VisibleTapePath(0.002, 0.046, -0.015, -1.8, 0.0, np.empty(0))
+        corner_wheel = math.radians(-13.0)
+        self.assertEqual(controller.soften_straight(corner_path, corner_wheel, False), corner_wheel)
+
+    def test_recovery_resumes_forward_on_stable_clipped_tape_after_settle(self):
+        full = self.tape(50)
+        lost = np.full_like(full, 30)
+        clipped = self.tape(115, 0.14)
+        frames = [full] * 3 + [lost] * 17 + [full] + [clipped] * 16
+        rows = self.run_tracing(frames, "--curve-follow", "--lens-to-rear-axle-mm", "243", "--recover-line")
+        self.assertEqual(rows[20]["state"], "RECOVERY_SETTLE")
+        resumed = next((i for i in range(21, len(rows)) if rows[i]["state"] == "FOLLOW"), None)
+        self.assertIsNotNone(resumed)
+        self.assertEqual(rows[resumed]["recovery_reason"], "clipped line confirmed after reverse")
+        self.assertTrue(any(float(r["speed"]) == line_tracing.SPEED_CURVE for r in rows[resumed + 1:]))

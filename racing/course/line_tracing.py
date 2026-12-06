@@ -64,14 +64,14 @@ FOLLOW_RECOVERY_OFFSET = 0.15    # Fully prioritize lateral recovery at about 4.
 FOLLOW_OPPOSING_HEADING_RATIO = 0.35
 
 # ---- Speed (motor PWM duty %) ----
-SPEED_STRAIGHT = 34              # [CALIB] at zero steering
-SPEED_CURVE = 30                 # [CALIB] at full steering (30% drove fine in Lab 9)
+SPEED_STRAIGHT = 28              # [CALIB] reduced from 34% to lower stopping coast
+SPEED_CURVE = 25                 # [CALIB] reduced from 30% to slow corners and coasting
 SPEED_GO = 40                    # speed when leaving on green
 
 # ---- White tape detection ----
 PROC_W, PROC_H = 160, 120
 ROI_TOP = 0.0
-SAT_MAX = 90
+SAT_MAX = 130                    # Allow bluish shadowed white tape; traffic lights use color_mask
 TAPE_WIDTH_MM = 20.0             # Nominal track tape width
 EDGE_STEP_MIN = 18               # Initial brightness step threshold (8-bit image)
 EDGE_CONTRAST_MIN = 25           # Initial tape-to-floor brightness difference
@@ -93,6 +93,7 @@ CURVE_EXIT_ARM_WHEEL_DEG = 12.0   # Ignore small steering corrections on straigh
 CURVE_EXIT_RELEASE_RATIO = 0.8   # Leave the bend alone until the wheel request has dropped.
 STRAIGHT_WHEEL_DEADBAND_DEG = 1.25  # Initial wheel-angle tolerance for a centred straight.
 STRAIGHT_WHEEL_GAIN = 0.65         # Blend toward this gain when the tape is straight and centred.
+STRAIGHT_HEADING_MAX_DEG = 10.0    # Disable straight-line damping once heading error enters a bend.
 # Measured rear-axle circle radii at steer -0.8 / +0.8 (see fusion/params.py).
 LEFT_TEST_RADIUS_M, RIGHT_TEST_RADIUS_M = 1.095 / 2, 0.930 / 2
 
@@ -125,8 +126,8 @@ ALIGN_PRESTEER_S = 0.12
 ALIGN_REVERSE_MIN_S = 0.20
 ALIGN_REVERSE_MAX_S = 0.35
 ALIGN_MAX_TRIES = 3
-ALIGN_REVERSE_PWM = 30
-ALIGN_FORWARD_PWM = 30
+ALIGN_REVERSE_PWM = 26
+ALIGN_FORWARD_PWM = 26
 ALIGN_MIN_EDGE_SPAN = 0.45       # Require this span to estimate the tape at the body centre.
 ALIGN_MIN_SHORT_EDGE_SPAN = 0.20 # Recognize short lower edges without estimating body-centre offset.
 ALIGN_MAX_EDGE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolution
@@ -260,8 +261,8 @@ def detect_line(small, color_mask=None):
     candidates = [k for k in tall if bottoms[k] >= H - BOTTOM_SEARCH_ROWS]
     needs_clip_check = not candidates
     if needs_clip_check:
-        # Only bridge a short gap from observed pairs to a visible clipped strip.
-        candidates = [k for k in tall if bottoms[k] >= H - 2 * BOTTOM_SEARCH_ROWS]
+        # Bridge from observed pairs to a visible clipped strip near the image edge.
+        candidates = [k for k in tall if bottoms[k] >= H - 3 * BOTTOM_SEARCH_ROWS]
     if not candidates:
         return out
     k = max(candidates, key=lambda index: stats[index, cv2.CC_STAT_HEIGHT])
@@ -532,10 +533,11 @@ class LineRecovery:
         self.steer = 0.0
         self.since = 0.0
         self.streak = 0
+        self.clipped_streak = 0
         self.reason = ""
 
     def enter(self, state, now):
-        self.state, self.since, self.streak = state, now, 0
+        self.state, self.since, self.streak, self.clipped_streak = state, now, 0, 0
 
     def start(self, now):
         if self.state != "FOLLOW" or self.last_seen is None:
@@ -551,7 +553,7 @@ class LineRecovery:
         self.enter("RECOVERY_STOP", now)
         return True
 
-    def step(self, now, full_line, signal_seen):
+    def step(self, now, full_line, signal_seen, clipped_line=False):
         """Return steering, signed duty and an optional bounded reverse pulse."""
         if self.state in ("RECOVERY_FAILED", "RECOVERY_SIGNAL"):
             return 0.0, 0.0, None
@@ -562,6 +564,7 @@ class LineRecovery:
 
         elapsed = now - self.since
         self.streak = self.streak + 1 if full_line else 0
+        self.clipped_streak = self.clipped_streak + 1 if (full_line or clipped_line) else 0
         confirmed = self.streak >= FOLLOW_CONFIRM_FRAMES
         if self.state == "RECOVERY_STOP":
             if elapsed >= ALIGN_SETTLE_S:
@@ -593,9 +596,13 @@ class LineRecovery:
         if self.state == "RECOVERY_SETTLE":
             if elapsed < ALIGN_SETTLE_S:
                 self.streak = 0
+                self.clipped_streak = 0
                 return 0.0, 0.0, None
             if confirmed:
                 self.reason = "line confirmed after reverse"
+                self.enter("FOLLOW", now)
+            elif self.clipped_streak >= ALIGN_FRAMES:
+                self.reason = "clipped line confirmed after reverse"
                 self.enter("FOLLOW", now)
             elif elapsed >= ALIGN_SETTLE_S + RECOVERY_RECHECK_S:
                 self.reason = "line not confirmed after reverse"
@@ -659,8 +666,15 @@ class CurveSteering:
         curvature_limit = math.radians(2 * FOLLOW_HEADING_DEADBAND_DEG) / (2 * CAMERA_HALF_GROUND_DEPTH_MM / 1000)
         curvature_weight = max(0.0, 1.0 - abs(path.curvature_inv_m) / curvature_limit)
         offset_weight = max(0.0, 1.0 - abs(path.front_offset_m) * 1000 / TAPE_WIDTH_MM)
+        heading_deg = abs(math.degrees(math.atan2(path.preview_right_m - path.front_offset_m,
+                                                  path.preview_forward_m)))
+        heading_span = max(1e-6, STRAIGHT_HEADING_MAX_DEG - FOLLOW_HEADING_DEADBAND_DEG)
+        heading_weight = max(0.0, min(1.0, (STRAIGHT_HEADING_MAX_DEG - heading_deg) / heading_span))
+        wheel_half = CURVE_EXIT_ARM_WHEEL_DEG / 2
+        wheel_weight = max(0.0, min(1.0, (CURVE_EXIT_ARM_WHEEL_DEG - abs(math.degrees(wheel_angle))) / wheel_half))
+        weight = curvature_weight * offset_weight * heading_weight * wheel_weight
         softened = STRAIGHT_WHEEL_GAIN * remove_deadband(wheel_angle, math.radians(STRAIGHT_WHEEL_DEADBAND_DEG))
-        return wheel_angle + curvature_weight * offset_weight * (softened - wheel_angle)
+        return wheel_angle + weight * (softened - wheel_angle)
 
     def calibration_points(self):
         wheel_angles = [-math.atan2(self.wheelbase_m, LEFT_TEST_RADIUS_M), 0.0,
@@ -1076,10 +1090,15 @@ def main():
                 old_state = state
                 if args.curve_follow:
                     path = fit_visible_path(line)
-                full_line = line["found"] and not line["edge"] and (not args.curve_follow or path is not None)
+                valid_path = not args.curve_follow or path is not None
+                full_line = line["found"] and not line["edge"] and valid_path
+                clipped_line = line["found"] and bool(line["edge"]) and valid_path
                 recovery_now = now if offline else time.monotonic() - t_start
-                steer, speed, pulse_s = recovery.step(recovery_now, full_line, signal_seen)
+                steer, speed, pulse_s = recovery.step(recovery_now, full_line, signal_seen,
+                                                      clipped_line=clipped_line)
                 state = recovery.state
+                if state == "FOLLOW":
+                    line_streak = FOLLOW_CONFIRM_FRAMES
                 if state != old_state:
                     print(f"[{now:5.2f}s] {old_state} -> {state} {recovery.reason}".rstrip())
             elif state == "FOLLOW":
