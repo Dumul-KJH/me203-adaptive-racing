@@ -94,6 +94,7 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
                     if car is not None:car.drive(0)
                     rec.event("raceline_terminal",dict(reason=None if proposal is None else proposal.reason,
                         previous_duty=previous_duty,previous_wheel=previous_wheel,
+                        localization_debug=getattr(shadow,"localization_debug",{}),
                         posterior=None if shadow is None or shadow.filter is None or shadow.filter.lost else
                             [q.tolist() for q in shadow.filter.report([])[:2]],**sensor_columns(z)))
                     raise SupervisorStop("raceline:"+("unavailable" if proposal is None else proposal.reason))
@@ -122,7 +123,8 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
             if proposal is not None:
                 detail.update(shadow_state=proposal.state,shadow_reason=proposal.reason,
                               shadow_pwm=proposal.proposal.motor_pwm,shadow_steering=proposal.proposal.steering_rad,
-                              shadow_guarded_pwm=proposal.guarded.motor_pwm)
+                              shadow_guarded_pwm=proposal.guarded.motor_pwm,
+                              localization_debug=getattr(shadow,"localization_debug",{}))
                 if shadow.filter is not None:
                     report=shadow.filter.report([])
                     if report is not None:
