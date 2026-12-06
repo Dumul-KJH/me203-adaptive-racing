@@ -87,8 +87,8 @@ FOLLOW_CONFIRM_FRAMES = 2
 FOLLOW_STEER_LIMIT = 0.8
 FOLLOW_STEER_RATE = 4.0          # Maximum normalized steering change per second
 CURVE_MIN_SPAN_ROWS = PROC_H // 3
-CURVE_EXIT_WINDOW_S = 0.25       # Apply only briefly after a visible bend.
-CURVE_EXIT_MAX_TRIM = 0.15       # Initial reduction of residual steering into that bend.
+CURVE_EXIT_WINDOW_S = 0.30       # Fade the correction shortly after a visible bend.
+CURVE_EXIT_MAX_TRIM = 0.20       # Reduce residual steering into that bend.
 CURVE_EXIT_ARM_WHEEL_DEG = 12.0   # Ignore small steering corrections on straight tape.
 CURVE_EXIT_RELEASE_RATIO = 0.8   # Leave the bend alone until the wheel request has dropped.
 # Measured rear-axle circle radii at steer -0.8 / +0.8 (see fusion/params.py).
