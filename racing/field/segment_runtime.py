@@ -175,15 +175,15 @@ class ProposalSafety:
         self.history=[(t,v) for t,v in self.history if now-t<=.50]
         self.history.append((now,previous_duty))
         recent=max(30.,100*cmd.motor_pwm,max(v for _,v in self.history))
-        vmax,stop,credit=(self.sp.v_max_mps,self.sp.front_stop_m,getattr(self.sp,"front_age_credit_s",0.))
+        vmax,stop_m,credit=(self.sp.v_max_mps,self.sp.front_stop_m,getattr(self.sp,"front_age_credit_s",0.))
         if recent>30:
             if self.pace is None:
                 return stop("high_speed_budget_missing")
             if not f.fresh(now,.18) or f.distance_m>1.:
                 return stop("high_speed_front_unknown")
-            vmax,stop,credit=self.pace.budget(recent)
+            vmax,stop_m,credit=self.pace.budget(recent)
         bound=self.last_front.distance_m-vmax*max(0.,now-self.last_front.captured_at_s-credit)
-        if bound<=stop+.02:
+        if bound<=stop_m+.02:
             return stop("front_clearance")
         for name in ("left","right"):
             s=getattr(sensors,name)
