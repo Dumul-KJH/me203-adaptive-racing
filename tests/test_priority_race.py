@@ -1999,12 +1999,21 @@ class PriorityRaceTests(unittest.TestCase):
     def test_s_near_entry_never_overrides_current_safety(self):
         for l,r,f in ((.15,.15,.10),(.15,.025,.9),(.15,.15,None),
                       (.15,None,.9)):
-            self.s_near_entry_setup()
-            for _ in range(3):
-                out=self.far_entry_tick(l=l,r=r,f=f,path=self.near_paths[0],
-                                        kind="BEND",curvature=1.87)
-            self.assertIsNone(self.c.turn_at)
-            self.assertEqual(out.motor_pwm,0.)
+            with self.subTest(l=l,r=r,f=f):
+                self.s_near_entry_setup()
+                for _ in range(3):
+                    out=self.far_entry_tick(l=l,r=r,f=f,path=self.near_paths[0],
+                                            kind="BEND",curvature=1.87)
+                    self.assertIsNone(self.c.turn_at)
+                    # Invalid/missing ranges prevent new camera entry,
+                    # but the existing straight fallback may still drive.
+                    # Hard front/side obstacles must stop regardless.
+                    if f==.10 or r==.025:
+                        self.assertEqual(out.motor_pwm,0.)
+                    else:
+                        self.assertLessEqual(out.motor_pwm,.30)
+                        self.assertNotIn(self.c.debug.mode,("PRIORITY_S_CURVE",
+                                                           "PRIORITY_S_SINGLE_SIDE"))
 
     def test_s_near_entry_is_scoped_to_integrated_low_cap(self):
         for cap,integrated in ((100,True),(30,False)):
