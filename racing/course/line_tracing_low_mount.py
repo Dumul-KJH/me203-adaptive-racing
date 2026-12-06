@@ -250,11 +250,15 @@ CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
 # from the near left wall), then a forward move that mainly keeps the heading.
 CENTER_BACK_END_CM = 15.0         # [CALIB] 13 -> 15, 12/04
 CENTER_BACK_MAX_S = 0.45          # safety limit per reverse (0.35 -> 0.45, 12/04; the car coasts after it)
-# Test mode: use a short full-right reverse with room for the car to coast.
+# Test mode: use a short right-steered reverse with room for the car to coast.
+CENTER_RIGHT_BACK_STEER = 0.82    # about 131 servo degrees at the default calibration
 CENTER_RIGHT_BACK_STEER_S = 0.12
 CENTER_RIGHT_BACK_MAX_S = 0.35
 CENTER_RIGHT_BACK_MIN_SIDE_CM = 4.5
 CENTER_RIGHT_BACK_LINE_CONFIRM = 3  # consecutive usable frames needed to end the reverse
+CENTER_FWD_REACQUIRE_S = 0.14      # maximum time since the tape was last seen
+CENTER_FWD_REACQUIRE_STEER = 0.22
+CENTER_FWD_REACQUIRE_MIN_CM = 7.0  # clearance on the side the car is turning toward
 CENTER_HEADING_FIRST_DEG = 5.0    # reverse corrects only the heading while it is off by more than this
 CENTER_FWD_K_Y = 0.3              # forward move: lateral gain (line following uses K_Y 0.85)
 CENTER_PWM = 34                   # [CALIB] motor % forward in a centring move (34 starts the car from rest at the start line)
@@ -824,6 +828,7 @@ class FinishAlignment:
         self.seen_fwd = False
         self.last_end = None             # line end (cm) when the line was last seen in CENTER_FWD
         self.creep_s = None              # blind creep time left after losing the line sideways
+        self.fwd_line_hint = None        # last tape timestamp and lateral position in CENTER_FWD
         self.psi = 0.0                   # last camera heading (rad)
         self.centre_rear = None          # corridor (or line) centre at the rear axle, cm, + = right
         self.has_sonar = False
@@ -889,12 +894,24 @@ class FinishAlignment:
     def _back_steer(self):
         if self.args.center_right_back:
             # With the wheels to the right, reversing turns the nose left.
-            return 1.0
+            return CENTER_RIGHT_BACK_STEER
         steer = -CENTER_K_PSI * self.psi
         if self.centre_rear is not None and abs(math.degrees(self.psi)) <= CENTER_HEADING_FIRST_DEG:
             # Add rear-axle centring once the heading is close.
             steer += CENTER_K_Y * self.centre_rear
         return float(np.clip(steer, -CENTER_STEER_LIMIT, CENTER_STEER_LIMIT))
+
+    def _forward_reacquire_steer(self, now, sides):
+        """Briefly aim at the last visible tape if that side still has clearance."""
+        if self.fwd_line_hint is None or sides is None:
+            return None
+        seen_at, lateral_cm = self.fwd_line_hint
+        if now - seen_at > CENTER_FWD_REACQUIRE_S or abs(lateral_cm) < 0.5:
+            return None
+        clearance = sides.get("right" if lateral_cm > 0 else "left")
+        if clearance is None or not CENTER_FWD_REACQUIRE_MIN_CM <= clearance <= CENTER_SIDE_MAX_CM:
+            return None
+        return math.copysign(CENTER_FWD_REACQUIRE_STEER, lateral_cm)
 
     def _light_zones(self, now, light, red_seen, green_seen):
         """Remember where the red light is and which green is background; count GO frames."""
@@ -998,7 +1015,7 @@ class FinishAlignment:
                       f"line {'seen' if line['found'] else 'NOT seen'}")
                 self.back_s = elapsed
                 self.seen_fwd = False
-                self.last_end = self.creep_s = None
+                self.last_end = self.creep_s = self.fwd_line_hint = None
                 nxt = "CENTER_STRAIGHT" if args.reapproach else "CENTER_FWD"
                 self.state, self.since, self.end_ready = nxt, now, 0
                 if too_close:
@@ -1056,6 +1073,8 @@ class FinishAlignment:
                 return 0.0, 0.0          # another re-approach: starts with the pause
 
         if self.state == "CENTER_FWD":
+            if args.center_right_back and line["found"]:
+                self.fwd_line_hint = (now, line["lateral_cm"])
             elapsed = now - self.since - CENTER_PAUSE_S
             if elapsed < 0:
                 self.end_ready = 0
@@ -1067,6 +1086,9 @@ class FinishAlignment:
                     self.state = "ALIGN_ABORT"
                     return 0.0, 0.0
                 if not line["found"] and wall_centre_cm(sides) is None:
+                    steer = self._forward_reacquire_steer(now, sides)
+                    if steer is not None:
+                        return steer, CENTER_PWM
                     print(f"[{now:5.2f}s] centring stopped: no usable line or side wall readings")
                     self.state = "ALIGN_ABORT"
                     return 0.0, 0.0
@@ -1115,7 +1137,10 @@ class FinishAlignment:
                     target = wall + slope * (self.view.near + SIDE_SENSOR_BEHIND_LENS_CM)
                 else:
                     target = line["lateral_cm"]
-                steer = CENTER_FWD_K_Y * target / ERROR_SCALE_CM + args.k_psi * self.psi
+                steer = CENTER_FWD_K_Y * target / ERROR_SCALE_CM
+                if not (args.center_right_back and wall is None and end is not None
+                        and end < CENTER_PSI_MIN_END_CM):
+                    steer += args.k_psi * self.psi
                 return (float(np.clip(steer, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT)),
                         CENTER_PWM)
             if self.state == "CENTER_BACK":
@@ -1278,7 +1303,7 @@ def main(argv=None, on_green=None):
                       help="centring: the older short back-and-forth moves")
     ap.set_defaults(reapproach=REAPPROACH)
     ap.add_argument("--center-right-back", action="store_true",
-                    help="test a short full-right reverse (requires --center --no-reapproach)")
+                    help="test a short right-steered reverse (requires --center --no-reapproach)")
     ap.add_argument("--reapproach-back-s", type=float, default=REAPPROACH_BACK_S,
                     help="straight reverse (s) after the heading-first reverse")
     ap.add_argument("--center-back-end-cm", type=float, default=CENTER_BACK_END_CM,
