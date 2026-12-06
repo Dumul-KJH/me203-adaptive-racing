@@ -107,7 +107,7 @@ class SPlanner:
 
     def plan(self, observations, previous=0., direction=0, *,
              left=None, right=None, observed_direction=0,
-             preview=False, allowed_sign=0):
+             preview=False, allowed_sign=0, turn_only=False):
         pts=tuple((x,y) for x,y in observations
                   if math.isfinite(x) and math.isfinite(y) and x>0.
                   and .15<=math.hypot(x,y)<=.85)
@@ -120,6 +120,11 @@ class SPlanner:
         count=min(16,max(6,math.ceil(extent/.05)))
         best=None
         for k0,k1,full in self.candidates:
+            # C6 is a single known-direction bend, not an S connector.
+            # Constrain both curvature knots only for that opt-in fit.
+            if turn_only and (direction not in (-1,1)
+                              or direction*k0<0. or direction*k1<0.):
+                continue
             path=full[:count]
             errors=[min((x-a)**2+(y-b)**2 for a,b in path) for x,y in pts]
             med=median(errors)
