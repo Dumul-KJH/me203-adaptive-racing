@@ -25,3 +25,6 @@ jobs:
           python -m racing.simulation.segment_runtime_bench --quick --profile 80/50 --entry-cap 80
           python -m racing.simulation.segment_runtime_bench --quick --profile 100/80 --entry-cap 80
           python -m racing.simulation.segment_runtime_bench --quick --profile 80/50 --entry-cap 80 --narrow-prefix
+          python -m racing.simulation.segment_runtime_bench --quick --profile low --entry-cap 30 --narrow-prefix --map-timeout
+          python -m racing.simulation.segment_runtime_bench --quick --profile 80/50 --entry-cap 50 --narrow-prefix --map-timeout
+          python -m racing.simulation.segment_runtime_bench --quick --profile 100/80 --entry-cap 80 --narrow-prefix --map-timeout
