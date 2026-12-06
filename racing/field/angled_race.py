@@ -585,7 +585,7 @@ def resolve_m1(data, tuning):
     return p,hw,sp,steering_map
 
 
-def run_once(data,tuning,battery,seconds,dry,label):
+def run_once(data,tuning,battery,seconds,dry,label,pace=None):
     from racing.field.hardware import open_hardware
     from racing.field.hooks import RecordingCarProxy,RecordingSonar,patched,recording_controller_class,servo_duty_fn
     from racing.field.race_session import CommandAdapter
@@ -593,6 +593,12 @@ def run_once(data,tuning,battery,seconds,dry,label):
     from racing.fusion import run_course as rc
 
     p,hwparams,sp,smap = resolve_m1(data,tuning)
+    if pace is not None:
+        from racing.field.angled_pace import PacedSupervisor
+        hwparams = replace(hwparams,max_duty=pace.straight_pct)
+        supervisor_class = PacedSupervisor
+    else:
+        supervisor_class = AngledSupervisor
     folder = new_run_dir(Path("logs/field"),"angled-"+label)
     end = "exception"
     rec = hw = None
@@ -605,13 +611,14 @@ def run_once(data,tuning,battery,seconds,dry,label):
             "calibration":asdict(AngledCalibration()),"tuning":asdict(tuning),
             "supervisor":asdict(sp),"steering_map":smap.describe(),
             "legacy_measurements_read_only":data,
-            "speed_bound_provisional":True},clock=hw.clock,video=False)
+            "speed_bound_provisional":True,
+            "pace":asdict(pace) if pace is not None else None},clock=hw.clock,video=False)
         rec.set_phase("RACE")
         rec.event("race_start",{"dry":dry,"max_run_s":seconds})
         car = RecordingCarProxy(hw.car,rec,servo_duty_fn(False))
         sonar = RecordingSonar(hw.sonar,rec)
         inner = AngledController(p,tuning=tuning)
-        cls = recording_controller_class(AngledSupervisor,rec,"angled",hw.clock)
+        cls = recording_controller_class(supervisor_class,rec,"angled",hw.clock)
         class StopRecordingController(cls):
             def step(self,sensors,track,now_s):
                 try:
@@ -627,7 +634,7 @@ def run_once(data,tuning,battery,seconds,dry,label):
                     rec.event("angled_terminal_stop",detail)
                     print("STOP detail:",json.dumps(detail,default=str),flush=True)
                     raise
-        controller = StopRecordingController(inner,sp)
+        controller = StopRecordingController(inner,sp,pace) if pace is not None else StopRecordingController(inner,sp)
         adapter = CommandAdapter(smap,hwparams,rec,True)
         with patched(rc,to_car_command=adapter):
             rc.race(car,dry,sonar,controller,hwparams,seconds,clock=hw.clock,
