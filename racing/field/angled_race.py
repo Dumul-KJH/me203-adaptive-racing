@@ -273,7 +273,7 @@ class AngledController:
                 self._reset_turn()
                 self._turn_dir, self._turn_started = turn, now_s
             self._turn_seen = now_s
-            self._turn_fraction = max(self._turn_fraction,fraction) if turn == old else fraction
+            self._turn_fraction = max(self._turn_fraction,fraction) if turn == old == 1 else fraction
             self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
         active = self._turn_dir
         exit_pending = False
@@ -309,10 +309,11 @@ class AngledController:
                         exit_pending = True
                 else:
                     self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
-            elif (outer is not None and self._turn_seen is not None and
+            elif ((l is not None or r is not None) and self._turn_seen is not None and
                   now_s-self._turn_seen <= c.turn_loss_hold_s):
-                # Brief loss of opening confirmation: retain direction but
-                # soften steering; never treat an unknown wall as confirmed.
+                # One fresh wall remains during a brief cue loss or S handoff.
+                # Taper steering while awaiting new evidence; both unknown
+                # walls already stop above. Expiry ends the trial.
                 exit_pending = True
             else:
                 return self._stop("ANGLED_TURN_EVIDENCE_LOST")
