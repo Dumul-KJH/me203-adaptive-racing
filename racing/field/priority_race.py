@@ -1770,7 +1770,9 @@ class PriorityRace(FusionController):
                 or track.perception_mode!="BEND" or track.confidence<.6
                 or self.cue_direction not in (0,d)
                 or not 0<=now-track.captured_at_s<=.15
-                or track.captured_at_s<=self.cue_stamp
+                or (track.captured_at_s<=self.cue_stamp and not (
+                    self.corner==4 and self.armed_direction==d and self.cue_direction==d
+                    and track.captured_at_s==self.cue_at==self.cue_stamp))
                 or self.path_steer_rad is None or d*self.path_steer_rad<.035
                 or not self._entry_bend_geometry(track,d)
                 or not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15)
@@ -1779,6 +1781,11 @@ class PriorityRace(FusionController):
                 or self._opening(raw_l.distance_m,raw_r.distance_m)
                 or self.guard_left.active or self.guard_right.active
                 or self.guard_left.contact or self.guard_right.contact):
+            return base
+        # Do not amplify a direction-constrained refit of an initially
+        # opposite path before TURN. Require the original signed fit.
+        raw_path=self._observed_path_steer(track)
+        if raw_path is None or d*raw_path<.035:
             return base
         # Signed path geometry and curvature must agree. Far bend
         # evidence is accepted only with real distributed points.
@@ -1815,8 +1822,8 @@ class PriorityRace(FusionController):
         blended=(1.-weight)*base+weight*camera
         if d*blended<=d*base:
             return base
-        # Short command-arc lateral allowance: keep 2 cm extra above
-        # the inner floor. Do not interpret it as swept body clearance.
+        # Short command-arc lateral allowance: retain the inner floor.
+        # Do not interpret it as swept body clearance.
         steer=_clamp(blended,-maximum*.45,maximum*.45)
         k=abs(math.tan(steer))/self.p.vehicle.wheelbase_m
         lateral=(1.-math.cos(.15*k))/k if k>1e-8 else 0.
