@@ -35,9 +35,9 @@ class AngledCalibration:
     range_m: float = 1.
     wall_max_m: float = .30
     near_m: float = .09
-    contact_m: float = .055
+    contact_m: float = .040
     # Provisional low-speed hard floor, only for the confirmed outer wall.
-    corner_outer_contact_m: float = .035
+    corner_outer_contact_m: float = .030
     nominal_centerline_radius_m: float = .38
     nominal_track_width_m: float = .45
     corner_full_lock_gap_m: float = .070
@@ -463,6 +463,31 @@ class AngledController:
         return ControlCommand(duty/100.,self._steer)
 
 
+@dataclass
+class AngledSupervisorParams(SupervisorParams):
+    # The front_stop_m budget already includes elapsed sensing latency.
+    # Reserve at least one control/actuation interval after the decision.
+    front_age_credit_s: float = 0.
+
+
+def low_speed_front_budget(speed_mps, coast_m, cycle_s, read_p95_s):
+    """Provisional 30%-cap budget, not a measured peak at 11.9 V.
+
+    A lower PWM command is NOT an instantaneous speed measurement. Retain
+    the highest measured-duty bound for all 25-30% commands until more
+    speed/coast rows exist. Count the elapsed acquisition delay only once.
+    """
+    values = (speed_mps, coast_m, cycle_s, read_p95_s)
+    if not all(math.isfinite(v) and v > 0 for v in values):
+        raise ValueError("positive finite motion and sonar measurements required")
+    vmax = max(.60,1.5*speed_mps)
+    delay = max(.14,cycle_s+read_p95_s)
+    reserve = .04
+    # Sensor-to-bumper 9 mm, coast factor 1.5, discretionary margin 20 mm.
+    stop = 1.5*coast_m+vmax*delay+.02+.009
+    return vmax,stop,max(0.,delay-reserve)
+
+
 class AngledSupervisor(SupervisedController):
     """Reuse the existing fault/loop/contact/clearance gate with angled evidence."""
 
@@ -482,6 +507,17 @@ class AngledSupervisor(SupervisedController):
             if self._timeouts["front"] >= 2 and (
                     last is None or last.distance_m > self.inner.c.front_turn_m):
                 super()._update_bound(s)
+
+    def _front_bound(self, now):
+        # Base supervisor subtracts v*age. The stop budget already includes
+        # that latency up to the credit; subtract only the excess. The
+        # resulting debug front_bound_m is budget-adjusted, not physical gap.
+        bound,source = super()._front_bound(now)
+        if bound is not None and self._bound is not None:
+            _,at,_ = self._bound
+            credit = getattr(self.sp,"front_age_credit_s",0.)
+            bound += self.sp.v_max_mps*min(max(0.,now-at),credit)
+        return bound,source
 
     def _open_evidence(self, side):
         return self.inner._evidence == (1 if side == "left" else -1)
@@ -532,18 +568,18 @@ def resolve_m1(data, tuning):
                         max_steering_rad=maximum)
     # Only these vehicle/speed fields are used by AngledController. Do not
     # export these compatibility params as the actual new sensor geometry.
-    # 30% speed was measured as an average at 11.2 V, not as peak at 11.9 V.
-    # Use a deliberately conservative provisional bound; higher caps are forbidden.
-    vmax = max(.60,1.5*row["speed_mps"])
-    delay = max(.14,float(data["ultrasonic"]["cycle_period_s"])
-                +float(data["ultrasonic"]["read_ms_p95"])/1000.)
-    # Low-speed track trial: reduce only the discretionary margin (50 ->
-    # 20 mm), retaining the inflated coast, speed, delay and bumper offset.
-    # Bound is still provisional until speed/coast are remeasured at 11.9 V.
-    stop = max(.17,1.5*row["coast_stop_m"]+vmax*delay+.02+.009)
+    # User corrected the 30% coast measurement from 37 mm to 3.7 mm.
+    # Never silently rewrite the user's local measurement file.
+    if math.isclose(float(row["coast_stop_m"]),.037,rel_tol=0.,abs_tol=1e-7):
+        raise ValueError("30% coast_stop_m still 0.037; user correction is 0.0037 m. Update local measurement with backup first.")
+    vmax,stop,credit = low_speed_front_budget(
+        float(row["speed_mps"]),float(row["coast_stop_m"]),
+        float(data["ultrasonic"]["cycle_period_s"]),
+        float(data["ultrasonic"]["read_ms_p95"])/1000.)
     p.speed = replace(p.speed,front_stop_m=stop)
-    sp = SupervisorParams(front_stop_m=stop,v_max_mps=vmax,front_reliable_range_m=1.,
-                          side_contact_m=AngledCalibration().corner_outer_contact_m)
+    sp = AngledSupervisorParams(front_stop_m=stop,v_max_mps=vmax,front_reliable_range_m=1.,
+                                side_contact_m=AngledCalibration().corner_outer_contact_m,
+                                front_age_credit_s=credit)
     if sp.problems():
         raise ValueError("; ".join(sp.problems()))
     return p,hw,sp,steering_map
@@ -651,8 +687,10 @@ def main(argv=None):
         parser.error("battery must be positive finite")
     data = json.loads(args.measurements.read_text())
     tuning = AngledTuning(kp=args.kp,kd=args.kd)
-    resolve_m1(data,tuning)
+    _,_,sp,_ = resolve_m1(data,tuning)
     print("M1: 30% MAX; camera OFF; original measurements read-only.")
+    print(f"Front budget {100*sp.front_stop_m:.2f} cm; speed bound {sp.v_max_mps:.3f} m/s; "
+          f"elapsed latency credit {1000*sp.front_age_credit_s:.0f} ms; provisional.")
     print("Place stationary car in the CENTER of a straight, both walls visible.")
     folder,end = run_once(data,tuning,args.battery,5.,True,args.label+"-dry")
     passed,why = dry_gate(folder,end)
