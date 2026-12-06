@@ -93,6 +93,9 @@ CURVE_OUTSIDE_CM = 3.00
 # CURVE_OUTSIDE_CM 2.85 was tuned on the car without it).
 APPROACH_RIGHT_CM = 0.0
 TARGET_MAX_CM = 2.7
+CURVE_PREVIEW_FULL_KAPPA = 0.035  # cm^-1 at full normalized curvature
+CURVE_PREVIEW_MAX_ADJUST_CM = 0.40
+CURVE_PREVIEW_FILTER_S = 0.12
 # [CALIB] Lost line in a corner. The camera only sees about 6-15 cm ahead, so
 # in a sharp bend the line can leave the image before the car has turned
 # enough (12/03 video). Instead of stopping at once, keep turning at full
@@ -251,13 +254,16 @@ CENTER_TRIES = 3                  # [CALIB] back-and-forth moves at most
 CENTER_BACK_END_CM = 15.0         # [CALIB] 13 -> 15, 12/04
 CENTER_BACK_MAX_S = 0.45          # safety limit per reverse (0.35 -> 0.45, 12/04; the car coasts after it)
 # Test mode: use a short right-steered reverse with room for the car to coast.
-CENTER_RIGHT_BACK_STEER = 0.75    # about 128 servo degrees at the default calibration
+CENTER_RIGHT_BACK_STEER = 0.75    # maximum steering magnitude in the tape-centering trial
 CENTER_RIGHT_BACK_STEER_S = 0.12
 CENTER_RIGHT_BACK_MIN_S = 0.20     # minimum powered reverse before tape can end the move
 CENTER_RIGHT_BACK_MAX_S = 0.35
 CENTER_RIGHT_BACK_MIN_SIDE_CM = 4.5
 CENTER_RIGHT_BACK_MAX_HEADING_DEG = 15.0  # reject steep features near the light
 CENTER_RIGHT_BACK_LINE_CONFIRM = 3  # consecutive usable frames needed to end the reverse
+CENTER_TAPE_CONFIRM = 3
+CENTER_TAPE_CHECK_S = 0.18        # time to confirm the tape after settling
+CENTER_TAPE_START_POSE_AGE_S = 0.50
 CENTER_FWD_REACQUIRE_S = 0.14      # maximum time since the tape was last seen
 CENTER_FWD_REACQUIRE_STEER = 0.22
 CENTER_FWD_REACQUIRE_MIN_CM = 7.0  # clearance on the side the car is turning toward
@@ -521,6 +527,26 @@ def detect_line(small, view, color_mask=None, min_contrast=None):
     return out
 
 
+def estimate_tape_curvature(line, view):
+    """Estimate signed ground-plane curvature in cm^-1 from the visible tape."""
+    rows, columns = line["rows"], line["xs"]
+    x = view.distance_at(rows)
+    mask = line["mask"]
+    usable = ((x >= view.near) & (x <= view.far)
+              & ~mask[rows, 0].astype(bool) & ~mask[rows, -1].astype(bool))
+    x = x[usable]
+    if x.size < 8 or np.ptp(x) < 5.0:
+        return None
+    y = view.lateral_at(columns[usable], x)
+    x = x - np.mean(x)
+    a, b, c = np.polyfit(x, y, 2)
+    residual = y - ((a * x + b) * x + c)
+    kappa = float(2 * a / (1 + b * b) ** 1.5)
+    if not math.isfinite(kappa) or abs(kappa) > 0.08 or np.std(residual) > 0.20:
+        return None
+    return kappa
+
+
 # =====================================================================
 # 3. Controller
 # =====================================================================
@@ -542,6 +568,7 @@ class LineController:
         self.headings = []               # (time, e_psi), oldest first
         self.prev_steer = 0.0            # the main loop steers straight while the line is lost
         self.target_cm = 0.0             # last wanted line position (for the log)
+        self.curve_adjustment_cm = 0.0
         self.raw_steer = 0.0             # last command before the rate limit (for the log)
 
     def delayed_heading(self, e_psi, dt):
@@ -553,12 +580,20 @@ class LineController:
             self.headings.pop(0)
         return self.headings[0][1]
 
-    def update(self, e_y, e_psi, dt):
-        # While turning right (steer > 0) the outside of the corner is on the left,
-        # so the camera should be left of the line: the line appears to the RIGHT
-        # (positive lateral). Same the other way round.
-        self.target_cm = float(np.clip(self.curve_outside_cm * self.prev_steer - self.approach_right_cm,
-                                       -TARGET_MAX_CM, TARGET_MAX_CM))
+    def update(self, e_y, e_psi, dt, curvature=None):
+        # Positive steering puts the corner outside to the left of the tape.
+        # Keep the steering-based target and add a bounded curvature correction.
+        adjustment_cm = 0.0
+        if curvature is not None:
+            bend = float(np.clip(curvature / CURVE_PREVIEW_FULL_KAPPA, -1.0, 1.0))
+            preview_cm = 0.5 * self.curve_outside_cm * (bend - self.prev_steer)
+            adjustment_cm = float(np.clip(preview_cm, -CURVE_PREVIEW_MAX_ADJUST_CM,
+                                         CURVE_PREVIEW_MAX_ADJUST_CM))
+        sample_dt = max(dt, 0.0)
+        alpha = sample_dt / (CURVE_PREVIEW_FILTER_S + sample_dt)
+        self.curve_adjustment_cm += alpha * (adjustment_cm - self.curve_adjustment_cm)
+        target = self.curve_outside_cm * self.prev_steer + self.curve_adjustment_cm - self.approach_right_cm
+        self.target_cm = float(np.clip(target, -TARGET_MAX_CM, TARGET_MAX_CM))
         e_y = float(np.clip(e_y - self.target_cm / ERROR_SCALE_CM, -1.5, 1.5))
         d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
         self.prev_e_y = e_y
@@ -831,7 +866,10 @@ class FinishAlignment:
         self.seen_fwd = False
         self.last_end = None             # line end (cm) when the line was last seen in CENTER_FWD
         self.creep_s = None              # blind creep time left after losing the line sideways
-        self.fwd_line_hint = None        # last tape timestamp and lateral position in CENTER_FWD
+        self.fwd_line_hint = None        # last tape timestamp and body offset in CENTER_FWD
+        self.tape_pose = self.last_tape_pose = None
+        self.tape_aligned_frames = 0
+        self.tape_reverse_steer = 0.0
         self.psi = 0.0                   # last camera heading (rad)
         self.centre_rear = None          # corridor (or line) centre at the rear axle, cm, + = right
         self.has_sonar = False
@@ -872,6 +910,10 @@ class FinishAlignment:
         """At the line end: centre with another move, or stop for good."""
         self.end_ready = self.back_line_ready = 0
         self.back_started_at = self.fwd_started_at = None
+        if self.args.center_right_back:
+            self.state, self.since = "CENTER_TAPE_CHECK", now
+            self.tape_aligned_frames = 0
+            return
         if self.args.center and self.has_sonar and self.args.reapproach:
             if not self._good_enough() and self.tries < REAPPROACH_TRIES:
                 self.tries += 1
@@ -895,10 +937,71 @@ class FinishAlignment:
         else:
             self._final(now)
 
+    def _observe_tape_pose(self, now, line):
+        self.tape_pose = None
+        if not line["found"]:
+            return
+        heading = line["e_psi"]
+        end = line.get("end_cm")
+        if abs(math.degrees(heading)) > CENTER_RIGHT_BACK_MAX_HEADING_DEG or (
+                end is not None and end < self.view.near + PARTIAL_MIN_CM + 0.5):
+            return
+        look_back = self.view.near + self.args.lens_to_body_center_cm
+        offset = line["lateral_cm"] - math.tan(heading) * look_back
+        self.tape_pose = (offset, heading)
+        self.last_tape_pose = (now, offset, heading)
+
+    def _tape_is_centered(self):
+        return (self.tape_pose is not None and abs(self.tape_pose[0]) <= CENTER_TOL_CM
+                and abs(math.degrees(self.tape_pose[1])) <= CENTER_HEADING_TOL_DEG)
+
+    def _tape_abort(self, now, reason):
+        print(f"[{now:5.2f}s] tape centring stopped: {reason}")
+        self.state = "ALIGN_ABORT"
+        return 0.0, 0.0
+
+    def _check_tape_center(self, now, sides):
+        elapsed = now - self.since
+        if elapsed < CENTER_PAUSE_S:
+            return 0.0, 0.0
+        if side_wall_too_close(sides, CENTER_RIGHT_BACK_MIN_SIDE_CM):
+            return self._tape_abort(now, "side wall too close")
+        self.tape_aligned_frames = self.tape_aligned_frames + 1 if self._tape_is_centered() else 0
+        if self.tape_aligned_frames >= CENTER_TAPE_CONFIRM:
+            offset, heading = self.tape_pose
+            print(f"[{now:5.2f}s] tape centred: body offset {offset:+.2f} cm, "
+                  f"heading {math.degrees(heading):+.1f} deg")
+            self.state, self.since = "SETTLE", now
+            return 0.0, 0.0
+        if elapsed < CENTER_PAUSE_S + CENTER_TAPE_CHECK_S or self.tape_aligned_frames:
+            return 0.0, 0.0
+        if self.tries >= CENTER_TRIES:
+            return self._tape_abort(now, "body position or heading is still outside tolerance")
+        if not self.has_sonar or not sides or any(sides.get(k) is None for k in ("left", "right")):
+            return self._tape_abort(now, "side clearance is unavailable")
+        if self.last_tape_pose is None:
+            return self._tape_abort(now, "body position relative to the tape is unavailable")
+        measured_at, offset, heading = self.last_tape_pose
+        if (now - measured_at > CENTER_TAPE_START_POSE_AGE_S
+                or (self.tries and measured_at < self.since + CENTER_PAUSE_S)):
+            return self._tape_abort(now, "body position relative to the tape is stale")
+        if abs(offset) <= CENTER_TOL_CM and abs(math.degrees(heading)) <= CENTER_HEADING_TOL_DEG:
+            return self._tape_abort(now, "the camera could not confirm the centered position")
+
+        # When reversing, steer opposite to the desired motion of the nose.
+        if abs(math.degrees(heading)) > CENTER_HEADING_TOL_DEG:
+            steer = -CENTER_K_PSI * heading
+        else:
+            steer = -CENTER_K_Y * offset
+        self.tape_reverse_steer = float(np.clip(steer, -CENTER_RIGHT_BACK_STEER, CENTER_RIGHT_BACK_STEER))
+        self.tries += 1
+        # The car has already settled. Keep just the steering pre-position time.
+        self.state, self.since = "CENTER_BACK", now - CENTER_PAUSE_S
+        return self.tape_reverse_steer, 0.0
+
     def _back_steer(self):
         if self.args.center_right_back:
-            # With the wheels to the right, reversing turns the nose left.
-            return CENTER_RIGHT_BACK_STEER
+            return self.tape_reverse_steer
         steer = -CENTER_K_PSI * self.psi
         if self.centre_rear is not None and abs(math.degrees(self.psi)) <= CENTER_HEADING_FIRST_DEG:
             # Add rear-axle centring once the heading is close.
@@ -973,6 +1076,8 @@ class FinishAlignment:
 
     def update(self, now, light, line, sides=None):
         args = self.args
+        if args.center_right_back:
+            self._observe_tape_pose(now, line)
         if (args.center_right_back and self.state.startswith("CENTER") and line["found"]
                 and abs(math.degrees(line["e_psi"])) > CENTER_RIGHT_BACK_MAX_HEADING_DEG):
             line = {"found": False}
@@ -990,7 +1095,13 @@ class FinishAlignment:
         if self.state == "FOLLOW" and self.end_ready >= LIGHT_CONFIRM:
             self._arrive(now)
         elif self.state == "FOLLOW" and max(self.red_ready, self.green_ready) >= LIGHT_CONFIRM:
-            self._final(now)     # backup: close to the light without a line end
+            if args.center_right_back:
+                self._arrive(now)
+            else:
+                self._final(now)     # backup: close to the light without a line end
+
+        if self.state == "CENTER_TAPE_CHECK":
+            return self._check_tape_center(now, sides)
 
         if self.state == "CENTER_BACK":
             elapsed = now - self.since - CENTER_PAUSE_S
@@ -1011,7 +1122,7 @@ class FinishAlignment:
             too_close = side_wall_too_close(sides, min_side_cm)
             if args.center_right_back:
                 # Require a usable line for several frames before driving forward again.
-                line_visible = line["found"] and (end is None or end >= CENTER_PSI_MIN_END_CM)
+                line_visible = self.tape_pose is not None and (end is None or end >= CENTER_PSI_MIN_END_CM)
                 self.back_line_ready = self.back_line_ready + 1 if line_visible else 0
                 done = (elapsed >= CENTER_RIGHT_BACK_MIN_S
                         and self.back_line_ready >= CENTER_RIGHT_BACK_LINE_CONFIRM)
@@ -1092,29 +1203,29 @@ class FinishAlignment:
                 return 0.0, 0.0          # another re-approach: starts with the pause
 
         if self.state == "CENTER_FWD":
-            if args.center_right_back and line["found"]:
-                self.fwd_line_hint = (now, line["lateral_cm"])
+            if args.center_right_back and self.tape_pose is not None:
+                self.fwd_line_hint = (now, self.tape_pose[0])
             elapsed = now - self.since - CENTER_PAUSE_S
             if elapsed < 0:
                 self.end_ready = 0
                 # The car is still rolling backwards: keep the reverse steering.
                 return self._back_steer(), 0.0
             if args.center_right_back:
-                if self.fwd_started_at is not None and now - self.fwd_started_at >= self.back_s:
-                    print(f"[{now:5.2f}s] forward reached reverse command time ({self.back_s:.2f} s)")
-                    self.state, self.since = "SETTLE", now
-                    return 0.0, 0.0
                 if side_wall_too_close(sides, CENTER_RIGHT_BACK_MIN_SIDE_CM):
-                    print(f"[{now:5.2f}s] centring stopped: side wall too close")
-                    self.state = "ALIGN_ABORT"
+                    return self._tape_abort(now, "side wall too close")
+                if (self._tape_is_centered() or self.end_ready >= LIGHT_CONFIRM
+                        or (self.fwd_started_at is not None and now - self.fwd_started_at >= self.back_s)):
+                    self._arrive(now)
                     return 0.0, 0.0
-                if not line["found"] and wall_centre_cm(sides) is None:
+                if self.tape_pose is None:
                     steer = self._forward_reacquire_steer(now, sides)
-                    if steer is not None:
-                        return self._center_forward(now, steer)
-                    print(f"[{now:5.2f}s] centring stopped: no usable line or side wall readings")
-                    self.state = "ALIGN_ABORT"
-                    return 0.0, 0.0
+                    if steer is None:
+                        return self._tape_abort(now, "no usable tape or clear side for a short recovery")
+                else:
+                    offset, heading = self.tape_pose
+                    steer = CENTER_FWD_K_Y * offset / ERROR_SCALE_CM + args.k_psi * heading
+                    steer = float(np.clip(steer, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT))
+                return self._center_forward(now, steer)
             if line["found"]:
                 self.seen_fwd = True
                 self.last_end = line.get("end_cm")
@@ -1160,10 +1271,7 @@ class FinishAlignment:
                     target = wall + slope * (self.view.near + SIDE_SENSOR_BEHIND_LENS_CM)
                 else:
                     target = line["lateral_cm"]
-                steer = CENTER_FWD_K_Y * target / ERROR_SCALE_CM
-                if not (args.center_right_back and wall is None and end is not None
-                        and end < CENTER_PSI_MIN_END_CM):
-                    steer += args.k_psi * self.psi
+                steer = CENTER_FWD_K_Y * target / ERROR_SCALE_CM + args.k_psi * self.psi
                 steer = float(np.clip(steer, -CENTER_FWD_STEER_LIMIT, CENTER_FWD_STEER_LIMIT))
                 return self._center_forward(now, steer)
             if self.state == "CENTER_BACK":
@@ -1317,7 +1425,7 @@ def main(argv=None, on_green=None):
                       help="centring: the older short back-and-forth moves")
     ap.set_defaults(reapproach=REAPPROACH)
     ap.add_argument("--center-right-back", action="store_true",
-                    help="test a short right-steered reverse (requires --center --no-reapproach)")
+                    help="test camera curvature preview and tape-centred alignment (requires --center --no-reapproach)")
     ap.add_argument("--reapproach-back-s", type=float, default=REAPPROACH_BACK_S,
                     help="straight reverse (s) after the heading-first reverse")
     ap.add_argument("--center-back-end-cm", type=float, default=CENTER_BACK_END_CM,
@@ -1327,6 +1435,9 @@ def main(argv=None, on_green=None):
     ap.add_argument("--lens-to-rear-axle-cm", type=float, default=LENS_TO_REAR_AXLE_CM)
     ap.add_argument("--lens-to-rear-bumper-cm", type=float, default=LENS_TO_REAR_BUMPER_CM)
     ap.add_argument("--lens-to-front-bumper-cm", type=float, default=LENS_TO_FRONT_BUMPER_CM)
+    ap.add_argument("--lens-to-body-center-cm", type=float,
+                    help="distance behind the lens to the body midpoint "
+                         "(default assumes the lens is at the front of the body)")
     ap.add_argument("--reverse-pwm", type=float, default=REVERSE_PWM)
     ap.add_argument("--reverse-max-s", type=float, default=REVERSE_LIMIT_S)
     ap.add_argument("--k-y", type=float, default=K_Y, help="lateral error gain")
@@ -1352,6 +1463,12 @@ def main(argv=None, on_green=None):
     args = ap.parse_args(argv)
     if args.center_right_back and (not args.center or args.reapproach):
         ap.error("--center-right-back requires --center --no-reapproach")
+    if args.lens_to_body_center_cm is None and args.lens_to_rear_bumper_cm is not None:
+        args.lens_to_body_center_cm = args.lens_to_rear_bumper_cm / 2
+    if args.center_right_back and (args.lens_to_body_center_cm is None
+            or args.lens_to_rear_bumper_cm is None
+            or not 0 <= args.lens_to_body_center_cm <= args.lens_to_rear_bumper_cm):
+        ap.error("--lens-to-body-center-cm must be within the body behind the lens")
     if not (math.isfinite(args.k_y) and math.isfinite(args.k_psi) and args.k_y >= 0 and args.k_psi >= 0
             and math.isfinite(args.heading_delay_s) and 0 <= args.heading_delay_s <= 0.5
             and math.isfinite(args.max_steer_rate) and 0 <= args.max_steer_rate <= 20
@@ -1417,7 +1534,8 @@ def main(argv=None, on_green=None):
                   "sonar_left_cm", "sonar_right_cm", "centre_rear_cm",
                   "threshold", "floor_median", "why_not_found",
                   "us_left_cm", "us_right_cm", "us_front_cm",
-                  "us_left_age_ms", "us_right_age_ms", "us_front_age_ms"])
+                  "us_left_age_ms", "us_right_age_ms", "us_front_age_ms",
+                  "tape_curvature_cm_inv", "curve_preview_cm", "body_tape_error_cm", "body_tape_heading_deg"])
 
     src = car = sonar = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
@@ -1428,6 +1546,9 @@ def main(argv=None, on_green=None):
         print(f"Light stop: line end <= {args.stop_end_cm:.1f} cm ahead of the lens "
               f"(backup: colour area below row {args.stop_row:.2f}), "
               f"centring with side ultrasonics {'on' if args.center else 'off'}")
+    if args.center_right_back:
+        print(f"Curvature preview on; tape alignment uses the body midpoint "
+              f"{args.lens_to_body_center_cm:.1f} cm behind the lens")
     print(f"Lost-line search: {args.lost_turn_s:.1f} s, follows the exit side when "
           f"|lateral| >= {LOST_EDGE_FRACTION * near_half_cm:.1f} cm")
 
@@ -1517,10 +1638,13 @@ def main(argv=None, on_green=None):
                 lost_since, hold_steer = now, steer
             elif line["found"] or command is not None:
                 lost_since = None
+            curvature = None
             if command is not None:
                 steer, speed = command
             elif following:
-                steer = ctrl.update(line["e_y"], line["e_psi"], dt)
+                if args.center_right_back:
+                    curvature = estimate_tape_curvature(line, view)
+                steer = ctrl.update(line["e_y"], line["e_psi"], dt, curvature)
                 speed = speed_for(steer)
                 if line.get("end_cm") is not None:
                     speed = min(speed, SPEED_CURVE)     # line end in sight: approach slowly
@@ -1551,6 +1675,7 @@ def main(argv=None, on_green=None):
 
             # ---- Logging ----
             loop_ms = (time.perf_counter() - loop_t0) * 1e3
+            body_pose = finish.tape_pose if finish is not None else None
             log.writerow([f"{now:.3f}", src.name if offline else frame_i, state,
                           int(line["found"]),
                           f"{line['e_y']:.3f}" if line["found"] else "",
@@ -1576,7 +1701,11 @@ def main(argv=None, on_green=None):
                           *[f"{readings[k][0]:.1f}" if k in readings and readings[k][0] is not None
                             else "" for k in ("left", "right", "front")],
                           *[f"{readings[k][1] * 1e3:.0f}" if k in readings and readings[k][1] < 1e6
-                            else "" for k in ("left", "right", "front")]])
+                            else "" for k in ("left", "right", "front")],
+                          f"{curvature:.5f}" if curvature is not None else "",
+                          f"{ctrl.curve_adjustment_cm:.2f}" if following and args.center_right_back else "",
+                          f"{body_pose[0]:.2f}" if body_pose is not None else "",
+                          f"{math.degrees(body_pose[1]):.2f}" if body_pose is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
