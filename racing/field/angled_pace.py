@@ -40,7 +40,7 @@ class PacePlan:
 
     def __post_init__(self):
         if not (all(math.isfinite(v) and v > 0 for k,v in vars(self).items()
-                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled','exit_flow_enabled'))
+                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled','exit_flow_enabled','adaptive_exit_enabled','early_turn_v2_enabled'))
                 and 30 <= self.straight_pct <= 100
                 and 25 <= self.corner_pct <= min(self._corner_limit(),self.straight_pct)
                 and self.speed30_mps < self.speed80_est_mps < self.speed100_est_mps):
@@ -86,6 +86,8 @@ class FastPacePlan(PacePlan):
     corner_preview_enabled: int = 1
     early_turn_enabled: int = 0
     exit_flow_enabled: int = 0
+    adaptive_exit_enabled: int = 0
+    early_turn_v2_enabled: int = 0
 
     def _corner_limit(self):
         return 60.
@@ -101,7 +103,9 @@ class FastPacePlan(PacePlan):
                 and 0 < self.arc_relax_fraction <= .08
                 and 0 < self.accel_pct_s <= 150.
                 and all(type(v) is int and v in (0,1) for v in
-                        (self.side_recheck_enabled,self.front_recheck_enabled,self.corner_preview_enabled,self.early_turn_enabled,self.exit_flow_enabled))):
+                        (self.side_recheck_enabled,self.front_recheck_enabled,self.corner_preview_enabled,self.early_turn_enabled,self.exit_flow_enabled,self.adaptive_exit_enabled,self.early_turn_v2_enabled))
+                and (not self.adaptive_exit_enabled or self.exit_flow_enabled)
+                and (not self.early_turn_v2_enabled or self.early_turn_enabled)):
             raise ValueError("fast pace parameters outside trial envelope")
 
 
@@ -129,6 +133,8 @@ class PaceDebug(SupervisedDebug):
     exit_flow_active: bool = False
     exit_flow_pred_m: float = 0.
     exit_flow_target_pct: float = 0.
+    exit_flow_reason: str = ""
+    exit_flow_recenter_delta_m: float = 0.
 
 
 def corrected_copy(data):
@@ -180,6 +186,10 @@ class PacedSupervisor(AngledSupervisor):
         self._exit_flow_samples={}
         self._exit_flow_pred=0.
         self._exit_flow_target_pct=0.
+        self._exit_flow_reason=""
+        self._exit_flow_pair=None
+        self._exit_flow_delta=0.
+        self._exit_flow_wait_stamps=None
 
     def _clear_arc(self):
         self._arc_key=None
@@ -503,7 +513,101 @@ class PacedSupervisor(AngledSupervisor):
         self._corner_phase="corner_entry"
         return entry,"corner_entry_limit",False
 
+    def _adaptive_exit_target(self,base,sensors,now):
+        """V8: a temporary pace limit does not discard the confirmed exit.
+        Reassess only on distinct fresh echoes. No acceleration on a near
+        wall, new opening, lost side, preview, or insufficient front range.
+        """
+        p,c=self.pace,self.inner.c
+        b=self.inner.debug
+        duty=base.motor_pwm*100.
+        self._exit_flow_pred=0.
+        self._exit_flow_target_pct=0.
+        self._exit_flow_reason=""
+        if now>=self._exit_flow_until:
+            self._clear_exit_flow()
+            return None
+        l,r,f=sensors.left,sensors.right,sensors.front
+        if (duty<=0 or b.mode!="ANGLED_PAIR" or b.turn_dir or b.opening_side
+                or b.near_wall or self.inner._lead_active or now<self._preview_until):
+            self._clear_exit_flow()
+            self._exit_flow_reason="new_turn_or_near"
+            return duty,"exit_flow_cancel",False
+        def wait(reason):
+            self._exit_flow_reason=reason
+            self._exit_flow_wait_stamps=(l.captured_at_s,r.captured_at_s,f.captured_at_s)
+            return duty,"exit_flow_wait",False
+        if not (all(s.fresh(now,c.max_age_s) for s in (l,r))
+                and abs(l.captured_at_s-r.captured_at_s)<=.10
+                and c.near_m<l.distance_m<=c.wall_max_m and c.near_m<r.distance_m<=c.wall_max_m):
+            self._clear_exit_flow()
+            self._exit_flow_reason="side_unknown"
+            return duty,"exit_flow_cancel",False
+        stamps=(l.captured_at_s,r.captured_at_s)
+        error=abs(c.offset_gain*(l.distance_m-r.distance_m-c.left_ref_m+c.right_ref_m))
+        old_pair=self._exit_flow_pair
+        if old_pair is None:
+            self._exit_flow_pair=(stamps,error)
+        elif all(a>b for a,b in zip(stamps,old_pair[0])):
+            self._exit_flow_delta=old_pair[1]-error
+            self._exit_flow_pair=(stamps,error)
+        predicted=[]
+        for name,sample,ref in (("left",l,c.left_ref_m),("right",r,c.right_ref_m)):
+            old=self._exit_flow_samples.get(name)
+            stamp,d=sample.captured_at_s,sample.distance_m
+            if old is None:
+                rate=0.
+            elif stamp>old[0]:
+                interval=stamp-old[0]
+                rate=min(0.,(d-old[1])/interval) if .04<=interval<=.15 else -1.
+            elif stamp==old[0]:
+                rate=old[2]
+            else:
+                self._clear_exit_flow()
+                self._exit_flow_reason="timestamp"
+                return duty,"exit_flow_cancel",False
+            self._exit_flow_samples[name]=(stamp,d,rate)
+            # On the far side, shrinking range while recentering can be
+            # normal. Only shorten the forecast if BOTH walls have supplied
+            # a new coherent pair and the centering error is improving.
+            horizon=.14
+            if (self._exit_flow_delta>.005 and d>=ref
+                    and self._exit_flow_pair[0]==stamps):
+                horizon=.08
+            predicted.append(d+rate*horizon)
+        gap=min(predicted)
+        self._exit_flow_pred=gap
+        if min(l.distance_m,r.distance_m)<=.105 or gap<=.105:
+            return wait("side_margin")
+        if not (abs(l.distance_m-c.left_ref_m)<=.10
+                and abs(r.distance_m-c.right_ref_m)<=.10
+                and abs(base.steering_rad)<=.26):
+            return wait("alignment")
+        if not (f.fresh(now,c.max_age_s) and .65<f.distance_m<=c.range_m):
+            return wait("front_missing_or_near")
+        if self._exit_flow_wait_stamps is not None:
+            if not all(a>b for a,b in zip((*stamps,f.captured_at_s),self._exit_flow_wait_stamps)):
+                self._exit_flow_reason="await_fresh_after_wait"
+                return duty,"exit_flow_wait",False
+            self._exit_flow_wait_stamps=None
+        q_gap=max(0.,min(1.,(gap-.105)/.045))
+        q_steer=max(0.,min(1.,(.26-abs(base.steering_rad))/.16))
+        # Recenter progress may raise the intermediate cap, but never
+        # above the original 60% envelope or the clearance-derived cap.
+        q=min(q_gap,q_steer)
+        if self._exit_flow_delta>.005:
+            q=min(q_gap,max(q_steer,.35))
+        target=min(p.straight_pct,35.+25.*q)
+        if not (self._eligible_front(f,now,target,.15)
+                and self._eligible_front(f,now,self._pace_recent_pct,.12)):
+            return wait("front_budget")
+        self._exit_flow_target_pct=max(duty,target)
+        self._exit_flow_reason="recenter_improving" if self._exit_flow_delta>.005 else "clearance"
+        return self._exit_flow_target_pct,"exit_flow_recenter",False
+
     def _exit_flow_target(self,base,sensors,now):
+        if self.pace.adaptive_exit_enabled:
+            return self._adaptive_exit_target(base,sensors,now)
         """Accelerate while the existing PD recenters after confirmed exit.
         Ray trends are warnings, not body velocity. Do not alter steering,
         front budget or zero commands. Cancel on ambiguity or closing gap.
@@ -589,6 +693,10 @@ class PacedSupervisor(AngledSupervisor):
             self._straight_stamps=None
             return base_pct,"corner_preview_brake",False
         flow=self._exit_flow_target(base,sensors,now)
+        if flow is not None and flow[1]=="exit_flow_wait":
+            self._straight_count=0
+            self._straight_stamps=None
+            return flow
         if flow is not None and flow[1]=="exit_flow_cancel":
             self._straight_count=0
             self._straight_stamps=None
@@ -719,7 +827,7 @@ class PacedSupervisor(AngledSupervisor):
                     and b.mode=="ANGLED_PAIR" and base.motor_pwm>0
                     and not b.near_wall and not b.opening_side):
                 self._clear_exit_flow()
-                self._exit_flow_until=now_s+.65
+                self._exit_flow_until=now_s+(1.0 if p.adaptive_exit_enabled else .65)
                 # First exit tick can already compare to the previous paired
                 # observation; a retained sample never creates a new slope.
                 for name,old in prior_exit_samples.items():
@@ -747,7 +855,9 @@ class PacedSupervisor(AngledSupervisor):
                                  early_turn_source=self.inner._lead_source,
                                  exit_flow_active=now_s<self._exit_flow_until,
                                  exit_flow_pred_m=self._exit_flow_pred,
-                                 exit_flow_target_pct=self._exit_flow_target_pct)
+                                 exit_flow_target_pct=self._exit_flow_target_pct,
+                                 exit_flow_reason=self._exit_flow_reason,
+                                 exit_flow_recenter_delta_m=self._exit_flow_delta)
             return ControlCommand(target/100.,base.steering_rad)
         b=self.inner.debug
         raw=(sensors.left,sensors.right,sensors.front)
@@ -800,6 +910,8 @@ def main(argv=None):
     ap.add_argument("--no-corner-preview",action="store_true",help="disable side trend early braking")
     ap.add_argument("--early-turn",action="store_true",help="opt-in V6 bounded paired-trend early steering")
     ap.add_argument("--exit-flow",action="store_true",help="opt-in V7 simultaneous PD recentering and bounded acceleration")
+    ap.add_argument("--adaptive-exit",action="store_true",help="opt-in V8 retry exit acceleration on fresh echoes")
+    ap.add_argument("--early-turn-v2",action="store_true",help="opt-in V8 opening plus outer trend preview")
     ap.add_argument("--accept-estimated",action="store_true",
                     help="explicit acknowledgement of unverified high-speed model")
     ap.add_argument("--measurements",type=Path,default=Path("config/field_measurements.json"))
@@ -813,6 +925,10 @@ def main(argv=None):
         ap.error("battery must be positive finite")
     if args.corner>args.straight:
         ap.error("corner exceeds straight cap")
+    if args.adaptive_exit and not args.exit_flow:
+        ap.error("adaptive exit requires --exit-flow")
+    if args.early_turn_v2 and not args.early_turn:
+        ap.error("early-turn-v2 requires --early-turn")
     if (args.early_turn or args.exit_flow) and not args.fast:
         ap.error("early turn and exit flow require --fast")
     if args.corner>40 and not args.fast:
@@ -832,14 +948,16 @@ def main(argv=None):
                      front_recheck_enabled=int(not args.no_front_recheck),
                      corner_preview_enabled=int(not args.no_corner_preview),
                      early_turn_enabled=int(args.early_turn),
-                     exit_flow_enabled=int(args.exit_flow))
+                     exit_flow_enabled=int(args.exit_flow),
+                     adaptive_exit_enabled=int(args.adaptive_exit),
+                     early_turn_v2_enabled=int(args.early_turn_v2))
     tuning=AngledTuning()
     resolve_m1(data,tuning)
     print("PACED: provisional motion model, no camera. Original file unchanged.")
     print("Coast user correction: 30=0.37 mm, 80=2 mm, 100=2.5 mm.")
     print(f"Straight cap {pace.straight_pct:g}%, corner cap {pace.corner_pct:g}%; fast={args.fast}, acceleration={pace.accel_pct_s:g} pct/s.")
     if args.fast:
-        print(f"FAST V{7 if pace.exit_flow_enabled else (6 if pace.early_turn_enabled else 5)}: side_recheck={pace.side_recheck_enabled}, front_recheck={pace.front_recheck_enabled}, corner_preview={pace.corner_preview_enabled}, phased_corner={int(pace.corner_pct>40)}, early_turn={pace.early_turn_enabled}, exit_flow={pace.exit_flow_enabled}")
+        print(f"FAST V{8 if (pace.adaptive_exit_enabled or pace.early_turn_v2_enabled) else (7 if pace.exit_flow_enabled else (6 if pace.early_turn_enabled else 5))}: side_recheck={pace.side_recheck_enabled}, front_recheck={pace.front_recheck_enabled}, corner_preview={pace.corner_preview_enabled}, phased_corner={int(pace.corner_pct>40)}, early_turn={pace.early_turn_enabled}, exit_flow={pace.exit_flow_enabled}, adaptive_exit={pace.adaptive_exit_enabled}, early_turn_v2={pace.early_turn_v2_enabled}")
     for duty in sorted({30,pace.straight_pct,pace.corner_pct}):
         v,stop,_=pace.budget(duty)
         print(f"PWM {duty:g}%: provisional speed bound {v:.3f} m/s, front budget {100*stop:.2f} cm")
