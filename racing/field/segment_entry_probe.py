@@ -1,4 +1,4 @@
-"""Motor-free first-entry evidence collection, with simulated green release.
+"""Motor-free first-entry evidence collection, with invocation-only start.
 
 This probe never opens a motor, servo or camera. It records the complete
 arrival-time sequence, including TIMEOUT/INVALID, and stops at a paired
@@ -23,14 +23,14 @@ def probe(sonar,clock,max_seconds=8.,ready_seconds=.65,echo=print):
         name=NAMES[i%3];i+=1
         samples[name]=sonar.read(name)
         now=clock()
-        green=not released and now-begin>=ready_seconds and state.ready_pairs>=2
-        released=released or green
         sensors=SensorData(*(samples[n] for n in NAMES))
-        out=state.feed(sensors,now,green=green)
-        rows.append(dict(now_s=now,green=green,state=asdict(out),
+        out=state.feed(sensors,now)
+        ready=not released and out.state=="ENTRY_PAIR"
+        released=released or ready
+        rows.append(dict(now_s=now,start_ready=ready,state=asdict(out),
                          samples={n:dict(captured_at_s=s.captured_at_s,status=s.status.value,
                                           distance_m=s.distance_m) for n,s in samples.items()}))
-        if green:
+        if ready:
             echo("RELEASE: gently push forward by hand; motor must remain disconnected.")
         if out.state in ("FAILED","SYNC_CANDIDATE"):
             break
