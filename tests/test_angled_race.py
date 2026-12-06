@@ -86,6 +86,56 @@ class TestAngledRace(unittest.TestCase):
         self.assertEqual(self.inner.debug.turn_dir,1)
         self.assertAlmostEqual(cmd.steering_rad,.92*.3844)
 
+    def test_front_assisted_left_starts_early_at_two_near_echoes(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        cmd=self.step(10.0962,left=.364,front=.587,right=.163)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertAlmostEqual(cmd.steering_rad,.3844)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+
+    def test_front_assisted_left_holds_across_two_far_echoes(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        self.step(10.1924,left=.595,front=.352,right=.286)
+        for at,front,right in ((10.2886,.8247,.2482),
+                               (10.3848,.8222,.2518),
+                               (10.4810,.3037,.2601)):
+            cmd=self.step(at,left=None,front=front,right=right)
+            self.assertEqual(self.inner.debug.turn_dir,1)
+            self.assertAlmostEqual(cmd.steering_rad,.3844)
+            self.assertAlmostEqual(cmd.motor_pwm,.25)
+
+    def test_front_assist_releases_when_pair_returns(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        self.step(10.1924)
+        self.assertFalse(self.inner._front_left_assist)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
+
+    def test_front_assist_expires_without_near_echo(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        for i in range(1,5):
+            self.step(10.0962+i*.0962,left=None,front=.85,right=.24)
+        self.assertFalse(self.inner._front_left_assist)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+
+    def test_front_assist_does_not_count_duplicate_echo(self):
+        s=state(10.,left=.73,front=.61,right=.165)
+        self.inner.step(s,TrackState(10.),10.)
+        s=SensorData(sample(10.0962,.37),s.front,sample(10.0962,.16))
+        self.inner.step(s,TrackState(10.0962),10.0962)
+        self.assertFalse(self.inner._front_left_assist)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+
+    def test_front_assist_does_not_override_close_front_stop(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        cmd=self.step(10.1924,left=.65,front=.19,right=.24)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_FRONT_STOP")
+        self.assertFalse(self.inner._front_left_assist)
+
     def test_open_count_needs_new_sample(self):
         s=state(10.,left=.6,front=.48,right=.15)
         self.inner.step(s,TrackState(10.),10.)
