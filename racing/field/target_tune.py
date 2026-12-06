@@ -83,6 +83,7 @@ class Tuning:
     turn_clearance_kp: float = 6.
     turn_clearance_kd: float = .20
     s_curve_path: bool = False  # measured-profile rolling C4+C5 planner
+    approach_preview: bool = False  # opt-in bounded pre-turn camera steering
 
     def validate(self):
         ranges = {
@@ -132,6 +133,9 @@ class Tuning:
         if type(self.s_curve_path) is not bool or (self.s_curve_path and not (
                 self.path_turn and self.priority_side_near_m and self.progressive_turn)):
             raise ValueError("s_curve_path requires measured priority clearance, path_turn and progressive_turn")
+        if type(self.approach_preview) is not bool or (self.approach_preview and not (
+                self.path_turn and self.priority_side_near_m and self.s_curve_path)):
+            raise ValueError("approach_preview requires measured integrated priority profile")
         if type(self.camera_immediate_turn) is not bool:
             raise ValueError("camera_immediate_turn must be a boolean")
         if self.camera_immediate_turn and not (self.priority_control and self.progressive_turn):
