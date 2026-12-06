@@ -9,13 +9,13 @@ Run (Raspberry Pi, with ~/venvs/mecha activated):
     python3 line_tracing.py --dry            # camera + vision only, motors off (calibration, prints values)
     python3 line_tracing.py                  # real run (Enter to start, Ctrl+C to stop)
     python3 line_tracing.py --save-every 5   # run and save an annotated image every 5 frames
-Alignment trial (enable only when the area behind the car is clear):
+Camera-only alignment trial (enable only when the area behind the car is clear):
     python3 -m racing.course.line_tracing --center --dry --show
     python3 -m racing.course.line_tracing --center --save-every 5
 Offline test (works on a PC too, no motors/camera needed):
     python3 line_tracing.py --images <image folder> --save-every 1
 Curve following uses the measured lens-to-rear-axle distance (see --curve-follow).
-Use --recover-line in practice with clear space behind the car for one short reverse attempt.
+Use --recover-line in practice with clear space behind the car for one short reverse per tape loss.
 Camera frames default to a 180-degree rotation for the downward mount.
 Image folders default to normal orientation because saved debug images are already corrected.
 
@@ -123,7 +123,6 @@ ALIGN_PRESTEER_S = 0.12
 ALIGN_REVERSE_MIN_S = 0.20
 ALIGN_REVERSE_MAX_S = 0.35
 ALIGN_MAX_TRIES = 3
-ALIGN_SIDE_MIN_CM = 4.5
 ALIGN_REVERSE_PWM = 30
 ALIGN_FORWARD_PWM = 34
 ALIGN_MIN_TAPE_SPAN = 0.45       # Initial image threshold: fraction of image height
@@ -389,23 +388,11 @@ class TapeAlignment:
         self.enter("ALIGN_ABORT", now)
         return 0.0, 0.0, None
 
-    @staticmethod
-    def side_clear(sides):
-        return sides is not None and all(
-            value is not None and value >= ALIGN_SIDE_MIN_CM for value in sides
-        )
-
-    def step(self, now, pose, sides, green, red_row):
+    def step(self, now, pose, green, red_row):
         """Return steering, signed duty and an optional motor pulse duration."""
         elapsed = now - self.since
         if green:
             return self.abort(now, "green appeared before alignment finished")
-
-        if sides is not None and any(
-            value is not None and value < ALIGN_SIDE_MIN_CM for value in sides
-        ):
-            return self.abort(now, "side wall too close")
-        sides_ok = self.side_clear(sides)
 
         if self.state == "CENTER_CHECK":
             if elapsed < ALIGN_SETTLE_S:
@@ -429,8 +416,6 @@ class TapeAlignment:
                 pose = self.before_stop
             if pose is None:
                 return self.abort(now, "no reliable tape pose")
-            if not sides_ok:
-                return self.abort(now, "both side ranges are required")
             offset, heading = pose
             if abs(offset) <= ALIGN_OFFSET_CM and abs(math.degrees(heading)) <= ALIGN_HEADING_DEG:
                 return self.abort(now, "centred pose was not confirmed after stopping")
@@ -443,16 +428,12 @@ class TapeAlignment:
             return self.steer, 0.0, None
 
         if self.state == "CENTER_PRESTEER":
-            if not sides_ok:
-                return self.abort(now, "lost a side range before reversing")
             if elapsed < ALIGN_PRESTEER_S:
                 return self.steer, 0.0, None
             self.enter("CENTER_BACK", now)
             return self.steer, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
 
         if self.state == "CENTER_BACK":
-            if not sides_ok:
-                return self.abort(now, "lost a side range while reversing")
             self.streak = self.streak + 1 if elapsed >= ALIGN_REVERSE_MIN_S and pose is not None else 0
             if elapsed >= ALIGN_REVERSE_MAX_S or (elapsed >= ALIGN_REVERSE_MIN_S
                                                  and self.streak >= ALIGN_FRAMES):
@@ -464,11 +445,11 @@ class TapeAlignment:
         if self.state == "CENTER_BACK_SETTLE":
             if elapsed < ALIGN_SETTLE_S:
                 return self.steer, 0.0, None
-            if not sides_ok or pose is None:
-                return self.abort(now, "no reliable tape or side range for forward correction")
+            if pose is None:
+                return self.abort(now, "no reliable tape for forward correction")
             offset, heading = pose
             if (abs(offset) <= ALIGN_OFFSET_CM and abs(math.degrees(heading)) <= ALIGN_HEADING_DEG
-                    or self.back_duration <= 0 or red_row >= self.stop_row):
+                    or self.back_duration <= 0 or not 0 <= red_row < self.stop_row):
                 self.enter("CENTER_CHECK", now)
                 return self.steer, 0.0, None
             self.enter("CENTER_FORWARD", now)
@@ -477,9 +458,9 @@ class TapeAlignment:
             return self.steer, ALIGN_FORWARD_PWM, self.back_duration
 
         if self.state == "CENTER_FORWARD":
-            if not sides_ok or pose is None:
-                return self.abort(now, "lost tape or side range while correcting forward")
-            if elapsed >= self.back_duration or red_row >= self.stop_row:
+            if pose is None:
+                return self.abort(now, "lost tape while correcting forward")
+            if elapsed >= self.back_duration or not 0 <= red_row < self.stop_row:
                 self.enter("CENTER_CHECK", now)
                 return self.steer, 0.0, None
             return self.steer, ALIGN_FORWARD_PWM, None
@@ -495,7 +476,7 @@ class LineRecovery:
     def __init__(self):
         self.state = "FOLLOW"
         self.last_seen = None
-        self.attempted = False
+        self.attempts = 0
         self.steer = 0.0
         self.since = 0.0
         self.streak = 0
@@ -505,13 +486,15 @@ class LineRecovery:
         self.state, self.since, self.streak = state, now, 0
 
     def start(self, now):
-        if self.state != "FOLLOW" or self.attempted or self.last_seen is None:
+        if self.state != "FOLLOW" or self.last_seen is None:
             return False
         seen_at, offset = self.last_seen
         # An offset inside the follow deadband does not give a reliable search direction.
         threshold = FOLLOW_LATERAL_DEADBAND * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2))
         if now - seen_at > ALIGN_LOOKBACK_S or abs(offset) <= threshold:
             return False
+        self.last_seen = None  # Another recovery requires a fresh sighting during forward tracking.
+        self.reason = ""
         self.steer = -math.copysign(RECOVERY_STEER, offset)
         self.enter("RECOVERY_STOP", now)
         return True
@@ -542,8 +525,7 @@ class LineRecovery:
                 self.enter("FOLLOW", now)
                 return 0.0, 0.0, None
             if elapsed >= ALIGN_PRESTEER_S:
-                # Only issuing reverse consumes the run's attempt; the tape may return while stopped.
-                self.attempted = True
+                self.attempts += 1
                 self.enter("RECOVERY_BACK", now)
                 return self.steer, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
             return self.steer, 0.0, None
@@ -756,28 +738,6 @@ class Car:
         self.GPIO.cleanup()
 
 
-def open_side_sonar():
-    import RPi.GPIO as GPIO
-    from racing.fusion.params import HardwareParams
-    from racing.fusion.sonar import UltrasonicReader
-
-    hw = HardwareParams()
-    pins = {"left": hw.left_pins, "right": hw.right_pins}
-    used = [pin for pair in pins.values() for pin in pair]
-    if None in used or len(set(used)) != len(used) or set(used) & {DIR_PIN, PWM_PIN, SERVO_PIN}:
-        raise ValueError("Invalid side ultrasonic pins in racing/fusion/params.py")
-    GPIO.setmode(GPIO.BCM)
-    return UltrasonicReader(GPIO, pins, hw, max_range_m=0.25)
-
-
-def read_side_clearances(sonar):
-    from racing.interfaces import RangeStatus
-
-    samples = [sonar.read(name) for name in ("left", "right")]
-    return tuple(sample.distance_m * 100 if sample.status == RangeStatus.OK else None
-                 for sample in samples)
-
-
 # =====================================================================
 # 5. Image input (Pi camera / image folder)
 # =====================================================================
@@ -875,13 +835,13 @@ def main():
     ap.add_argument("--no-wait", action="store_true", help="start immediately without Enter")
     ap.add_argument("--curve-follow", action="store_true", help="aim the body front along the fitted tape path")
     ap.add_argument("--recover-line", action="store_true",
-                    help="practice only with clear space behind the car: allow one short reverse if tape is lost")
+                    help="practice with clear space behind the car: allow one short reverse per tape loss")
     ap.add_argument("--lens-to-rear-axle-mm", type=float,
                     help="measured horizontal lens-to-rear-axle distance for --curve-follow")
     ap.add_argument("--left-calibration", nargs=2, type=float, metavar=("SERVO_DEG", "RADIUS_MM"),
                     help="optional tighter left steering point: servo angle and measured rear-axle circle radius")
     ap.add_argument("--center", "--center-right-back", dest="center", action="store_true",
-                    help="enable the optional stop and tape-alignment trial")
+                    help="enable the optional camera-only stop and tape-alignment trial")
     ap.add_argument("--center-body-distance-cm", type=float, default=LENS_TO_BODY_CENTER_CM,
                     help="horizontal distance from the lens back to the vehicle centre")
     args = ap.parse_args()
@@ -941,7 +901,7 @@ def main():
                   "left_cm", "right_cm", "align_state", "align_tries", "align_reason", "camera_orientation",
                   "path_curvature_inv_m", "path_front_offset_mm", "target_ahead_of_front_mm", "target_right_mm",
                   "requested_wheel_deg", "estimated_command_wheel_deg", "steering_limited",
-                  "recovery_attempted", "recovery_reason", "curve_exit_trim_deg"])
+                  "recovery_attempted", "recovery_reason", "curve_exit_trim_deg", "recovery_attempts"])
 
     src = ImageFolder(args.images) if offline else PiCam()
     car = Car(dry)
@@ -959,12 +919,9 @@ def main():
     alignment = TapeAlignment() if args.center else None
     recovery = LineRecovery() if args.recover_line else None
     pre_stop_pose = None
-    sonar = None
     last_command_speed = 0.0
 
     try:
-        if alignment is not None and not offline:
-            sonar = open_side_sonar()
         if not offline and not dry and not args.no_wait:
             input("Press Enter to start (Ctrl+C to stop) ")
         t_start = time.monotonic()
@@ -1002,7 +959,6 @@ def main():
             signal_seen = red_cnt > 0 or green_cnt > 0
 
             pose = tape_pose(line, args.center_body_distance_cm) if alignment is not None else None
-            sides = None
             pulse_s = None
             path = None
             requested_wheel = None
@@ -1034,13 +990,11 @@ def main():
             # ---- Control per state ----
             if state.startswith("CENTER_"):
                 old_state = state
-                # Do not ping before sending the first zero-duty command at the stop.
-                if state != "CENTER_CHECK" or now - alignment.since >= ALIGN_SETTLE_S:
-                    sides = read_side_clearances(sonar) if sonar is not None else None
-                    if not offline:
-                        now = time.monotonic() - t_start
+                if not offline:
+                    now = time.monotonic() - t_start
                 steer, speed, pulse_s = alignment.step(
-                    now, pose, sides, green_cnt >= LIGHT_CONFIRM and red_cnt == 0, light["red_bot"])
+                    now, pose, green_cnt >= LIGHT_CONFIRM and red_cnt == 0,
+                    light["red_bot"] if red_cnt else -1.0)
                 state = alignment.state
                 if state == "ALIGN_DONE":
                     print(f"[{now:5.2f}s] Tape alignment complete -> STOP")
@@ -1089,7 +1043,7 @@ def main():
                     ctrl.reset()
                     curve_exit.reset()
                     steer, speed = 0.0, 0.0
-                if recovery is not None and not recovery.attempted:
+                if recovery is not None:
                     if speed > 0 and not line["edge"]:
                         offset = path.front_offset_m * 1000 if path is not None else line["lateral_mm"]
                         recovery.last_seen = (now, offset)
@@ -1131,8 +1085,7 @@ def main():
                           f"{line['lateral_mm']:.2f}" if line["found"] else "",
                           f"{pose[0]:.2f}" if pose is not None else "",
                           f"{math.degrees(pose[1]):.2f}" if pose is not None else "",
-                          *(f"{value:.2f}" if value is not None else ""
-                            for value in (sides or (None, None))),
+                          "", "",  # Retain the old sonar columns for CSV readers.
                           alignment.state if alignment is not None else "",
                           alignment.tries if alignment is not None else "",
                           alignment.reason if alignment is not None else "",
@@ -1145,9 +1098,10 @@ def main():
                           f"{math.degrees(curve_steering.angle_for_servo(angle)):.2f}"
                           if requested_wheel is not None else "",
                           int(steering_limited) if steering_limited is not None else "",
-                          int(recovery.attempted) if recovery is not None else "",
+                          int(recovery.attempts > 0) if recovery is not None else "",
                           recovery.reason if recovery is not None else "",
-                          f"{exit_trim_deg:.2f}" if exit_trim_deg is not None else ""])
+                          f"{exit_trim_deg:.2f}" if exit_trim_deg is not None else "",
+                          recovery.attempts if recovery is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 mm = f"{line['lateral_mm']:+.1f}mm" if line["found"] else "--"
@@ -1171,8 +1125,6 @@ def main():
         print("\nCtrl+C -> stop")
     finally:
         car.drive(0)
-        if sonar is not None:
-            sonar.close()
         car.close()
         src.close()
         log_f.close()

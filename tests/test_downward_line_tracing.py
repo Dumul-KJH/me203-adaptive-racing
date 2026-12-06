@@ -196,14 +196,14 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertGreater(speeds[10], 0)
         self.assertTrue(all(speeds[i] == 0 for i in (0, 1, 2, 5, 6, 7, 8, 9)))
 
-    def test_recovery_reverses_toward_the_lost_side_and_resumes_once(self):
+    def test_recovery_rearms_after_forward_tracking_resumes(self):
         for direction, position in ((1, 50), (-1, 95)):
             frame = self.tape(position)
             lost = np.full_like(frame, 30)
-            frames = [frame] * 3 + [lost] * 17 + [frame] * 22 + [lost] * 36
+            frames = [frame] * 3 + [lost] * 17 + [frame] * 22 + [lost] * 45
             with self.subTest(reverse_steering=direction):
                 rows = self.run_tracing(frames, "--curve-follow", "--lens-to-rear-axle-mm", "243", "--recover-line")
-                reverse = [r for r in rows if float(r["speed"]) < 0]
+                reverse = [r for r in rows[:42] if float(r["speed"]) < 0]
                 self.assertTrue(reverse)
                 self.assertTrue(all(r["state"] == "RECOVERY_BACK" and direction * float(r["steer"]) > 0
                                     for r in reverse))
@@ -213,7 +213,9 @@ class DownwardLineTracingTest(unittest.TestCase):
                 self.assertEqual(float(rows[20]["angle"]), line_tracing.SERVO_CENTER)
                 self.assertEqual(rows[20]["speed"], "0.0")
                 self.assertTrue(any(float(r["speed"]) > 0 for r in rows[30:42]))
-                self.assertTrue(all(float(r["speed"]) == 0 for r in rows[42:]))
+                self.assertTrue(any(float(r["speed"]) < 0 and r["recovery_attempts"] == "2" for r in rows[42:]))
+                self.assertTrue(all(float(r["speed"]) <= 0 for r in rows[42:]))
+                self.assertEqual(rows[-1]["state"], "RECOVERY_FAILED")
 
     def test_recovery_times_out_and_stops_on_traffic_signal(self):
         frame = self.tape(50)
@@ -251,7 +253,32 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(rows[first_reverse - 1]["recovery_attempted"], "0")
         self.assertEqual(rows[first_reverse]["recovery_attempted"], "1")
         self.assertTrue(any(float(r["speed"]) > 0 for r in rows[35:57]))
-        self.assertTrue(all(float(r["speed"]) == 0 for r in rows[57:]))
+        self.assertTrue(any(float(r["speed"]) < 0 and r["recovery_attempts"] == "2" for r in rows[57:]))
+        self.assertEqual(rows[-1]["speed"], "0.0")
+
+    def test_camera_only_alignment_reverses_and_confirms_a_centred_stop(self):
+        offset, centred = self.tape(100), self.tape(72)
+        red_offset, red_centred = offset.copy(), centred.copy()
+        for frame in (red_offset, red_centred):
+            frame[:32, 1:32] = (0, 0, 255)
+        frames = [offset] * 4 + [red_offset] * 20 + [red_centred] * 32
+        rows = self.run_tracing(frames, "--center")
+        self.assertTrue(any(r["state"] == "CENTER_BACK" and float(r["speed"]) < 0 for r in rows))
+        self.assertTrue(all(r["left_cm"] == r["right_cm"] == "" for r in rows))
+        self.assertEqual(rows[-1]["state"], "STOP")
+        self.assertEqual(rows[-1]["align_state"], "ALIGN_DONE")
+        self.assertEqual(rows[-1]["speed"], "0.0")
+
+        # Live input in dry mode uses a mock camera but otherwise runs the real setup path.
+        self.assertEqual(len(self.run_tracing([offset], "--center", live=True)), 1)
+
+    def test_camera_only_alignment_holds_forward_when_red_position_is_unknown(self):
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, None, 0.6)
+        alignment.enter("CENTER_BACK_SETTLE", 0.0)
+        alignment.back_duration = 0.24
+        self.assertEqual(alignment.step(0.26, (1.2, 0.0), False, -1.0)[1:], (0.0, None))
+        self.assertEqual(alignment.state, "CENTER_CHECK")
 
     def test_recovery_requires_a_bounded_pulse_and_a_settled_confirmation(self):
         recovery = line_tracing.LineRecovery()
