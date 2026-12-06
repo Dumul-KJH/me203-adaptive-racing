@@ -409,6 +409,68 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
         self.assertAlmostEqual(alignment.forward_budget, line_tracing.ALIGN_REVERSE_MAX_S)
 
+    def test_conditional_s_maneuver_runs_only_when_angled_right_and_stops_on_vertical(self):
+        # Right-angled pose after initial straight retreat triggers S-maneuver: right -> straight -> left.
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, 0.35)
+        alignment.tries = 1
+        alignment.forward_budget = 0.42
+        alignment.enter("CENTER_BACK_SETTLE", 1.0)
+        right_angled = line_tracing.AlignmentEdge(math.radians(-10.0), (60, 0), (80, 119), 2.8)
+        steer, speed, pulse = alignment.step(1.44, right_angled, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_S_PRESTEER")
+        self.assertEqual(steer, line_tracing.ALIGN_S_RIGHT_STEER)
+        self.assertEqual(speed, 0.0)
+        self.assertIsNone(pulse)
+
+        steer, speed, pulse = alignment.step(1.57, right_angled, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_S_FORWARD")
+        self.assertEqual(steer, line_tracing.ALIGN_S_RIGHT_STEER)
+        self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
+        self.assertAlmostEqual(pulse, 0.70)
+        # Phase 2: straight
+        steer, speed, _ = alignment.step(1.75, right_angled, False, -1.0)
+        self.assertEqual(steer, 0.0)
+        self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
+        # Phase 3: full left until heading approaches vertical
+        steer, speed, _ = alignment.step(1.90, right_angled, False, -1.0)
+        self.assertEqual(steer, -line_tracing.ALIGN_FORWARD_STEER_LIMIT)
+        self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
+        straightened = line_tracing.AlignmentEdge(math.radians(-1.5), (60, 0), (63, 119), 0.9)
+        self.assertEqual(alignment.step(2.05, straightened, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "CENTER_CHECK")
+
+        # Left-angled arrival skips S-maneuver and goes directly to closed-loop CENTER_FORWARD.
+        left_align = line_tracing.TapeAlignment()
+        left_align.start(0.0, 0.35)
+        left_align.tries = 1
+        left_align.forward_budget = 0.42
+        left_align.enter("CENTER_BACK_SETTLE", 1.0)
+        left_angled = line_tracing.AlignmentEdge(math.radians(8.0), (80, 0), (60, 119), -2.0)
+        steer, speed, pulse = left_align.step(1.44, left_angled, False, -1.0)
+        self.assertEqual(left_align.state, "CENTER_FORWARD")
+        self.assertGreater(steer, 0.0)
+        self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
+        self.assertEqual(pulse, 0.42)
+
+    def test_center_forward_continues_on_short_edge_and_pauses_on_dark_gap(self):
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, 0.35)
+        alignment.tries = 1
+        alignment.forward_budget = 0.35
+        alignment.enter("CENTER_FORWARD", 1.0)
+        # Short edge near the tape end (c_off=None, c_hdg=-11 deg) keeps steering left instead of aborting.
+        short_edge = line_tracing.AlignmentEdge(math.radians(-11.0), (60, 70), (70, 119), None)
+        steer, speed, pulse = alignment.step(1.06, short_edge, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_FORWARD")
+        self.assertLess(steer, 0.0)
+        self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
+        self.assertIsNone(pulse)
+        # Entering the dark gap (edge=None) pauses cleanly in CENTER_CHECK instead of ALIGN_ABORT.
+        self.assertEqual(alignment.step(1.12, None, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "CENTER_CHECK")
+        self.assertEqual(alignment.reason, "")
+
     def test_vertical_edge_outside_body_centre_needs_lateral_correction(self):
         for direction in (-1, 1):
             alignment = line_tracing.TapeAlignment()
