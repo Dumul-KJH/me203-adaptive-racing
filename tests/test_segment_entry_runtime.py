@@ -15,7 +15,7 @@ except ImportError:
     np=None
 
 if np is not None:
-    from racing.field.segment_runtime import ProposalSafety, straight_prior, EntryRacelineShadow, EntryPace
+    from racing.field.segment_runtime import ProposalSafety, straight_prior, EntryRacelineShadow, EntryPace, straight_consensus, posterior_speed_cap
     from racing.simulation.segment_closed_loop import LocalMap, Reference
     from racing.simulation.measured_track import Dimensions
     from racing.simulation.segment_raceline import generate
@@ -273,3 +273,26 @@ class RuntimeTests(unittest.TestCase):
                                recovery_guard=lambda a,d:(False,"no_side_localization"))
         self.assertEqual(reason,"side_recovery_no_side_localization")
         self.assertEqual(cmd.motor_pwm,0.)
+
+    def test_straight_consensus_preserves_longitudinal_uncertainty(self):
+        # Same long straight, broad progression, small lateral/yaw error.
+        p=np.array([[2.5,.01,.02,1.],[3.1,.01,.02,1.]])
+        f=SimpleNamespace(p=p.copy(),w=np.array([.5,.5]))
+        a=straight_consensus(self.model,f)
+        self.assertIsNotNone(a)
+        self.assertLess(a,0.)
+        np.testing.assert_array_equal(f.p,p)
+        # A posterior straddling a bend cannot use straight-only control.
+        f.p[0,0]=1.0
+        self.assertIsNone(straight_consensus(self.model,f))
+
+    def test_posterior_speed_cap_anticipates_lower_upcoming_limit(self):
+        plan=np.full(self.ref.n,1.1)
+        lo=round(2.3/self.model.total*self.ref.n)
+        hi=round(2.6/self.model.total*self.ref.n)
+        plan[lo:hi]=.317
+        f=SimpleNamespace(p=np.array([[2.0,0.,0.,1.],[2.1,0.,0.,1.]]),
+                          w=np.array([.5,.5]))
+        cap=posterior_speed_cap(self.model,self.ref,f,plan,1.1)
+        self.assertLess(cap,1.1)
+        self.assertGreaterEqual(cap,.317)
