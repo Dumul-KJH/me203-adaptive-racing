@@ -10,7 +10,9 @@ Offline images are upright by default. Use --images-raw for upside-down captures
 import argparse
 import csv
 import math
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -1180,6 +1182,36 @@ class FinishAlignment:
         return None
 
 
+def log_root():
+    """Use the primary checkout's log folder when running from a linked worktree."""
+    course_dir = Path(__file__).resolve().parent
+    checkout = course_dir.parent.parent
+    if (checkout / ".git").is_file():
+        try:
+            common_dir = subprocess.check_output(
+                ["git", "rev-parse", "--git-common-dir"], cwd=checkout,
+                encoding="utf-8", stderr=subprocess.DEVNULL,
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            return course_dir / "logs"
+        git_dir = (checkout / common_dir).resolve()
+        if git_dir.name == ".git" and git_dir.is_dir():
+            course_dir = git_dir.parent / course_dir.relative_to(checkout)
+    return course_dir / "logs"
+
+
+def create_run_dir():
+    root = log_root()
+    name = time.strftime("%Y%m%d_%H%M%S")
+    run_dir = root / name
+    try:
+        run_dir.mkdir(parents=True)
+    except FileExistsError:
+        # Two checkouts can start a run in the same second.
+        return Path(tempfile.mkdtemp(prefix=f"{name}_", dir=root))
+    return run_dir
+
+
 def main(argv=None, on_green=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true", help="do not drive the motors (calibration)")
@@ -1324,8 +1356,7 @@ def main(argv=None, on_green=None):
     print(f"Camera: {view.height:g} cm, {args.tilt_deg:g} deg down, "
           f"near/far rows {view.near_row:.1f}/{view.far_row:.1f}")
 
-    run_dir = Path(__file__).resolve().parent / "logs" / time.strftime("%Y%m%d_%H%M%S")
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = create_run_dir()
     log_f = open(run_dir / "log.csv", "w", newline="")
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
