@@ -524,3 +524,38 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(pf.stats["accepted"],1)
         pf.observe(0,.50,transition=True)
         self.assertEqual(pf.stats["mismatch"],2)
+
+    def test_a_fast_06_degraded_accepts_recent_actual_front_on_timeout(self):
+        from racing.field.segment_runtime import field_degraded_command,duty_for_speed
+        mean=np.array([12.066292114492411,-.011221548478418646,.08413871684977865,.7128707239605584])
+        std=np.array([.03937847137608917,.007838223279432949,.04333430637598837,.05429012980676538])
+        pf=SimpleNamespace(lost=False,p=np.stack([mean,mean]),w=np.array([.5,.5]),
+                           report=lambda _: (mean,std,np.zeros(2),0.))
+        model=SimpleNamespace(pose=lambda p:(np.zeros((len(p),2)),np.zeros(len(p))))
+        ref=SimpleNamespace(command=lambda *args:(.16518,.63))
+        pace=FastPacePlan(straight_pct=80,corner_pct=50)
+        z=SensorData(RangeSample(1.996,RangeStatus.OK,.2142256234856177),
+                     RangeSample(1.932,RangeStatus.TIMEOUT),
+                     RangeSample(1.964,RangeStatus.OK,.12445446298943352))
+        guard=SimpleNamespace(check=lambda *args:(True,"nominal"))
+        def run(last):
+            return field_degraded_command(model,ref,pf,None,2.,z,
+                {2:1.964,0:1.900},1.967,50.,.16518,.63,pace,guard,last)
+        out,why=run(RangeSample(1.836,RangeStatus.OK,.8605897440208992))
+        self.assertIsNotNone(out,why)
+        self.assertLessEqual(duty_for_speed(out[1]),35.00001)
+        self.assertIsNone(run(None)[0])
+        self.assertIsNone(run(RangeSample(1.7,RangeStatus.OK,.86))[0])
+        self.assertIsNone(run(RangeSample(1.836,RangeStatus.OK,.15))[0])
+
+    def test_field_localization_pause_is_not_a_terminal_latch(self):
+        guard=ProposalSafety(self.params(),.384,80,FastPacePlan(straight_pct=80,corner_pct=50))
+        out,reason=guard.check(echo(1.,f=.86),1.,ControlCommand(0.,0.),False,50.,pause_uncertain=True)
+        self.assertEqual(reason,"localization_pause")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertFalse(guard.latched)
+        out,reason=guard.check(echo(1.1,f=.86),1.1,ControlCommand(.30,.10),True,0.,pause_uncertain=True)
+        self.assertGreater(out.motor_pwm,0.)
+        out,reason=guard.check(echo(1.2,f=.07),1.2,ControlCommand(0.,0.),False,30.,pause_uncertain=True)
+        self.assertEqual(reason,"front_clearance")
+        self.assertTrue(guard.latched)
