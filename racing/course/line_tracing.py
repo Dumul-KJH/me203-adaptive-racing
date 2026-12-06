@@ -115,6 +115,7 @@ FRAME_US = 33333                 # lock frame time (30 fps) so auto exposure can
 
 # ---- Optional tape alignment ----
 LENS_TO_BODY_CENTER_CM = 12.5    # Horizontal distance behind the lens
+ALIGN_OFFSET_CM = 0.8            # Lateral tolerance at the body centre
 ALIGN_HEADING_DEG = 5.0
 ALIGN_FRAMES = 3
 ALIGN_SETTLE_S = 0.25
@@ -125,12 +126,12 @@ ALIGN_REVERSE_MIN_S = 0.20
 ALIGN_REVERSE_MAX_S = 0.35
 ALIGN_MAX_TRIES = 3
 ALIGN_REVERSE_PWM = 30
-ALIGN_FORWARD_PWM = 34
-ALIGN_MIN_EDGE_SPAN = 0.45       # Initial image threshold: fraction of image height
+ALIGN_FORWARD_PWM = 30
+ALIGN_MIN_EDGE_SPAN = 0.45       # Require this span to estimate the tape at the body centre.
+ALIGN_MIN_SHORT_EDGE_SPAN = 0.20 # Recognize short lower edges without estimating body-centre offset.
 ALIGN_MAX_EDGE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolution
-ALIGN_REVERSE_STEER_LIMIT = 0.75
 ALIGN_FORWARD_STEER_LIMIT = 0.45
-RECOVERY_STEER = 0.45           # Initial recovery steering, inside the alignment reverse limit.
+RECOVERY_STEER = 0.45           # Initial steering for reverse recovery while following.
 RECOVERY_RECHECK_S = 0.55       # Wait for stable tape after the initial settle, with PWM off.
 
 # ---- Safety ----
@@ -340,9 +341,10 @@ class AlignmentEdge:
     heading_rad: float
     top: Tuple[int, int]
     bottom: Tuple[int, int]
+    center_offset_cm: Optional[float] = None
 
 
-def detect_alignment_edge(small, color_mask=None):
+def detect_alignment_edge(small, color_mask=None, body_center_cm=LENS_TO_BODY_CENTER_CM):
     """Fit a single dark-to-light edge. Positive heading leans right toward the top."""
     height, width = small.shape[:2]
     margin = EDGE_MARGIN_PX
@@ -366,13 +368,16 @@ def detect_alignment_edge(small, color_mask=None):
     count, labels, stats, _ = cv2.connectedComponentsWithStats(connected, connectivity=8)
     candidate = None
     for index in range(1, count):
-        if stats[index, cv2.CC_STAT_HEIGHT] < ALIGN_MIN_EDGE_SPAN * height:
+        if stats[index, cv2.CC_STAT_HEIGHT] < ALIGN_MIN_SHORT_EDGE_SPAN * height:
             continue
         rows, columns = np.nonzero((labels == index) & rising)
         if not len(rows):
             continue
         span = rows[-1] - rows[0] + 1
-        if span < ALIGN_MIN_EDGE_SPAN * height or len(np.unique(rows)) < 0.8 * span:
+        if span < ALIGN_MIN_SHORT_EDGE_SPAN * height or len(np.unique(rows)) < 0.8 * span:
+            continue
+        long_edge = span >= ALIGN_MIN_EDGE_SPAN * height
+        if not long_edge and rows[-1] < height - BOTTOM_SEARCH_ROWS:
             continue
         slope, intercept = np.polyfit(rows, columns + margin, 1)
         residual = columns + margin - (slope * rows + intercept)
@@ -381,8 +386,18 @@ def detect_alignment_edge(small, color_mask=None):
         if candidate is not None:
             return None  # Two credible rising edges leave the tape identity ambiguous.
         top, bottom = int(rows[0]), int(rows[-1])
+        offset_cm = None
+        if long_edge:
+            x_scale = 2 * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2)) / width
+            y_scale = 2 * CAMERA_HALF_GROUND_DEPTH_MM / height
+            body_row = (height - 1) / 2 + body_center_cm * 10 / y_scale
+            center_column = (width - 1) / 2 + CAM_X_OFFSET * width / 2
+            # Continue the observed straight edge to the body centre and add half the nominal tape width.
+            ground_slope = slope * x_scale / y_scale
+            tape_half_mm = TAPE_WIDTH_MM * math.hypot(1.0, ground_slope) / 2
+            offset_cm = ((slope * body_row + intercept - center_column) * x_scale + tape_half_mm) / 10
         candidate = AlignmentEdge(math.atan(-slope), (round(slope * top + intercept), top),
-                                  (round(slope * bottom + intercept), bottom))
+                                  (round(slope * bottom + intercept), bottom), offset_cm)
     return candidate
 
 
@@ -392,101 +407,117 @@ class TapeAlignment:
         self.since = 0.0
         self.tries = 0
         self.streak = 0
-        self.back_duration = 0.0
-        self.steer = 0.0
-        self.before_stop = None
-        self.after_stop = None
+        self.forward_budget = 0.0
+        self.searching = False
         self.stop_row = -1.0
         self.reason = ""
 
     def enter(self, state, now):
         self.state, self.since, self.streak = state, now, 0
-        if state == "CENTER_CHECK":
-            self.after_stop = None
 
-    def start(self, now, heading_before_stop, stop_row):
-        self.before_stop = heading_before_stop
+    def start(self, now, stop_row):
         self.stop_row = stop_row
         self.enter("CENTER_CHECK", now)
 
-    def abort(self, now, reason):
+    def finish(self, state, now, reason=""):
         self.reason = reason
-        self.enter("ALIGN_ABORT", now)
+        self.enter(state, now)
         return 0.0, 0.0, None
 
-    def step(self, now, heading, green, red_row):
+    def begin_reverse(self, now, searching):
+        if self.tries >= ALIGN_MAX_TRIES:
+            return self.finish("ALIGN_ABORT", now, "alignment attempt limit reached")
+        self.tries += 1
+        self.searching = searching
+        self.forward_budget = 0.0
+        self.enter("CENTER_BACK", now)
+        return 0.0, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
+
+    @staticmethod
+    def aligned(edge):
+        return (edge is not None and edge.center_offset_cm is not None
+                and abs(edge.center_offset_cm) <= ALIGN_OFFSET_CM
+                and abs(edge.heading_rad) <= math.radians(ALIGN_HEADING_DEG))
+
+    def step(self, now, edge, green, red_row):
         """Return steering, signed duty and an optional motor pulse duration."""
         elapsed = now - self.since
-        if green:
-            return self.abort(now, "green appeared before alignment finished")
-        aligned = heading is not None and abs(heading) <= math.radians(ALIGN_HEADING_DEG)
+        reliable = edge is not None and edge.center_offset_cm is not None
+        aligned = self.aligned(edge)
+        before_red_stop = 0 <= red_row < self.stop_row
+        if green and self.state not in ("CENTER_APPROACH", "CENTER_FINAL_CHECK"):
+            return self.finish("ALIGN_ABORT", now, "green appeared before alignment finished")
 
-        if self.state == "CENTER_CHECK":
+        if self.state in ("CENTER_CHECK", "CENTER_BACK_SETTLE", "CENTER_FINAL_CHECK"):
             if elapsed < ALIGN_SETTLE_S:
-                return self.steer, 0.0, None
-
-            if heading is not None:
-                self.after_stop = heading
-            self.streak = self.streak + 1 if aligned else 0
-            if self.streak >= ALIGN_FRAMES:
-                self.enter("ALIGN_DONE", now)
                 return 0.0, 0.0, None
-            if aligned or elapsed < ALIGN_SETTLE_S + ALIGN_CHECK_S:
-                return self.steer, 0.0, None
-            if self.tries >= ALIGN_MAX_TRIES:
-                return self.abort(now, "alignment attempt limit reached")
 
-            heading = self.after_stop
-            if heading is None and self.tries == 0:
-                heading = self.before_stop
-            if heading is None:
-                return self.abort(now, "no reliable left tape edge")
-            if abs(heading) <= math.radians(ALIGN_HEADING_DEG):
-                return self.abort(now, "vertical edge was not confirmed after stopping")
-            self.steer = float(np.clip(-4.0 * heading, -ALIGN_REVERSE_STEER_LIMIT, ALIGN_REVERSE_STEER_LIMIT))
-            self.tries += 1
-            self.back_duration = 0.0
-            self.enter("CENTER_PRESTEER", now)
-            return self.steer, 0.0, None
+            self.streak = self.streak + 1 if aligned else 0
+            timed_out = elapsed >= ALIGN_SETTLE_S + ALIGN_CHECK_S
+            if self.streak >= ALIGN_FRAMES:
+                if self.state != "CENTER_FINAL_CHECK" and self.forward_budget > 0 and before_red_stop:
+                    self.enter("CENTER_APPROACH", now)
+                    return 0.0, ALIGN_FORWARD_PWM, self.forward_budget
+                if self.forward_budget > 0 and red_row < 0 and not timed_out:
+                    return 0.0, 0.0, None
+                return self.finish("ALIGN_DONE", now, "heading and body centre confirmed")
 
-        if self.state == "CENTER_PRESTEER":
-            if elapsed < ALIGN_PRESTEER_S:
-                return self.steer, 0.0, None
-            self.enter("CENTER_BACK", now)
-            return self.steer, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
+            if not timed_out or aligned:
+                return 0.0, 0.0, None
+            if not reliable:
+                if self.state == "CENTER_FINAL_CHECK":
+                    # The aligned pose was checked at rest before this return with straight steering.
+                    if edge is None or abs(edge.heading_rad) <= math.radians(ALIGN_HEADING_DEG):
+                        return self.finish("ALIGN_DONE", now, "retained pre-return alignment at tape end")
+                    return self.finish("ALIGN_ABORT", now, "heading changed on the straight return")
+                if self.tries == 0:
+                    return self.begin_reverse(now, searching=True)
+                return self.finish("ALIGN_ABORT", now, "no reliable left tape edge after reverse")
+            if green:
+                return self.finish("ALIGN_ABORT", now, "alignment changed on the straight return")
+            if self.forward_budget > 0 and before_red_stop:
+                steer = self.correction_steer(edge)
+                self.enter("CENTER_FORWARD", now)
+                return steer, ALIGN_FORWARD_PWM, self.forward_budget
+            if self.forward_budget > 0 and red_row < 0:
+                return self.finish("ALIGN_ABORT", now, "red stop position unavailable for correction")
+            return self.begin_reverse(now, searching=False)
 
         if self.state == "CENTER_BACK":
-            self.streak = self.streak + 1 if elapsed >= ALIGN_REVERSE_MIN_S and heading is not None else 0
-            if elapsed >= ALIGN_REVERSE_MAX_S or (elapsed >= ALIGN_REVERSE_MIN_S
-                                                 and self.streak >= ALIGN_FRAMES):
-                self.back_duration = min(elapsed, ALIGN_REVERSE_MAX_S)
+            self.streak = self.streak + 1 if reliable else 0
+            ready = reliable if self.searching else elapsed >= ALIGN_REVERSE_MIN_S and self.streak >= ALIGN_FRAMES
+            if ready or elapsed >= ALIGN_REVERSE_MAX_S:
+                self.forward_budget = min(elapsed, ALIGN_REVERSE_MAX_S)
                 self.enter("CENTER_BACK_SETTLE", now)
-                return self.steer, 0.0, None
-            return self.steer, -ALIGN_REVERSE_PWM, None
-
-        if self.state == "CENTER_BACK_SETTLE":
-            if elapsed < ALIGN_SETTLE_S:
-                return self.steer, 0.0, None
-            if heading is None:
-                if elapsed < ALIGN_SETTLE_S + ALIGN_CHECK_S:
-                    return 0.0, 0.0, None
-                return self.abort(now, "no reliable left tape edge after reverse")
-            if aligned or self.back_duration <= 0 or not 0 <= red_row < self.stop_row:
-                self.enter("CENTER_CHECK", now)
-                return self.steer, 0.0, None
-            self.enter("CENTER_FORWARD", now)
-            self.steer = float(np.clip(2.5 * heading, -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
-            return self.steer, ALIGN_FORWARD_PWM, self.back_duration
+                return 0.0, 0.0, None
+            return 0.0, -ALIGN_REVERSE_PWM, None
 
         if self.state == "CENTER_FORWARD":
-            if heading is None:
-                return self.abort(now, "lost left tape edge while correcting forward")
-            if elapsed >= self.back_duration or not 0 <= red_row < self.stop_row:
+            if not reliable:
+                return self.finish("ALIGN_ABORT", now, "lost left tape edge while correcting forward")
+            if aligned or elapsed >= self.forward_budget or not before_red_stop:
+                self.forward_budget = max(0.0, self.forward_budget - elapsed)
                 self.enter("CENTER_CHECK", now)
-                return self.steer, 0.0, None
-            return self.steer, ALIGN_FORWARD_PWM, None
+                return 0.0, 0.0, None
+            return self.correction_steer(edge), ALIGN_FORWARD_PWM, None
+
+        if self.state == "CENTER_APPROACH":
+            drifting = (reliable and not aligned
+                        or edge is not None and abs(edge.heading_rad) > math.radians(ALIGN_HEADING_DEG))
+            if drifting and green:
+                return self.finish("ALIGN_ABORT", now, "alignment changed on the straight return")
+            if drifting or green or elapsed >= self.forward_budget or not before_red_stop:
+                self.forward_budget = 0.0
+                self.enter("CENTER_CHECK" if drifting else "CENTER_FINAL_CHECK", now)
+                return 0.0, 0.0, None
+            return 0.0, ALIGN_FORWARD_PWM, None
 
         raise RuntimeError(f"Unexpected alignment state: {self.state}")
+
+    @staticmethod
+    def correction_steer(edge):
+        return float(np.clip(0.3 * edge.center_offset_cm + 2.5 * edge.heading_rad,
+                             -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
 
 
 # =====================================================================
@@ -879,9 +910,9 @@ def main():
     ap.add_argument("--left-calibration", nargs=2, type=float, metavar=("SERVO_DEG", "RADIUS_MM"),
                     help="optional tighter left steering point: servo angle and measured rear-axle circle radius")
     ap.add_argument("--center", "--center-right-back", dest="center", action="store_true",
-                    help="align the left tape edge to vertical after stopping for red")
+                    help="align heading and body centre from the left tape edge after stopping for red")
     ap.add_argument("--center-body-distance-cm", type=float, default=LENS_TO_BODY_CENTER_CM,
-                    help="accepted for compatibility; --center now aligns heading only")
+                    help="horizontal distance from the lens back to the vehicle centre")
     args = ap.parse_args()
     if not math.isfinite(args.center_body_distance_cm) or args.center_body_distance_cm <= 0:
         ap.error("--center-body-distance-cm must be positive")
@@ -957,7 +988,6 @@ def main():
     frame_i = 0
     alignment = TapeAlignment() if args.center else None
     recovery = LineRecovery() if args.recover_line else None
-    pre_stop_heading = None
     last_command_speed = 0.0
 
     try:
@@ -991,7 +1021,7 @@ def main():
             light = detect_light(small) if use_light else {
                 "red": 0.0, "green": 0.0, "red_bot": -1.0, "green_bot": -1.0, "color_mask": None}
             line = detect_line(small, light["color_mask"])
-            alignment_edge = (detect_alignment_edge(small, light["color_mask"])
+            alignment_edge = (detect_alignment_edge(small, light["color_mask"], args.center_body_distance_cm)
                               if alignment is not None and (state == "FOLLOW" or state.startswith("CENTER_"))
                               else None)
             heading = alignment_edge.heading_rad if alignment_edge is not None else None
@@ -1007,8 +1037,6 @@ def main():
             steering_limited = None
             exit_trim_deg = None
             straight_trim_deg = None
-            if state == "FOLLOW" and heading is not None and red_cnt < LIGHT_CONFIRM:
-                pre_stop_heading = (now, heading)
 
             # ---- State transitions ----
             recovering = state.startswith("RECOVERY_") and state != "RECOVERY_FAILED"
@@ -1017,11 +1045,8 @@ def main():
                     state = "STOP"
                     print(f"[{now:5.2f}s] red light -> STOP")
                     if alignment is not None:
-                        previous = None
-                        if pre_stop_heading is not None and now - pre_stop_heading[0] <= ALIGN_LOOKBACK_S:
-                            previous = pre_stop_heading[1]
                         stop_time = now if offline else time.monotonic() - t_start
-                        alignment.start(stop_time, previous, light["red_bot"])
+                        alignment.start(stop_time, light["red_bot"])
                         state = alignment.state
                 elif state == "FOLLOW" and green_cnt >= LIGHT_CONFIRM and light["green_bot"] >= STOP_ROW:
                     state, go_t = "GO", now
@@ -1036,11 +1061,11 @@ def main():
                 if not offline:
                     now = time.monotonic() - t_start
                 steer, speed, pulse_s = alignment.step(
-                    now, heading, green_cnt >= LIGHT_CONFIRM and red_cnt == 0,
+                    now, alignment_edge, green_cnt >= LIGHT_CONFIRM and red_cnt == 0,
                     light["red_bot"] if red_cnt else -1.0)
                 state = alignment.state
                 if state == "ALIGN_DONE":
-                    print(f"[{now:5.2f}s] Left tape edge aligned -> STOP")
+                    print(f"[{now:5.2f}s] {alignment.reason} -> STOP")
                     state = "STOP"
                     green_cnt = 0
                 elif state == "ALIGN_ABORT":
@@ -1103,7 +1128,6 @@ def main():
                         recovery_now = now if offline else time.monotonic() - t_start
                         if recovery.start(recovery_now):
                             state = recovery.state
-                            pre_stop_heading = None
                             print(f"[{now:5.2f}s] line lost -> {state}")
             elif state in ("STOP", "ALIGN_ABORT"):
                 speed = 0.0
@@ -1135,7 +1159,8 @@ def main():
                           f"{proc_ms:.1f}", f"{loop_ms:.1f}",
                           line.get("edge", ""),
                           f"{line['lateral_mm']:.2f}" if line["found"] else "",
-                          "",  # Retain the old body-centre offset column for CSV readers.
+                          f"{alignment_edge.center_offset_cm:.2f}"
+                          if alignment_edge is not None and alignment_edge.center_offset_cm is not None else "",
                           f"{math.degrees(heading):.2f}" if heading is not None else "",
                           "", "",  # Retain the old sonar columns for CSV readers.
                           alignment.state if alignment is not None else "",

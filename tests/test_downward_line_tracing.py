@@ -272,9 +272,9 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(rows[-1]["speed"], "0.0")
 
     @staticmethod
-    def left_edge(slope=0.0):
+    def left_edge(slope=0.0, position=45):
         y, x = np.indices((line_tracing.PROC_H, line_tracing.PROC_W))
-        gray = np.where(x >= 105 + slope * (y - 60), 230, 30).astype(np.uint8)
+        gray = np.where(x >= position + slope * (y - 60), 230, 30).astype(np.uint8)
         return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
     def test_alignment_uses_only_rising_edges_and_rejects_coloured_or_ambiguous_edges(self):
@@ -284,7 +284,7 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertIsNone(line_tracing.detect_alignment_edge(frame[:, ::-1].copy()))
 
         ambiguous = self.left_edge()
-        ambiguous[:, 20:60] = 230
+        ambiguous[:, 12:27] = 230
         self.assertIsNone(line_tracing.detect_alignment_edge(ambiguous))
 
         coloured = np.full_like(frame, 30)
@@ -300,7 +300,7 @@ class DownwardLineTracingTest(unittest.TestCase):
         frames = [tilted] * 4 + [red_tilted] * 20 + [red_upright] * 32
         rows = self.run_tracing(frames, "--center")
         self.assertTrue(any(r["state"] == "CENTER_BACK" and float(r["speed"]) < 0
-                            and float(r["steer"]) > 0 for r in rows))
+                            and float(r["steer"]) == 0 for r in rows))
         self.assertTrue(all(r["found"] == "0" for r in rows))  # The right tape edge is outside the image.
         self.assertTrue(all(r["left_cm"] == r["right_cm"] == "" for r in rows))
         self.assertEqual(rows[-1]["state"], "STOP")
@@ -311,10 +311,10 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(len(self.run_tracing([tilted], "--center", live=True)), 1)
 
     def test_vertical_left_edge_within_five_degrees_waits_for_green_without_reversing(self):
-        red = self.left_edge(math.tan(math.radians(4)))
+        red = self.left_edge(math.tan(math.radians(4)), position=22)
         green = red.copy()
-        red[:32, 1:32] = (0, 0, 255)
-        green[:32, 1:32] = (0, 255, 0)
+        red[:32, 125:156] = (0, 0, 255)
+        green[:32, 125:156] = (0, 255, 0)
         rows = self.run_tracing([red] * 24 + [green] * 6, "--center")
         self.assertTrue(all(float(r["speed"]) == 0 for r in rows[:24]))
         self.assertEqual(rows[23]["state"], "STOP")
@@ -322,11 +322,45 @@ class DownwardLineTracingTest(unittest.TestCase):
 
     def test_camera_only_alignment_holds_forward_when_red_position_is_unknown(self):
         alignment = line_tracing.TapeAlignment()
-        alignment.start(0.0, None, 0.6)
+        alignment.start(0.0, 0.6)
         alignment.enter("CENTER_BACK_SETTLE", 0.0)
-        alignment.back_duration = 0.24
-        self.assertEqual(alignment.step(0.26, math.radians(8), False, -1.0)[1:], (0.0, None))
-        self.assertEqual(alignment.state, "CENTER_CHECK")
+        alignment.forward_budget = 0.24
+        edge = line_tracing.AlignmentEdge(math.radians(8), (2, 0), (4, 119), 1.2)
+        self.assertEqual(alignment.step(0.26, edge, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(alignment.step(0.44, edge, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "ALIGN_ABORT")
+
+    def test_vertical_edge_outside_body_centre_needs_lateral_correction(self):
+        for direction in (-1, 1):
+            alignment = line_tracing.TapeAlignment()
+            alignment.start(0.0, 0.6)
+            edge = line_tracing.AlignmentEdge(0.0, (20, 0), (20, 119), 1.5 * direction)
+            self.assertEqual(alignment.step(0.44, edge, False, 0.6),
+                             (0.0, -line_tracing.ALIGN_REVERSE_PWM, line_tracing.ALIGN_REVERSE_MAX_S))
+            self.assertEqual(alignment.step(0.80, edge, False, 0.2)[1], 0.0)
+            steer, speed, pulse = alignment.step(1.24, edge, False, 0.2)
+            self.assertEqual(alignment.state, "CENTER_FORWARD")
+            self.assertGreater(steer * direction, 0)
+            self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
+            self.assertLessEqual(pulse, line_tracing.ALIGN_REVERSE_MAX_S)
+
+    def test_lower_tape_fragment_prompts_straight_retreat_then_return_to_red(self):
+        far = self.left_edge()
+        near = far.copy()
+        near[:90] = 30
+        near[40:72, 125:156] = (0, 0, 255)
+        far[:30, 125:156] = (0, 0, 255)
+        fragment = line_tracing.detect_alignment_edge(near, line_tracing.detect_light(near)["color_mask"])
+        self.assertIsNotNone(fragment)
+        self.assertIsNone(fragment.center_offset_cm)
+        rows = self.run_tracing([near] * 21 + [far] * 13 + [near] * 25, "--center")
+        reverse = [r for r in rows if r["state"] == "CENTER_BACK"]
+        approach = [r for r in rows if r["state"] == "CENTER_APPROACH"]
+        self.assertTrue(reverse and approach)
+        self.assertTrue(all(r["angle"] == "94.0" for r in reverse + approach))
+        self.assertTrue(all(float(r["red_bot"]) < float(rows[0]["red_bot"]) for r in approach))
+        self.assertEqual(rows[-1]["state"], "STOP")
+        self.assertEqual(rows[-1]["speed"], "0.0")
 
     def test_recovery_requires_a_bounded_pulse_and_a_settled_confirmation(self):
         recovery = line_tracing.LineRecovery()
