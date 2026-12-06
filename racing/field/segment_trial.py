@@ -2,8 +2,8 @@
 
 No camera, light detection, gate detector or map-only clearance on hardware.
 Baseline uses narrow first entry then existing V8. Optional raceline shadow
-never controls motors; explicit raceline trial is capped at 30% and ends on
-any shadow veto. Run on an empty track, with a human ready to cut power.
+never controls motors; explicit experimental raceline profiles end on
+any safety veto. Run on an empty track, with a human ready to cut power.
 """
 import argparse
 from dataclasses import asdict, replace
@@ -92,7 +92,10 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
             if mode=="raceline":
                 if proposal is None or proposal.state=="STOP":
                     if car is not None:car.drive(0)
-                    rec.event("raceline_terminal",dict(reason=None if proposal is None else proposal.reason,**sensor_columns(z)))
+                    rec.event("raceline_terminal",dict(reason=None if proposal is None else proposal.reason,
+                        previous_duty=previous_duty,previous_wheel=previous_wheel,
+                        posterior=None if shadow is None or shadow.filter is None or shadow.filter.lost else
+                            [q.tolist() for q in shadow.filter.report([])[:2]],**sensor_columns(z)))
                     raise SupervisorStop("raceline:"+("unavailable" if proposal is None else proposal.reason))
                 cmd,state,reason=proposal.guarded,proposal.state,proposal.reason
                 if state in ("ENTRY_PAIR","ENTRY_OPEN","SYNC_CANDIDATE") and not z.front.fresh(now,.18):
@@ -149,6 +152,7 @@ def main(argv=None):
     ap.add_argument("--shadow",action="store_true",help="log new estimator without applying its commands")
     ap.add_argument("--straight",type=int,choices=(30,40,50,60,70,80),default=30)
     ap.add_argument("--corner",type=int,choices=(25,30,35,40,45,50),default=25)
+    ap.add_argument("--entry-cap",type=int,choices=(30,50,60,80),default=30)
     ap.add_argument("--seconds",type=float,default=12.)
     ap.add_argument("--accept-estimated",action="store_true")
     ap.add_argument("--measurements",type=Path,default=Path("config/field_measurements.json"))
@@ -156,8 +160,12 @@ def main(argv=None):
     args=ap.parse_args(argv)
     if not 1<=args.seconds<=120 or args.corner>args.straight:
         ap.error("invalid time or duty profile")
-    if args.mode in ("entry","raceline") and (args.straight!=30 or args.corner!=25):
-        ap.error("entry/raceline trials require 30/25")
+    if args.mode=="entry" and (args.straight!=30 or args.corner!=25):
+        ap.error("entry-only trials require 30/25")
+    if args.entry_cap>args.straight or (args.mode!="raceline" and args.entry_cap!=30):
+        ap.error("entry cap must fit raceline profile")
+    if args.mode=="raceline" and args.straight>30 and not args.accept_estimated:
+        ap.error("experimental high-speed raceline requires --accept-estimated")
     if args.pc_fake and args.drive:ap.error("fake is dry only")
     if args.drive and args.straight>30 and not args.accept_estimated:
         ap.error("high speed requires --accept-estimated")
@@ -178,8 +186,9 @@ def main(argv=None):
         print("Preparing map before start...",flush=True)
         model=LocalMap(Dimensions(width=.42))
         shadow=EntryRacelineShadow(model,Reference(generate(margin=.075)),p,replace(sp),
-                                  straight_cap=args.straight,corner_cap=args.corner)
-    print("Mode:",args.mode,"drive:",args.drive,"cap:",args.straight,args.corner,flush=True)
+                                  entry_cap=args.entry_cap,straight_cap=args.straight,corner_cap=args.corner,
+                                  field_pace=pace if args.mode=='raceline' else None)
+    print("Mode:",args.mode,"drive:",args.drive,"cap:",args.straight,args.corner,"entry:",args.entry_cap,flush=True)
     if args.drive:
         print("Empty track, entrance open, car stationary, operator ready at Ctrl+C / power switch.")
         if input("Type GO to start: ").strip()!="GO":return 1
@@ -191,7 +200,7 @@ def main(argv=None):
         if hw.fake:hw.world.front_m=.95
         rec=RunRecorder(folder,metadata=dict(tool="segment_field_trial",mode=args.mode,
                         dry=not args.drive,shadow=bool(shadow),pace=asdict(pace),
-                        map_timeout_actuation=False,measurements=data),clock=hw.clock,video=False)
+                        map_timeout_actuation=False,entry_cap=args.entry_cap,measurements=data),clock=hw.clock,video=False)
         print("LOG:",folder,flush=True)
         result=run(hw,rec,p,hwparams,sp,smap,pace,args.seconds,args.mode,shadow)
     finally:
