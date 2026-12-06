@@ -189,6 +189,54 @@ class TestAngledRace(unittest.TestCase):
         self.assertAlmostEqual(nominal_outer_clearance(.04149,c),.04149,delta=.004)
         self.assertLess(nominal_outer_clearance(.04,c),nominal_outer_clearance(.09,c))
 
+    def test_c6_valid_wide_echoes_continue_confirmed_left_turn(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        for i in range(1,6):
+            cmd=self.step(10.0962+i*.0962,left=.5629,front=.4138,right=.3829)
+            self.assertEqual(self.inner.debug.mode,"ANGLED_CORNER_WIDE")
+            self.assertAlmostEqual(cmd.motor_pwm,.25)
+            self.assertAlmostEqual(cmd.steering_rad,.3844)
+            self.assertEqual(self.inner.debug.turn_dir,1)
+
+    def test_wide_echoes_never_start_turn(self):
+        cmd=self.step(10.,left=.5629,front=.4138,right=.3829)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_NO_WALL")
+
+    def test_wide_echoes_do_not_refresh_turn_bridge(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        for i in range(1,11):
+            cmd=self.step(10.0962+i*.0962,left=.5629,front=.4138,right=.3829)
+            if cmd.motor_pwm == 0.:
+                break
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_TURN_EVIDENCE_LOST")
+
+    def test_wide_bridge_preserves_close_front_stop(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        cmd=self.step(10.1924,left=.5629,front=.19,right=.3829)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_FRONT_STOP")
+
+    def test_wide_echo_with_missing_other_side_cannot_bridge(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        cmd=self.step(10.1924,left=.5629,front=.4138,right=None)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_TURN_PAUSE")
+
+    def test_single_wall_exit_candidate_does_not_snap_to_straight_pd(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        cmd=self.step(10.1924,left=.71,right=.149)
+        self.assertGreaterEqual(cmd.steering_rad,.7*.3844)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        cmd=self.step(10.2886,left=.70,right=.12)
+        self.assertAlmostEqual(cmd.steering_rad,.92*.3844)
+
     def test_turn_recovers_after_two_opening_samples_within_pause_window(self):
         self.step(10.,left=.70,right=.12)
         self.step(10.0962,left=.70,right=.115)
