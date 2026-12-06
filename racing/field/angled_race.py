@@ -60,6 +60,14 @@ class AngledCalibration:
     # front-assisted left bend is the exception, with stronger evidence.
     open_exit_samples: int = 4
     open_exit_min_s: float = 1.2
+    # Open-finish signature must be established at turn entry, then the
+    # outer echo must recede before it can qualify as a return to straight.
+    open_exit_receded_m: float = .20
+    open_exit_receded_samples: int = 2
+    open_arc_relax_min_s: float = .60
+    open_arc_clear_front_m: float = .70
+    open_arc_relax_outer_m: float = .26
+    open_arc_min_fraction: float = .88
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -127,6 +135,7 @@ class AngledController:
         self._front_timeouts = 0
         self._last_front_ok = None
         self._front_near_count = 0
+        self._front_clear_count = 0
         self._last_near_front_at = None
         self._front_left_assist = False
         self._reset_turn()
@@ -145,6 +154,9 @@ class AngledController:
         self._turn_seen = None
         self._turn_fraction = .92
         self._turn_open_exit_allowed = False
+        self._turn_outer_receded = False
+        self._turn_recede_count = 0
+        self._turn_recede_stamp = None
         self._exit_count = 0
         self._exit_stamps = None
         self._exit_kind = None
@@ -209,6 +221,7 @@ class AngledController:
         self._front_left_assist = False
         self._reset_turn()
         self._front_near_count = 0
+        self._front_clear_count = 0
         self._last_near_front_at = None
         return ControlCommand(0., 0.)
 
@@ -237,6 +250,9 @@ class AngledController:
             self._front_timeouts = self._front_timeouts+1 if f.status == RangeStatus.TIMEOUT else 0
             near = f.fresh(now_s,c.max_age_s) and f.distance_m <= c.left_front_prepare_m
             self._front_near_count = self._front_near_count+1 if near else 0
+            clear = (f.fresh(now_s,c.max_age_s) and
+                     c.open_arc_clear_front_m < f.distance_m <= c.range_m)
+            self._front_clear_count = self._front_clear_count+1 if clear else 0
             if near:
                 self._last_near_front_at = f.captured_at_s
         front = f.distance_m if f.fresh(now_s,c.max_age_s) and f.distance_m <= c.range_m else None
@@ -351,12 +367,28 @@ class AngledController:
             if turn != old:
                 self._reset_turn()
                 self._turn_dir, self._turn_started = turn, now_s
+                # C2 may acquire front assist halfway through the bend.
+                # That must not retroactively permit a one-wall exit.
+                self._turn_open_exit_allowed = (
+                    turn == 1 and lo and r is not None and r > c.outer_near_m
+                    and recent_near and front is not None
+                    and front <= c.left_front_prepare_m)
             self._turn_seen = now_s
             self._turn_fraction = max(self._turn_fraction,fraction) if turn == old == 1 else fraction
-            if turn == 1 and self._front_left_assist:
-                self._turn_open_exit_allowed = True
             self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
         active = self._turn_dir
+        if active == 1 and self._turn_open_exit_allowed:
+            # Track actual distinct outer echoes, not control iterations.
+            # A transient centered echo at normal incidence is insufficient.
+            outer_sample = sensors.right
+            stamp = outer_sample.captured_at_s
+            if self._turn_recede_stamp is None or stamp > self._turn_recede_stamp:
+                self._turn_recede_stamp = stamp
+                receded = (lo and outer_sample.fresh(now_s,c.max_age_s) and
+                           c.open_exit_receded_m <= outer_sample.distance_m <= c.range_m)
+                self._turn_recede_count = self._turn_recede_count+1 if receded else 0
+                if self._turn_recede_count >= c.open_exit_receded_samples:
+                    self._turn_outer_receded = True
         exit_pending = False
         exit_confirm_pending = False
         if active and turn != active:
@@ -384,8 +416,8 @@ class AngledController:
                 # front after a short minimum turn age, not a fixed turn
                 # duration. Ordinary corners wait for the inner wall.
                 clear_front = f.fresh(now_s,c.max_age_s) and front is not None and front > c.left_front_prepare_m
-                eligible = (self._turn_open_exit_allowed and active == 1 and
-                            now_s-self._turn_started >= c.open_exit_min_s)
+                eligible = (self._turn_open_exit_allowed and self._turn_outer_receded
+                            and active == 1 and now_s-self._turn_started >= c.open_exit_min_s)
                 if eligible and centered and clear_front:
                     if self._exit_observed("single",(outer_sample.captured_at_s,),
                                            c.open_exit_samples):
@@ -430,6 +462,18 @@ class AngledController:
                 outer = r if turn == 1 else l
                 gap = nominal_outer_clearance(outer,c) if outer is not None else None
                 corner_fraction = self._turn_fraction
+                # Widen the front-assisted left arc only AFTER confirmed
+                # front clearance and a receding outer wall. No relaxation
+                # at entry, on a close/unknown front, or in ordinary bends.
+                if (turn == 1 and self._turn_open_exit_allowed
+                        and self._turn_outer_receded and lo and outer is not None
+                        and now_s-self._turn_started >= c.open_arc_relax_min_s
+                        and f.fresh(now_s,c.max_age_s) and front is not None
+                        and front > c.open_arc_clear_front_m and self._front_clear_count >= 2
+                        and gap is not None and gap > c.corner_full_lock_gap_m):
+                    blend = clamp((outer-c.open_exit_receded_m)/
+                                  (c.open_arc_relax_outer_m-c.open_exit_receded_m),0.,1.)
+                    corner_fraction -= blend*(corner_fraction-c.open_arc_min_fraction)
                 if gap is not None and gap <= c.corner_full_lock_gap_m:
                     corner_fraction = 1.
                 goal = turn*corner_fraction*limit
