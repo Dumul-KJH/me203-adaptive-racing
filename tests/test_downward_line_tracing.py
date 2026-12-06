@@ -1,4 +1,4 @@
-"""Hardware-free coverage for tape that leaves one side of the camera image."""
+"""Hardware-free coverage for downward camera perception and line following."""
 import csv
 import io
 import tempfile
@@ -41,11 +41,7 @@ class DownwardLineTracingTest(unittest.TestCase):
         frame[-18:] = 30
         self.assertFalse(line_tracing.detect_line(frame)["found"])
 
-    def test_offline_follow_only_uses_clipped_tape_after_full_confirmation(self):
-        full = self.tape(85)
-        edge = self.tape(115, 0.14)
-        lost = np.full_like(full, 30)
-        frames = (edge, edge, full, full, edge, lost, edge, full, edge, full, full)
+    def run_offline(self, frames, *options):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             images = root / "images"
@@ -53,13 +49,41 @@ class DownwardLineTracingTest(unittest.TestCase):
             for index, frame in enumerate(frames):
                 self.assertTrue(cv2.imwrite(str(images / f"{index:02}.png"), frame))
             with (patch.object(line_tracing, "__file__", str(root / "line_tracing.py")),
-                  patch("sys.argv", ["line_tracing", "--images", str(images), "--center"]),
+                  patch("sys.argv", ["line_tracing", "--images", str(images), *options]),
                   redirect_stdout(io.StringIO())):
                 line_tracing.main()
             log_path, = root.glob("logs/*/log.csv")
             with log_path.open(newline="") as log:
-                rows = list(csv.DictReader(log))
+                return list(csv.DictReader(log))
 
+    def test_camera_orientation_restores_tape_and_light_coordinates(self):
+        left, right = self.tape(49, 0.04), self.tape(94, -0.04)
+        for frame in (left, right):
+            frame[10:20, 4:19] = (0, 0, 255)
+        frames = (left, right)
+        normal = self.run_offline(frames)
+        self.assertLess(float(normal[0]["front_offset_mm"]), 0)
+        self.assertGreater(float(normal[1]["front_offset_mm"]), 0)
+        self.assertEqual(normal[1]["red_bot"], "0.16")
+
+        for orientation, raw in (
+            ("mirror-x", [frame[:, ::-1] for frame in frames]),
+            ("rotate-180", [frame[::-1, ::-1] for frame in frames]),
+        ):
+            with self.subTest(orientation=orientation):
+                corrected = self.run_offline(raw, "--camera-orientation", orientation)
+                self.assertEqual(len(corrected), len(normal))
+                for expected, actual in zip(normal, corrected):
+                    self.assertEqual(actual["camera_orientation"], orientation)
+                    for field in ("found", "front_offset_mm", "e_psi_deg", "red_bot"):
+                        self.assertEqual(actual[field], expected[field], field)
+
+    def test_offline_follow_only_uses_clipped_tape_after_full_confirmation(self):
+        full = self.tape(85)
+        edge = self.tape(115, 0.14)
+        lost = np.full_like(full, 30)
+        frames = (edge, edge, full, full, edge, lost, edge, full, edge, full, full)
+        rows = self.run_offline(frames, "--center")
         self.assertEqual(len(rows), len(frames))
         self.assertEqual([row["edge"] for row in rows], [
             "right", "right", "", "", "right", "", "right", "", "right", "", "",

@@ -14,6 +14,8 @@ Alignment trial (enable only when the area behind the car is clear):
     python3 -m racing.course.line_tracing --center --save-every 5
 Offline test (works on a PC too, no motors/camera needed):
     python3 line_tracing.py --images <image folder> --save-every 1
+For an inverted camera mount, check the orientation with motors off:
+    python3 -m racing.course.line_tracing --dry --camera-orientation rotate-180 --save-every 5
 
 Coordinate / sign conventions (image frame, processing resolution 160x120):
     e_y   > 0 : line is right of the vehicle reference          -> steer right
@@ -631,6 +633,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true", help="do not drive the motors (calibration)")
     ap.add_argument("--images", help="offline test on an image folder instead of the camera (implies --dry)")
+    ap.add_argument("--camera-orientation", choices=("normal", "mirror-x", "rotate-180"), default="normal",
+                    help="transform the input frame before detection; use a transform only on raw images")
     ap.add_argument("--show", action="store_true", help="show a debug window (slows the loop)")
     ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
     ap.add_argument("--no-light", action="store_true", help="ignore the traffic light (line tracing only)")
@@ -651,6 +655,7 @@ def main():
     print(f"Lens height: {CAMERA_HEIGHT_MM:g} mm; lens ahead of body: "
           f"{LENS_AHEAD_OF_BODY_MM:g} mm; body front row: "
           f"{front_reference_row(PROC_H):.1f} (image rows 0 to {PROC_H - 1})")
+    print(f"Camera orientation: {args.camera_orientation}")
 
     run_dir = Path(__file__).resolve().parent / "logs" / time.strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -658,7 +663,7 @@ def main():
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "edge", "front_offset_mm", "center_offset_cm", "center_heading_deg",
-                  "left_cm", "right_cm", "align_state", "align_tries", "align_reason"])
+                  "left_cm", "right_cm", "align_state", "align_tries", "align_reason", "camera_orientation"])
 
     src = ImageFolder(args.images) if offline else PiCam()
     car = Car(dry)
@@ -703,6 +708,10 @@ def main():
             # ---- Perception ----
             p0 = time.perf_counter()
             small = cv2.resize(frame, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
+            if args.camera_orientation == "mirror-x":
+                small = cv2.flip(small, 1)
+            elif args.camera_orientation == "rotate-180":
+                small = cv2.rotate(small, cv2.ROTATE_180)
             light = detect_light(small) if use_light else {
                 "red": 0.0, "green": 0.0, "red_bot": -1.0, "green_bot": -1.0, "color_mask": None}
             line = detect_line(small, light["color_mask"])
@@ -803,7 +812,8 @@ def main():
                             for value in (sides or (None, None))),
                           alignment.state if alignment is not None else "",
                           alignment.tries if alignment is not None else "",
-                          alignment.reason if alignment is not None else ""])
+                          alignment.reason if alignment is not None else "",
+                          args.camera_orientation])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 mm = f"{line['lateral_mm']:+.1f}mm" if line["found"] else "--"
