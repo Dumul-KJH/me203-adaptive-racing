@@ -125,6 +125,8 @@ ALIGN_LOOKBACK_S = 0.25
 ALIGN_PRESTEER_S = 0.12
 ALIGN_REVERSE_MIN_S = 0.20
 ALIGN_REVERSE_MAX_S = 0.35
+ALIGN_INITIAL_PULLBACK_S = 0.08  # Leave ~1.5 cm more margin before the red light after the first retreat.
+ALIGN_STOP_ROW_MAX = 0.28        # Stop forward return as soon as red re-enters the upper frame.
 ALIGN_MAX_TRIES = 3
 ALIGN_REVERSE_PWM = 26
 ALIGN_FORWARD_PWM = 26
@@ -417,7 +419,7 @@ class TapeAlignment:
         self.state, self.since, self.streak = state, now, 0
 
     def start(self, now, stop_row):
-        self.stop_row = stop_row
+        self.stop_row = min(stop_row, ALIGN_STOP_ROW_MAX)
         self.enter("CENTER_CHECK", now)
 
     def finish(self, state, now, reason=""):
@@ -470,7 +472,7 @@ class TapeAlignment:
                     if edge is None or abs(edge.heading_rad) <= math.radians(ALIGN_HEADING_DEG):
                         return self.finish("ALIGN_DONE", now, "retained pre-return alignment at tape end")
                     return self.finish("ALIGN_ABORT", now, "heading changed on the straight return")
-                if self.tries == 0:
+                if self.state == "CENTER_CHECK":
                     return self.begin_reverse(now, searching=True)
                 return self.finish("ALIGN_ABORT", now, "no reliable left tape edge after reverse")
             if green:
@@ -485,18 +487,20 @@ class TapeAlignment:
             self.streak = self.streak + 1 if reliable else 0
             ready = reliable if self.searching else elapsed >= ALIGN_REVERSE_MIN_S and self.streak >= ALIGN_FRAMES
             if ready or elapsed >= ALIGN_REVERSE_MAX_S:
-                self.forward_budget = min(elapsed, ALIGN_REVERSE_MAX_S)
+                reverse_s = min(elapsed, ALIGN_REVERSE_MAX_S)
+                pullback = ALIGN_INITIAL_PULLBACK_S if self.tries == 1 else 0.0
+                self.forward_budget = max(0.0, reverse_s - pullback)
                 self.enter("CENTER_BACK_SETTLE", now)
                 return 0.0, 0.0, None
             return 0.0, -ALIGN_REVERSE_PWM, None
 
         if self.state == "CENTER_FORWARD":
-            if not reliable:
-                return self.finish("ALIGN_ABORT", now, "lost left tape edge while correcting forward")
             if aligned or elapsed >= self.forward_budget or not before_red_stop:
                 self.forward_budget = max(0.0, self.forward_budget - elapsed)
                 self.enter("CENTER_CHECK", now)
                 return 0.0, 0.0, None
+            if not reliable:
+                return self.finish("ALIGN_ABORT", now, "lost left tape edge while correcting forward")
             return self.correction_steer(edge), ALIGN_FORWARD_PWM, None
 
         if self.state == "CENTER_APPROACH":
@@ -514,9 +518,9 @@ class TapeAlignment:
 
     @staticmethod
     def correction_steer(edge):
-        # Keep the effective lookahead (3.0 / 0.15 = 20 cm) ahead of the lens (12.5 cm from body centre)
+        # Keep the effective lookahead (4.2 / 0.21 = 20 cm) ahead of the lens (12.5 cm from body centre)
         # so forward correction straightens heading instead of amplifying it.
-        return float(np.clip(0.15 * edge.center_offset_cm + 3.0 * edge.heading_rad,
+        return float(np.clip(0.21 * edge.center_offset_cm + 4.2 * edge.heading_rad,
                              -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
 
 

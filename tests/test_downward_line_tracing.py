@@ -350,6 +350,44 @@ class DownwardLineTracingTest(unittest.TestCase):
             lateral_only = line_tracing.AlignmentEdge(0.0, (60, 0), (60, 119), 1.5 * sign)
             self.assertGreater(sign * line_tracing.TapeAlignment.correction_steer(lateral_only), 0.0)
 
+    def test_center_forward_stops_at_red_without_aborting_when_tape_ends(self):
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, 0.33)
+        alignment.tries = 1
+        alignment.forward_budget = 0.27
+        alignment.enter("CENTER_FORWARD", 1.0)
+        short_edge = line_tracing.AlignmentEdge(math.radians(-8.36), (60, 70), (70, 119), None)
+        # Red reaching stop_row with only a short lower edge must pause in CENTER_CHECK, not abort.
+        self.assertEqual(alignment.step(1.20, short_edge, False, 0.32), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "CENTER_CHECK")
+        self.assertEqual(alignment.reason, "")
+        # Settling at red without a full tape edge should start attempt 2 reverse instead of aborting.
+        steer, speed, pulse = alignment.step(1.65, None, False, 0.70)
+        self.assertEqual(alignment.state, "CENTER_BACK")
+        self.assertEqual(alignment.tries, 2)
+        self.assertEqual(speed, -line_tracing.ALIGN_REVERSE_PWM)
+        self.assertEqual(pulse, line_tracing.ALIGN_REVERSE_MAX_S)
+
+    def test_initial_retreat_applies_pullback_once_for_earlier_red_stop(self):
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, 0.45)
+        self.assertEqual(alignment.stop_row, line_tracing.ALIGN_STOP_ROW_MAX)
+        edge = line_tracing.AlignmentEdge(math.radians(-10.0), (60, 0), (80, 119), 2.5)
+        # Attempt 1 subtracts ALIGN_INITIAL_PULLBACK_S so the waiting position sits farther back.
+        alignment.step(0.44, edge, False, 0.45)
+        self.assertEqual(alignment.state, "CENTER_BACK")
+        alignment.step(0.80, edge, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
+        self.assertAlmostEqual(
+            alignment.forward_budget,
+            line_tracing.ALIGN_REVERSE_MAX_S - line_tracing.ALIGN_INITIAL_PULLBACK_S,
+        )
+        # Attempt 2 keeps the full reverse budget so repeated corrections do not drift backward.
+        alignment.begin_reverse(1.5, searching=False)
+        alignment.step(1.86, edge, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
+        self.assertAlmostEqual(alignment.forward_budget, line_tracing.ALIGN_REVERSE_MAX_S)
+
     def test_vertical_edge_outside_body_centre_needs_lateral_correction(self):
         for direction in (-1, 1):
             alignment = line_tracing.TapeAlignment()
