@@ -271,6 +271,93 @@ class TestFastPace(unittest.TestCase):
         with self.assertRaises(SupervisorStop):
             self.step(t+.1924,left=None,right=.0243)
 
+    def trigger_front_spike(self):
+        self.pace=replace(self.pace,straight_pct=100)
+        self.sup.pace=self.pace
+        for i in range(8):
+            cmd=self.step(10+i*.0962)
+        self.assertAlmostEqual(cmd.motor_pwm,1.)
+        t=10+7*.0962
+        self.step(t+.0962,left=.70,right=.12,front=.786)
+        at=t+.1924
+        cmd=self.step(at,left=None,right=.094923,front=.223314)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.sup.debug.mode,"ANGLED_FRONT_RECHECK")
+        self.assertEqual(self.sup.debug.pace_reason,"front_recheck_trigger")
+        self.assertAlmostEqual(self.sup.sp.front_stop_m,self.pace.budget(100)[1])
+        return at
+
+    def test_front_spike_stops_and_only_resumes_after_fresh_clearance(self):
+        at=self.trigger_front_spike()
+        for i in range(1,6):
+            cmd=self.step(at+i*.0962,left=None,right=.15)
+            self.assertEqual(cmd.motor_pwm,0.)
+        cmd=self.step(at+6*.0962,left=None,right=.15)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertEqual(self.sup.debug.pace_reason,"front_recheck_clear")
+        for i in range(7,12):
+            cmd=self.step(at+i*.0962,left=None,right=.15)
+            self.assertLessEqual(cmd.motor_pwm,.25)
+        self.assertEqual(self.sup._straight_count,0)
+
+    def test_front_recheck_second_close_echo_terminates(self):
+        at=self.trigger_front_spike()
+        with self.assertRaises(SupervisorStop):
+            self.step(at+.0962,left=None,right=.15,front=.223314)
+
+    def test_front_recheck_repeated_old_echo_cannot_resume(self):
+        at=self.trigger_front_spike()
+        s=state(at,left=None,right=.094923,front=.223314)
+        for dt in (.032,.064):
+            cmd=self.sup.step(s,TrackState(at+dt),at+dt)
+            self.assertEqual(cmd.motor_pwm,0.)
+            self.assertEqual(self.sup.debug.front_recheck_clear,0)
+
+    def test_front_recheck_timeout_cannot_resume(self):
+        at=self.trigger_front_spike()
+        # A new unavailable echo may either end the trial or leave PWM zero.
+        try:
+            cmd=self.step(at+.0962,left=None,right=.15,front=None)
+        except SupervisorStop:
+            return
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.sup.debug.front_recheck_clear,0)
+
+    def test_front_recheck_does_not_mask_side_contact(self):
+        at=self.trigger_front_spike()
+        with self.assertRaises(SupervisorStop):
+            self.step(at+.0962,left=None,right=.025,front=.85)
+
+    def test_straight_front_obstacle_still_terminates(self):
+        t=self.accelerate()
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.0962,front=.223314)
+
+    def test_front_recheck_can_be_disabled(self):
+        self.pace=replace(self.pace,front_recheck_enabled=0)
+        self.sup.pace=self.pace
+        t=self.accelerate()
+        self.step(t+.0962,left=.70,right=.12,front=.786)
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.1924,left=None,right=.094923,front=.223314)
+
+    def test_side_trend_preview_reduces_pace_before_side_opening(self):
+        t=self.accelerate()
+        cmd=self.step(t+.0962,right=.133)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertEqual(self.sup.debug.pace_reason,"corner_preview_brake")
+        self.assertEqual(self.sup.debug.corner_preview_side,"right")
+        self.assertAlmostEqual(self.sup.sp.front_stop_m,self.pace.budget(80)[1])
+        cmd=self.step(t+.1924)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+
+    def test_corner_preview_disable_keeps_legacy_configuration(self):
+        self.pace=replace(self.pace,corner_preview_enabled=0)
+        self.sup.pace=self.pace
+        t=self.accelerate()
+        self.step(t+.0962,right=.133)
+        self.assertEqual(self.sup.debug.corner_preview_side,"")
+
     def test_fast_plan_limits(self):
         with self.assertRaises(ValueError):
             FastPacePlan(accel_pct_s=200.)
