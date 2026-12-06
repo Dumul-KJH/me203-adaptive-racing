@@ -194,14 +194,14 @@ class TestAngledRace(unittest.TestCase):
         self.assertAlmostEqual(cmd.motor_pwm,.25)
         self.assertAlmostEqual(cmd.steering_rad,.3844)
         with self.assertRaises(SupervisorStop):
-            sup.step(state(10.2886,left=.70,right=.030),TrackState(10.2886),10.2886)
+            sup.step(state(10.2886,left=.70,right=.025),TrackState(10.2886),10.2886)
 
     def test_curve_outer_relaxation_not_used_on_straight_or_inner_wall(self):
-        self.assertEqual(self.step(10.,right=.045).motor_pwm,0.)
+        self.assertEqual(self.step(10.,right=.035).motor_pwm,0.)
         self.inner.reset()
         self.step(10.,left=.70,right=.12)
         self.step(10.0962,left=.70,right=.115)
-        self.assertEqual(self.step(10.1924,left=.045,right=.12).motor_pwm,0.)
+        self.assertEqual(self.step(10.1924,left=.035,right=.12).motor_pwm,0.)
 
     def test_nominal_curve_geometry_is_not_straight_projection(self):
         from racing.field.angled_race import nominal_outer_clearance
@@ -344,7 +344,7 @@ class TestAngledRace(unittest.TestCase):
         self.assertEqual(self.inner.debug.turn_dir,0)
 
     def test_close_side_stops(self):
-        self.assertEqual(self.step(10.,left=.045).motor_pwm,0.)
+        self.assertEqual(self.step(10.,left=.035).motor_pwm,0.)
 
     def test_close_front_stops(self):
         self.assertEqual(self.step(10.,front=.19).motor_pwm,0.)
@@ -404,6 +404,35 @@ class TestAngledRace(unittest.TestCase):
                              v_max_mps=.60,front_reliable_range_m=1.,side_contact_m=.055))
         with self.assertRaises(SupervisorStop):
             sup.step(state(10.,front=.18),TrackState(10.),10.)
+
+    def test_corrected_coast_budget_and_elapsed_delay_once(self):
+        from racing.field.angled_race import low_speed_front_budget,AngledSupervisorParams
+        vmax,stop,credit=low_speed_front_budget(.317,.0037,.0962,.04367)
+        self.assertAlmostEqual(vmax,.60)
+        self.assertAlmostEqual(stop,.11855)
+        self.assertAlmostEqual(credit,.10)
+        self.p.speed=replace(self.p.speed,front_stop_m=stop)
+        sup=AngledSupervisor(self.inner,AngledSupervisorParams(
+            front_stop_m=stop,v_max_mps=vmax,front_reliable_range_m=1.,
+            side_contact_m=.030,front_age_credit_s=credit))
+        sup._bound=(.13,10.,"ok")
+        self.assertAlmostEqual(sup._front_bound(10.07)[0],.13)
+        self.assertAlmostEqual(sup._front_bound(10.15)[0],.10)
+        # A fresh 13 cm echo may pass; the same echo with 150 ms age
+        # must stop, because the unspent response reserve is retained.
+        cmd=sup.step(state(11.,front=.13),TrackState(11.),11.)
+        self.assertGreater(cmd.motor_pwm,0.)
+        s=SensorData(sample(11.15,.1655),sample(11.,.13),sample(11.15,.1726))
+        with self.assertRaises(SupervisorStop):
+            sup.step(s,TrackState(11.15),11.15)
+
+    def test_corrected_side_floors_apply_only_to_confirmed_outer_wall(self):
+        self.assertEqual(self.step(10.,right=.039).motor_pwm,0.)
+        self.inner.reset()
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        self.assertGreater(self.step(10.1924,left=.70,right=.032).motor_pwm,0.)
+        self.assertEqual(self.step(10.2886,left=.70,right=.029).motor_pwm,0.)
 
     def test_m1_cap_cannot_be_raised(self):
         with self.assertRaises(ValueError):
