@@ -25,7 +25,7 @@ class MapTimeoutGuard:
             return False,"no_side_localization"
         mean=pf.w@pf.p
         std=np.sqrt(pf.w@((pf.p-mean)**2))
-        if std[0]>.18 or std[1]>.045 or std[2]>.22:
+        if std[0]>.35 or std[1]>.055 or std[2]>.28:
             return False,"posterior_wide"
         # Stratified weighted posterior samples, plus mean. Model-based
         # check, not a formal bound over every possible state.
