@@ -10,7 +10,6 @@ Offline images are upright by default. Use --images-raw for upside-down captures
 import argparse
 import csv
 import math
-import subprocess
 import sys
 import tempfile
 import time
@@ -1246,20 +1245,11 @@ class FinishAlignment:
 
 
 def log_root():
-    """Use the primary checkout's log folder when running from a linked worktree."""
+    """Keep logs for a linked worktree under its own racing directory."""
     course_dir = Path(__file__).resolve().parent
-    checkout = course_dir.parent.parent
-    if (checkout / ".git").is_file():
-        try:
-            common_dir = subprocess.check_output(
-                ["git", "rev-parse", "--git-common-dir"], cwd=checkout,
-                encoding="utf-8", stderr=subprocess.DEVNULL,
-            ).strip()
-        except (OSError, subprocess.CalledProcessError):
-            return course_dir / "logs"
-        git_dir = (checkout / common_dir).resolve()
-        if git_dir.name == ".git" and git_dir.is_dir():
-            course_dir = git_dir.parent / course_dir.relative_to(checkout)
+    racing_dir = course_dir.parent
+    if (racing_dir.parent / ".git").is_file():
+        return racing_dir / "logs"
     return course_dir / "logs"
 
 
@@ -1270,7 +1260,7 @@ def create_run_dir():
     try:
         run_dir.mkdir(parents=True)
     except FileExistsError:
-        # Two checkouts can start a run in the same second.
+        # Keep runs started in the same second separate.
         return Path(tempfile.mkdtemp(prefix=f"{name}_", dir=root))
     return run_dir
 
