@@ -108,6 +108,23 @@ def posterior_speed_cap(model,reference,pf,plan,nominal_speed):
     return float(np.quantile(limits.min(axis=1),.10))
 
 
+def upcoming_turn_consensus(model,states,horizon=.35):
+    """A shared upcoming map turn, not an exact pose or steering consensus."""
+    votes=[]
+    for q in states:
+        directions=set()
+        for ds in np.linspace(0.,horizon,8):
+            pos=(q[0]+ds)%model.total
+            for start,_,length,k in model.pieces:
+                if start<=pos<start+length and abs(k)>1e-9:
+                    directions.add(1 if k>0 else -1)
+        votes.append(next(iter(directions)) if len(directions)==1 else 0)
+    for direction in (1,-1):
+        if votes.count(direction)>=.875*len(votes):
+            return direction
+    return 0
+
+
 def field_degraded_command(model,reference,pf,plan,now,sensors,accepted_history,
                            last_confident,previous_duty,previous_wheel,v_est,pace,map_guard):
     """Short continuation after recent valid localization, never a pose reset.
@@ -148,16 +165,35 @@ def field_degraded_command(model,reference,pf,plan,now,sensors,accepted_history,
     proposals=np.asarray([reference.command(pos,h,q[0],v_est,plan)
                           for pos,h,q in zip(positions,headings,states)])
     angle=float(np.median(proposals[:,0]))
-    if np.quantile(abs(proposals[:,0]-angle),.9)>.12:
-        return None,"steering_disagreement"
+    disagreement=np.quantile(abs(proposals[:,0]-angle),.9)>.12
+    why="field_degraded_localization"
+    if disagreement:
+        # At a straight-to-turn transition, a few centimetres of progress
+        # uncertainty can produce very different pursuit angles. Permit a
+        # bounded local correction only if the upcoming turn direction is
+        # shared and both actual side echoes support corridor guidance.
+        if not hasattr(model,"pieces") or not hasattr(model,"total"):
+            return None,"steering_disagreement"
+        direction=upcoming_turn_consensus(model,states)
+        if not direction or len(sides)!=2:
+            return None,"steering_disagreement"
+        if direction*previous_wheel<-.05:
+            return None,"turn_direction_conflict"
+        left,right=sensors.left.distance_m,sensors.right.distance_m
+        correction=float(np.clip(2.5*.539*(left-right+.0071),-.12,.12))
+        change=float(np.clip(.5*(angle-previous_wheel)+.5*correction,-.06,.06))
+        angle=float(np.clip(previous_wheel+change,-.384,.384))
+        if direction*angle<0.:
+            return None,"wall_feedback_turn_conflict"
+        why="field_degraded_turn_feedback"
     # Keep the normal plan, but no acceleration while degraded.
-    target=min(40.,max(25.,previous_duty),duty_for_speed(float(np.quantile(proposals[:,1],.1))))
+    target=min(35. if disagreement else 40.,max(25.,previous_duty),duty_for_speed(float(np.quantile(proposals[:,1],.1))))
     if target<25.:
         return None,"plan_below_moving_floor"
     ok,detail=map_guard.check(pf,angle,previous_wheel,max(30.,previous_duty),v_est,evidence)
     if not ok:
         return None,detail
-    return (angle,speed(target)),"field_degraded_localization"
+    return (angle,speed(target)),why
 
 
 class EntryPace:
@@ -684,7 +720,7 @@ class EntryRacelineShadow:
                 return self.field_map_guard.check(self.filter,angle,previous_wheel,recent,v1,side_count)
         guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery,field_bridge)
         if field_degraded and guarded.motor_pwm>0 and reason=="shadow_guard_pass":
-            reason="field_degraded_localization"
+            reason=self.localization_debug.get("degraded_reason","field_degraded_localization")
         if degraded and guarded.motor_pwm>0 and reason=="shadow_guard_pass":
             reason="simulated_degraded_localization"
         if guarded.motor_pwm<=0:
