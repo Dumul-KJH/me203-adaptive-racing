@@ -69,6 +69,8 @@ SAT_MAX = 90
 TAPE_WIDTH_MM = 20.0             # Nominal track tape width
 EDGE_STEP_MIN = 18               # Initial brightness step threshold (8-bit image)
 EDGE_CONTRAST_MIN = 25           # Initial tape-to-floor brightness difference
+EDGE_MARGIN_PX = 5               # Room to sample each side of a gradient
+EDGE_FIT_MAX_RESIDUAL_PX = 2.0    # Reject unreliable extrapolation near the image edge
 MIN_ROWS = 16
 BOTTOM_SEARCH_ROWS = 18
 CAM_X_OFFSET = -0.10             # Calibrate with the car on the centre of a straight line
@@ -149,6 +151,45 @@ def front_reference_row(height):
     return (height - 1) / 2 + (height / 2) * LENS_AHEAD_OF_BODY_MM / half_ground_depth
 
 
+def clipped_tape_side(smooth, saturation, excluded, rows, xs, widths, a, b):
+    """Check that a fitted tape continues to an image edge in the bottom rows."""
+    height, width = smooth.shape
+    residual = xs - (a * rows + b)
+    if (height - 1 - rows[-1] > rows[-1] - rows[0]
+            or float(np.sqrt(np.mean(residual ** 2))) > EDGE_FIT_MAX_RESIDUAL_PX):
+        return ""
+
+    ys = np.arange(height - EDGE_MARGIN_PX, height)
+    centres = a * ys + b
+    half_width = (float(np.median(widths)) - 1) / 2  # The pair mask includes both edges.
+    if half_width <= EDGE_MARGIN_PX:
+        return ""
+    left = np.rint(centres - half_width).astype(int)
+    right = np.rint(centres + half_width).astype(int)
+    if np.all(right >= width - EDGE_MARGIN_PX):
+        side, visible, clipped = "right", left, right
+    elif np.all(left < EDGE_MARGIN_PX):
+        side, visible, clipped = "left", right, left
+    else:
+        return ""
+    if not np.all((visible >= EDGE_MARGIN_PX) & (visible < width - EDGE_MARGIN_PX)):
+        return ""
+
+    for y, x, far in zip(ys, visible, clipped):
+        # Leave room for blur when the far edge is just inside the image.
+        if side == "right":
+            tape = slice(x + EDGE_MARGIN_PX, min(width, far - EDGE_MARGIN_PX + 1))
+            floor = smooth[y, x - EDGE_MARGIN_PX]
+        else:
+            tape = slice(max(0, far + EDGE_MARGIN_PX), x - EDGE_MARGIN_PX + 1)
+            floor = smooth[y, x + EDGE_MARGIN_PX]
+        if (np.min(smooth[y, tape]) - floor < EDGE_CONTRAST_MIN
+                or np.any(saturation[y, tape] >= SAT_MAX)
+                or (excluded is not None and np.any(excluded[y, tape]))):
+            return ""
+    return side
+
+
 def detect_line(small, color_mask=None):
     """Fit the centres of paired dark-to-light and light-to-dark tape edges."""
     H, W = small.shape[:2]
@@ -175,11 +216,11 @@ def detect_line(small, color_mask=None):
         best = None
         best_score = -math.inf
         for x_left in left:
-            if x_left < 5:
+            if x_left < EDGE_MARGIN_PX:
                 continue
             for x_right in right:
                 width = x_right - x_left
-                if not min_width <= width <= max_width or x_right >= W - 5:
+                if not min_width <= width <= max_width or x_right >= W - EDGE_MARGIN_PX:
                     continue
                 middle = (x_left + x_right) // 2
                 if saturation[y, middle] >= SAT_MAX or (excluded is not None and excluded[y, middle]):
@@ -200,9 +241,13 @@ def detect_line(small, color_mask=None):
 
     out = {"found": False, "mask": pair_mask}
     count, labels, stats, _ = cv2.connectedComponentsWithStats(pair_mask, connectivity=8)
-    candidates = [k for k in range(1, count)
-                  if stats[k, cv2.CC_STAT_HEIGHT] >= MIN_ROWS
-                  and stats[k, cv2.CC_STAT_TOP] + stats[k, cv2.CC_STAT_HEIGHT] >= H - BOTTOM_SEARCH_ROWS]
+    tall = [k for k in range(1, count) if stats[k, cv2.CC_STAT_HEIGHT] >= MIN_ROWS]
+    bottoms = stats[:, cv2.CC_STAT_TOP] + stats[:, cv2.CC_STAT_HEIGHT]
+    candidates = [k for k in tall if bottoms[k] >= H - BOTTOM_SEARCH_ROWS]
+    needs_clip_check = not candidates
+    if needs_clip_check:
+        # Only bridge a short gap from observed pairs to a visible clipped strip.
+        candidates = [k for k in tall if bottoms[k] >= H - 2 * BOTTOM_SEARCH_ROWS]
     if not candidates:
         return out
     k = max(candidates, key=lambda index: stats[index, cv2.CC_STAT_HEIGHT])
@@ -210,14 +255,18 @@ def detect_line(small, color_mask=None):
     counts = m.sum(axis=1)
     rows = np.flatnonzero(counts)
     xs = (m[rows] @ np.arange(W)) / counts[rows]
-    out["mask"] = m
     a, b = np.polyfit(rows, xs, 1)                  # x = a*y + b (y grows downward)
+    edge = ""
+    if needs_clip_check:
+        edge = clipped_tape_side(smooth, saturation, excluded, rows, xs, counts[rows], a, b)
+        if not edge:
+            return out
 
     x_front = a * front_reference_row(H) + b
     half_ground_width = CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2))
     e_y = (x_front - (W - 1) / 2) / (W / 2) - CAM_X_OFFSET
     lateral_mm = e_y * half_ground_width
-    out.update(found=True, a=a, b=b, rows=rows, xs=xs, edge="",
+    out.update(found=True, mask=m, a=a, b=b, rows=rows, xs=xs, edge=edge,
                lateral_mm=float(lateral_mm),
                e_y=float(np.clip(e_y, -E_Y_CLAMP, E_Y_CLAMP)),
                e_psi=float(math.atan(-a)))          # + when the line leans right going up
@@ -562,6 +611,8 @@ def annotate(small, line, light, state, steer, angle, speed):
         cv2.line(vis, p1, p2, (0, 0, 255), 2)
         txt = (f"front offset={line['lateral_mm']:+.1f}mm "
                f"e_psi={math.degrees(line['e_psi']):+.1f}deg")
+        if line["edge"]:
+            txt += f" clipped {line['edge']}"
     else:
         txt = "no line"
     lines = [f"{state}  steer={steer:+.2f} angle={angle:.0f} speed={speed:.0f}", txt,
@@ -705,10 +756,15 @@ def main():
                 elif state != old_state:
                     print(f"[{now:5.2f}s] {state}, attempt {alignment.tries}")
             elif state == "FOLLOW":
-                line_streak = line_streak + 1 if line["found"] else 0
+                if not line["found"]:
+                    line_streak = 0
+                elif not line["edge"]:
+                    line_streak += 1
+                elif line_streak < FOLLOW_CONFIRM_FRAMES:
+                    line_streak = 0  # Clipped tape may only sustain confirmed tracking.
                 if line_streak >= FOLLOW_CONFIRM_FRAMES:
                     steer = ctrl.update(line["e_y"], line["e_psi"], dt)
-                    speed = speed_for(steer)
+                    speed = SPEED_CURVE if line["edge"] else speed_for(steer)
                 else:
                     ctrl.reset()
                     steer, speed = 0.0, 0.0

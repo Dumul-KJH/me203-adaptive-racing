@@ -1,0 +1,71 @@
+"""Hardware-free coverage for tape that leaves one side of the camera image."""
+import csv
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = None
+else:
+    from racing.course import line_tracing
+
+
+@unittest.skipIf(cv2 is None, "OpenCV / numpy are not installed")
+class DownwardLineTracingTest(unittest.TestCase):
+    @staticmethod
+    def tape(intercept, slope=0.0):
+        y, x = np.indices((line_tracing.PROC_H, line_tracing.PROC_W))
+        stripe = np.abs(x - (intercept + slope * y)) <= 27
+        gray = np.where(stripe, 230, 30).astype(np.uint8)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    def test_near_edge_and_clipped_tape_are_detected_on_both_sides(self):
+        for intercept in (113, 115):  # Near the edge, then extending outside the image.
+            right = self.tape(intercept, 0.14)
+            for frame, side, sign in ((right, "right", 1), (right[:, ::-1].copy(), "left", -1)):
+                with self.subTest(intercept=intercept, side=side):
+                    line = line_tracing.detect_line(frame)
+                    self.assertTrue(line["found"])
+                    self.assertEqual(line["edge"], side)
+                    self.assertGreater(sign * line["lateral_mm"], 0)
+                    self.assertIsNone(line_tracing.tape_pose(line, line_tracing.LENS_TO_BODY_CENTER_CM))
+
+    def test_missing_bottom_strip_is_rejected(self):
+        frame = self.tape(115, 0.14)
+        frame[-18:] = 30
+        self.assertFalse(line_tracing.detect_line(frame)["found"])
+
+    def test_offline_follow_only_uses_clipped_tape_after_full_confirmation(self):
+        full = self.tape(85)
+        edge = self.tape(115, 0.14)
+        lost = np.full_like(full, 30)
+        frames = (edge, edge, full, full, edge, lost, edge, full, edge, full, full)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            images = root / "images"
+            images.mkdir()
+            for index, frame in enumerate(frames):
+                self.assertTrue(cv2.imwrite(str(images / f"{index:02}.png"), frame))
+            with (patch.object(line_tracing, "__file__", str(root / "line_tracing.py")),
+                  patch("sys.argv", ["line_tracing", "--images", str(images), "--center"]),
+                  redirect_stdout(io.StringIO())):
+                line_tracing.main()
+            log_path, = root.glob("logs/*/log.csv")
+            with log_path.open(newline="") as log:
+                rows = list(csv.DictReader(log))
+
+        self.assertEqual(len(rows), len(frames))
+        self.assertEqual([row["edge"] for row in rows], [
+            "right", "right", "", "", "right", "", "right", "", "right", "", "",
+        ])
+        speeds = [float(row["speed"]) for row in rows]
+        self.assertGreater(speeds[3], speeds[4])
+        self.assertEqual(speeds[4], line_tracing.SPEED_CURVE)
+        self.assertGreater(speeds[10], 0)
+        self.assertTrue(all(speeds[i] == 0 for i in (0, 1, 2, 5, 6, 7, 8, 9)))
