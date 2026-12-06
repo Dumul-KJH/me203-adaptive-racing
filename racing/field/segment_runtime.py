@@ -126,7 +126,7 @@ def upcoming_turn_consensus(model,states,horizon=.35):
 
 
 def field_degraded_command(model,reference,pf,plan,now,sensors,accepted_history,
-                           last_confident,previous_duty,previous_wheel,v_est,pace,map_guard):
+                           last_confident,previous_duty,previous_wheel,v_est,pace,map_guard,last_front=None):
     """Short continuation after recent valid localization, never a pose reset.
 
     Fresh raw front clearance, at least one recently map-matched side echo,
@@ -141,10 +141,20 @@ def field_degraded_command(model,reference,pf,plan,now,sensors,accepted_history,
            for n in NAMES):
         return None,"sensor_fault"
     f=sensors.front
-    if not f.fresh(now,.18) or not 0<f.distance_m<=1.:
-        return None,"front_unconfirmed"
     vmax,stop,credit=pace.budget(max(30.,previous_duty))
-    if f.distance_m<=stop+vmax*max(0.,now-f.captured_at_s-credit)+.10:
+    real=f.fresh(now,.18) and 0<f.distance_m<=1.
+    held=(f.status==RangeStatus.TIMEOUT and 0<=now-f.captured_at_s<=.18
+          and last_front is not None and last_front.fresh(now,.22)
+          and last_front.distance_m<=1.)
+    # Same recent genuine front evidence used by the independent gate.
+    # Never count a held echo as a new observation or invent a distance.
+    if real:
+        clearance=f.distance_m-vmax*max(0.,now-f.captured_at_s-credit)
+    elif held:
+        clearance=last_front.distance_m-vmax*(now-last_front.captured_at_s)
+    else:
+        return None,"front_unconfirmed"
+    if clearance<=stop+.10:
         return None,"front_braking"
     sides=[j for j,n in ((0,"left"),(2,"right"))
            if getattr(sensors,n).fresh(now,.18)
@@ -198,7 +208,7 @@ def field_degraded_command(model,reference,pf,plan,now,sensors,accepted_history,
             return None,"wall_feedback_turn_conflict"
         why="field_degraded_turn_feedback"
     # Keep the normal plan, but no acceleration while degraded.
-    target=min(35. if disagreement else 40.,max(25.,previous_duty),duty_for_speed(float(np.quantile(proposals[:,1],.1))))
+    target=min(35. if disagreement or held else 40.,max(25.,previous_duty),duty_for_speed(float(np.quantile(proposals[:,1],.1))))
     if target<25.:
         return None,"plan_below_moving_floor"
     ok,detail=map_guard.check(pf,angle,previous_wheel,max(30.,previous_duty),v_est,evidence)
@@ -325,7 +335,7 @@ class ProposalSafety:
         self.stamps={}
         self.faults=dict.fromkeys(NAMES,0)
 
-    def check(self,sensors,now,cmd,localized,previous_duty=0.,timeout_guard=None,recovery_guard=None,field_timeout_guard=None):
+    def check(self,sensors,now,cmd,localized,previous_duty=0.,timeout_guard=None,recovery_guard=None,field_timeout_guard=None,pause_uncertain=False):
         if self.latched:
             return STOP_REQUEST,self.latched
         def stop(reason):
@@ -347,7 +357,7 @@ class ProposalSafety:
                 return stop("sensor_fault_"+name)
             if name!="front" and s.fresh(now,.18) and s.distance_m<.05:
                 return stop("side_contact_"+name)
-        if not localized:
+        if not localized and not pause_uncertain:
             return stop("localization_uncertain")
         if not 0<=cmd.motor_pwm<=self.cap/100. or abs(cmd.steering_rad)>self.max_steer:
             return stop("command_outside_low_speed_envelope")
@@ -424,6 +434,10 @@ class ProposalSafety:
             if not ok:
                 return stop("side_recovery_"+detail)
             return ControlCommand(min(cmd.motor_pwm,.30),cmd.steering_rad),"simulated_side_recovery"
+        if not localized:
+            # All independent sensor and timing gates have run. A zero
+            # command here is recoverable, not a permission to move blind.
+            return STOP_REQUEST,"localization_pause"
         return cmd,reason
 
 
@@ -480,6 +494,7 @@ class EntryRacelineShadow:
         self.accepted_history={}
         self.last_confident=None
         self.localization_debug={}
+        self.recovery_since=None
         self.last_registration=None
         self.registration_count=0
         self.registration_travel=0.
@@ -655,7 +670,7 @@ class EntryRacelineShadow:
         if not localized and self.field_pace is not None:
             fallback,why=field_degraded_command(self.model,self.reference,self.filter,self.plan,
                 now,sensors,self.accepted_history,self.last_confident,previous_duty,previous_wheel,
-                v1,self.field_pace,self.field_map_guard)
+                v1,self.field_pace,self.field_map_guard,self.guard.last_front)
             self.localization_debug['degraded_reason']=why
             if fallback is not None:
                 angle,v=fallback
@@ -736,7 +751,18 @@ class EntryRacelineShadow:
                 if compatible<.80 or not side_count:
                     return False,'map_or_side_mismatch'
                 return self.field_map_guard.check(self.filter,angle,previous_wheel,recent,v1,side_count)
-        guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery,field_bridge)
+        if self.field_pace is not None and not localized:
+            cmd=STOP_REQUEST
+        guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery,field_bridge,
+                                        pause_uncertain=self.field_pace is not None)
+        if reason=="localization_pause":
+            if self.recovery_since is None:
+                self.recovery_since=now
+            if now-self.recovery_since>.60:
+                return stopped("localization_recovery_expired")
+            return ShadowStep("RECOVERY",self.localization_debug.get("degraded_reason",reason),cmd,guarded)
+        if localized and guarded.motor_pwm>0:
+            self.recovery_since=None
         if field_degraded and guarded.motor_pwm>0 and reason=="shadow_guard_pass":
             reason=self.localization_debug.get("degraded_reason","field_degraded_localization")
         if degraded and guarded.motor_pwm>0 and reason=="shadow_guard_pass":
