@@ -79,8 +79,8 @@ MAX_STEER_RATE = 4.5
 # 2.0 -> 2.5, 12/04: right rear wheel stayed in but only just; a little wider.
 # At full lock the aim (2.5 cm) is close to the edge of the near row (~3.1 cm).
 # 2.5 -> 2.85, 12/04 field runs: chosen on the car (3.0 turned too little).
-# 12/06: try 2.95 for a slightly wider arc.
-CURVE_OUTSIDE_CM = 2.95
+# 12/06: retest 3.00 after the 2.95 trial for a slightly wider arc.
+CURVE_OUTSIDE_CM = 3.00
 # [CALIB] Approach right of the line (12/04, user idea after log a02e0d72).
 # The rear axle cuts inside the last left bend and arrives 5-9 cm left of
 # the line at the light, which the centring moves only partly undo. So keep
