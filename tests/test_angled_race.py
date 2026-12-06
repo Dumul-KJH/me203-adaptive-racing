@@ -112,13 +112,73 @@ class TestAngledRace(unittest.TestCase):
         self.assertFalse(self.inner._front_left_assist)
         self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
 
-    def test_front_assist_expires_without_near_echo(self):
+    def test_front_assist_expiry_does_not_reverse_confirmed_turn(self):
         self.step(10.,left=.73,front=.616,right=.166)
         self.step(10.0962,left=.364,front=.587,right=.163)
         for i in range(1,5):
-            self.step(10.0962+i*.0962,left=None,front=.85,right=.24)
+            cmd=self.step(10.0962+i*.0962,left=None,front=.85,right=.24)
+            self.assertGreater(cmd.steering_rad,0.)
         self.assertFalse(self.inner._front_left_assist)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+
+    def test_left_corner_does_not_reverse_on_outer_wall_bounce(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        cmd=self.step(10.1924,left=.65,right=.235)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertGreater(cmd.steering_rad,0.)
+
+    def test_right_corner_does_not_reverse_on_outer_wall_bounce(self):
+        self.step(10.,left=.13,right=.70)
+        self.step(10.0962,left=.13,right=.70)
+        cmd=self.step(10.1924,left=.23,right=.65)
+        self.assertEqual(self.inner.debug.turn_dir,-1)
+        self.assertLess(cmd.steering_rad,0.)
+
+    def test_unbalanced_pair_requires_distinct_exit_samples(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        s=state(10.1924,left=.14,right=.23)
+        cmd=self.inner.step(s,TrackState(10.1924),10.1924)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertGreaterEqual(cmd.steering_rad,0.)
+        self.inner.step(s,TrackState(10.22),10.22)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.step(10.2886,left=.14,right=.23)
         self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
+
+    def test_open_side_exit_releases_on_two_centered_outer_samples(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        cmd=self.step(10.1924,left=.70,right=.17)
+        self.assertGreaterEqual(cmd.steering_rad,0.)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.step(10.2886,left=.70,right=.17)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_RIGHT_WALL")
+
+    def test_short_s_handoff_to_confirmed_opposite_opening(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        cmd=self.step(10.1924,left=.14,right=.70)
+        self.assertGreaterEqual(cmd.steering_rad,0.)
+        self.step(10.2886,left=.13,right=.70)
+        self.assertEqual(self.inner.debug.turn_dir,-1)
+
+    def test_corner_memory_never_overrides_side_stop(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        self.assertEqual(self.step(10.1924,left=.70,right=.05).motor_pwm,0.)
+        self.assertEqual(self.inner._turn_dir,0)
+
+    def test_corner_memory_timeout_stops_unresolved_turn(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        for i in range(1,54):
+            cmd=self.step(10.0962+i*.0962,left=.70,right=.115)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_TURN_UNRESOLVED")
 
     def test_front_assist_does_not_count_duplicate_echo(self):
         s=state(10.,left=.73,front=.61,right=.165)
