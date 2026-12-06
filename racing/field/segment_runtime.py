@@ -38,7 +38,7 @@ def straight_prior(model,sensors,now,allow_front_timeout=False):
             return None,"missing_or_stale_echo"
         values.append(sample.distance_m)
     l,f,r=values
-    if not (.09<=l<=.30 and .09<=r<=.30 and (f is None or .18<=f<=.80)):
+    if not (.09<=l<=.30 and .09<=r<=.30 and (f is None or .18<=f<=1.)):
         return None,"not_clear_paired_corridor"
     stamps=[getattr(sensors,n).captured_at_s for n in NAMES]
     if max(stamps)-min(stamps)>.10:
@@ -422,6 +422,7 @@ class EntryRacelineShadow:
                     # Retain the same supervisor's front history through the
                     # opening. Restore normal clearance and right-wall target.
                     self.field_entry_open=True
+                    self.narrow.inner.open_confirmed=True
                     self.narrow.sp.side_contact_m=max(.05,self.baseline.sp.side_contact_m)
                     self.narrow.inner._right_reference=self.narrow.inner.c.right_ref_m
                 base=active.step(sensors,TrackState(now),now)
@@ -444,7 +445,11 @@ class EntryRacelineShadow:
                     if source:
                         reason+=":"+source
                 return stopped(reason)
-            if not state.anchor_candidate:
+            early_pair=(self.field_pace is not None and state.state=='ENTRY_OPEN'
+                        and state.pair_count>=1)
+            retaining=(self.field_pace is not None and self.filter is not None
+                       and state.state=='ENTRY_OPEN')
+            if not (state.anchor_candidate or early_pair or retaining):
                 self.filter=None
                 self.registration_count=0
                 self.registration_travel=0.
@@ -517,7 +522,7 @@ class EntryRacelineShadow:
             self.registration_count=self.registration_count+1 if localized else 0
             # Require movement and consecutive confident filter reports,
             # not multiple independent resets from static snapshots.
-            if not (self.registration_travel>=.06 and self.registration_count>=3
+            if not (state.anchor_candidate and self.registration_travel>=.06 and self.registration_count>=3
                     and spread[0]<=.13 and spread[2]<=.16):
                 return ShadowStep(state.state,"provisional_pose_updating",base,base)
             if not self.entry.accept_registration(True):
