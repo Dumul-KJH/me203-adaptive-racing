@@ -175,3 +175,53 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(speeds[4], line_tracing.SPEED_CURVE)
         self.assertGreater(speeds[10], 0)
         self.assertTrue(all(speeds[i] == 0 for i in (0, 1, 2, 5, 6, 7, 8, 9)))
+
+    def test_recovery_reverses_toward_the_lost_side_and_resumes_once(self):
+        for direction, position in ((1, 50), (-1, 95)):
+            frame = self.tape(position)
+            lost = np.full_like(frame, 30)
+            frames = [frame] * 3 + [lost] * 17 + [frame] * 22 + [lost] * 36
+            with self.subTest(reverse_steering=direction):
+                rows = self.run_tracing(frames, "--curve-follow", "--lens-to-rear-axle-mm", "243", "--recover-line")
+                reverse = [r for r in rows if float(r["speed"]) < 0]
+                self.assertTrue(reverse)
+                self.assertTrue(all(r["state"] == "RECOVERY_BACK" and direction * float(r["steer"]) > 0
+                                    for r in reverse))
+                self.assertEqual(reverse[-1]["frame"], "20.png")
+                self.assertEqual(rows[21]["state"], "RECOVERY_SETTLE")
+                self.assertTrue(any(float(r["speed"]) > 0 for r in rows[30:42]))
+                self.assertTrue(all(float(r["speed"]) == 0 for r in rows[42:]))
+
+    def test_recovery_times_out_and_stops_on_traffic_signal(self):
+        frame = self.tape(50)
+        lost = np.full_like(frame, 30)
+        rows = self.run_tracing([frame] * 3 + [lost] * 55, "--recover-line")
+        reverse = [r for r in rows if float(r["speed"]) < 0]
+        self.assertTrue(reverse)
+        self.assertLess(float(reverse[-1]["t"]) - float(reverse[0]["t"]), line_tracing.ALIGN_REVERSE_MAX_S)
+        self.assertEqual(rows[-1]["state"], "RECOVERY_FAILED")
+        self.assertEqual(rows[-1]["speed"], "0.0")
+
+        red = lost.copy()
+        red[:30, :30] = (0, 0, 255)
+        rows = self.run_tracing([frame] * 3 + [lost] * 16 + [red] * 4, "--recover-line")
+        self.assertLess(float(rows[18]["speed"]), 0)
+        self.assertEqual(rows[19]["state"], "RECOVERY_SIGNAL")
+        self.assertTrue(all(r["speed"] == "0.0" for r in rows[19:]))
+        self.assertEqual(rows[-1]["state"], "STOP")
+
+    def test_recovery_requires_a_bounded_pulse_and_a_settled_confirmation(self):
+        recovery = line_tracing.LineRecovery()
+        recovery.last_seen = (0.0, -8.0)
+        self.assertTrue(recovery.start(0.0))
+        self.assertEqual(recovery.step(0.26, False, False)[1:], (0.0, None))
+        self.assertEqual(recovery.step(0.39, False, False)[1:],
+                         (-line_tracing.ALIGN_REVERSE_PWM, line_tracing.ALIGN_REVERSE_MAX_S))
+        self.assertEqual(recovery.step(0.42, True, False)[1:], (-line_tracing.ALIGN_REVERSE_PWM, None))
+        self.assertEqual(recovery.step(0.46, True, False)[1:], (0.0, None))
+        recovery.step(0.60, True, False)
+        recovery.step(0.72, True, False)
+        self.assertEqual(recovery.state, "RECOVERY_SETTLE")
+        recovery.step(0.76, True, False)
+        self.assertEqual(recovery.state, "FOLLOW")
+        self.assertFalse(recovery.start(0.76))

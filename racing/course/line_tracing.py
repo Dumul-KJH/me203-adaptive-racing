@@ -15,6 +15,7 @@ Alignment trial (enable only when the area behind the car is clear):
 Offline test (works on a PC too, no motors/camera needed):
     python3 line_tracing.py --images <image folder> --save-every 1
 Curve following uses the measured lens-to-rear-axle distance (see --curve-follow).
+Use --recover-line in practice with clear space behind the car for one short reverse attempt.
 Camera frames default to a 180-degree rotation for the downward mount.
 Image folders default to normal orientation because saved debug images are already corrected.
 
@@ -126,6 +127,7 @@ ALIGN_MAX_POSE_HEADING_DEG = 15.0
 ALIGN_HEADING_FIRST_DEG = 5.0
 ALIGN_REVERSE_STEER_LIMIT = 0.75
 ALIGN_FORWARD_STEER_LIMIT = 0.45
+RECOVERY_STEER = 0.45           # Initial recovery steering, inside the alignment reverse limit.
 
 # ---- Safety ----
 MAX_RUN_S = 90                   # auto stop after this time (line tracing limit is 1 min)
@@ -485,6 +487,83 @@ class TapeAlignment:
 # 3. Controller
 # =====================================================================
 
+class LineRecovery:
+    def __init__(self):
+        self.state = "FOLLOW"
+        self.last_seen = None
+        self.attempted = False
+        self.steer = 0.0
+        self.since = 0.0
+        self.streak = 0
+        self.reason = ""
+
+    def enter(self, state, now):
+        self.state, self.since, self.streak = state, now, 0
+
+    def start(self, now):
+        if self.attempted or self.last_seen is None:
+            return False
+        seen_at, offset = self.last_seen
+        # An offset inside the follow deadband does not give a reliable search direction.
+        threshold = FOLLOW_LATERAL_DEADBAND * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2))
+        if now - seen_at > ALIGN_LOOKBACK_S or abs(offset) <= threshold:
+            return False
+        self.attempted = True
+        self.steer = -math.copysign(RECOVERY_STEER, offset)
+        self.enter("RECOVERY_STOP", now)
+        return True
+
+    def step(self, now, full_line, signal_seen):
+        """Return steering, signed duty and an optional bounded reverse pulse."""
+        if self.state in ("RECOVERY_FAILED", "RECOVERY_SIGNAL"):
+            return 0.0, 0.0, None
+        if signal_seen:
+            self.reason = "traffic signal during recovery"
+            self.enter("RECOVERY_SIGNAL", now)
+            return 0.0, 0.0, None
+
+        elapsed = now - self.since
+        self.streak = self.streak + 1 if full_line else 0
+        confirmed = self.streak >= FOLLOW_CONFIRM_FRAMES
+        if self.state == "RECOVERY_STOP":
+            if elapsed >= ALIGN_SETTLE_S:
+                if confirmed:
+                    self.enter("FOLLOW", now)
+                    return 0.0, 0.0, None
+                self.enter("RECOVERY_PRESTEER", now)
+                return self.steer, 0.0, None
+            return 0.0, 0.0, None
+
+        if self.state == "RECOVERY_PRESTEER":
+            if confirmed:
+                self.enter("FOLLOW", now)
+                return 0.0, 0.0, None
+            if elapsed >= ALIGN_PRESTEER_S:
+                self.enter("RECOVERY_BACK", now)
+                return self.steer, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
+            return self.steer, 0.0, None
+
+        if self.state == "RECOVERY_BACK":
+            if confirmed or elapsed >= ALIGN_REVERSE_MAX_S:
+                self.enter("RECOVERY_SETTLE", now)
+                return self.steer, 0.0, None
+            return self.steer, -ALIGN_REVERSE_PWM, None
+
+        if self.state == "RECOVERY_SETTLE":
+            if elapsed < ALIGN_SETTLE_S:
+                self.streak = 0
+                return self.steer, 0.0, None
+            if confirmed:
+                self.reason = "line confirmed after reverse"
+                self.enter("FOLLOW", now)
+            elif elapsed >= ALIGN_SETTLE_S + ALIGN_CHECK_S:
+                self.reason = "line not confirmed after reverse"
+                self.enter("RECOVERY_FAILED", now)
+            return 0.0, 0.0, None
+
+        raise RuntimeError(f"Unexpected recovery state: {self.state}")
+
+
 def remove_deadband(value, threshold):
     return math.copysign(max(0.0, abs(value) - threshold), value)
 
@@ -739,6 +818,8 @@ def main():
     ap.add_argument("--no-light", action="store_true", help="ignore the traffic light (line tracing only)")
     ap.add_argument("--no-wait", action="store_true", help="start immediately without Enter")
     ap.add_argument("--curve-follow", action="store_true", help="aim the body front along the fitted tape path")
+    ap.add_argument("--recover-line", action="store_true",
+                    help="practice only with clear space behind the car: allow one short reverse if tape is lost")
     ap.add_argument("--lens-to-rear-axle-mm", type=float,
                     help="measured horizontal lens-to-rear-axle distance for --curve-follow")
     ap.add_argument("--left-calibration", nargs=2, type=float, metavar=("SERVO_DEG", "RADIUS_MM"),
@@ -803,7 +884,8 @@ def main():
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "edge", "front_offset_mm", "center_offset_cm", "center_heading_deg",
                   "left_cm", "right_cm", "align_state", "align_tries", "align_reason", "camera_orientation",
                   "path_curvature_inv_m", "path_front_offset_mm", "target_ahead_of_front_mm", "target_right_mm",
-                  "requested_wheel_deg", "estimated_command_wheel_deg", "steering_limited"])
+                  "requested_wheel_deg", "estimated_command_wheel_deg", "steering_limited",
+                  "recovery_attempted", "recovery_reason"])
 
     src = ImageFolder(args.images) if offline else PiCam()
     car = Car(dry)
@@ -818,6 +900,7 @@ def main():
     go_t = None
     frame_i = 0
     alignment = TapeAlignment() if args.center else None
+    recovery = LineRecovery() if args.recover_line else None
     pre_stop_pose = None
     sonar = None
     last_command_speed = 0.0
@@ -859,6 +942,7 @@ def main():
 
             red_cnt = red_cnt + 1 if light["red"] >= LIGHT_MIN_FRAC else 0
             green_cnt = green_cnt + 1 if light["green"] >= LIGHT_MIN_FRAC else 0
+            signal_seen = red_cnt > 0 or green_cnt > 0
 
             pose = tape_pose(line, args.center_body_distance_cm) if alignment is not None else None
             sides = None
@@ -870,7 +954,8 @@ def main():
                 pre_stop_pose = (now, pose)
 
             # ---- State transitions ----
-            if state == "FOLLOW":
+            recovering = state.startswith("RECOVERY_") and state != "RECOVERY_FAILED"
+            if state == "FOLLOW" or recovering:
                 if red_cnt >= LIGHT_CONFIRM and light["red_bot"] >= STOP_ROW:
                     state = "STOP"
                     print(f"[{now:5.2f}s] red light -> STOP")
@@ -881,7 +966,7 @@ def main():
                         stop_time = now if offline else time.monotonic() - t_start
                         alignment.start(stop_time, previous, light["red_bot"])
                         state = alignment.state
-                elif green_cnt >= LIGHT_CONFIRM and light["green_bot"] >= STOP_ROW:
+                elif state == "FOLLOW" and green_cnt >= LIGHT_CONFIRM and light["green_bot"] >= STOP_ROW:
                     state, go_t = "GO", now
                     print(f"[{now:5.2f}s] green light (already green on arrival) -> GO")
             elif state == "STOP" and green_cnt >= LIGHT_CONFIRM:
@@ -907,6 +992,16 @@ def main():
                     print(f"[{now:5.2f}s] Alignment stopped: {alignment.reason}")
                 elif state != old_state:
                     print(f"[{now:5.2f}s] {state}, attempt {alignment.tries}")
+            elif state.startswith("RECOVERY_"):
+                old_state = state
+                if args.curve_follow:
+                    path = fit_visible_path(line)
+                full_line = line["found"] and not line["edge"] and (not args.curve_follow or path is not None)
+                recovery_now = now if offline else time.monotonic() - t_start
+                steer, speed, pulse_s = recovery.step(recovery_now, full_line, signal_seen)
+                state = recovery.state
+                if state != old_state:
+                    print(f"[{now:5.2f}s] {old_state} -> {state} {recovery.reason}".rstrip())
             elif state == "FOLLOW":
                 if args.curve_follow:
                     path = fit_visible_path(line)
@@ -928,6 +1023,16 @@ def main():
                 else:
                     ctrl.reset()
                     steer, speed = 0.0, 0.0
+                if recovery is not None and not recovery.attempted:
+                    if speed > 0 and not line["edge"]:
+                        offset = path.front_offset_m * 1000 if path is not None else line["lateral_mm"]
+                        recovery.last_seen = (now, offset)
+                    elif not line["found"] and last_command_speed > 0 and not signal_seen:
+                        recovery_now = now if offline else time.monotonic() - t_start
+                        if recovery.start(recovery_now):
+                            state = recovery.state
+                            pre_stop_pose = None
+                            print(f"[{now:5.2f}s] line lost -> {state}")
             elif state in ("STOP", "ALIGN_ABORT"):
                 speed = 0.0
             else:  # GO
@@ -942,7 +1047,8 @@ def main():
             if speed and (pulse_s is not None or speed != last_command_speed):
                 car.drive(speed, pulse_s=pulse_s)
                 if pulse_s is not None and not offline:
-                    alignment.since = time.monotonic() - t_start
+                    maneuver = recovery if state == "RECOVERY_BACK" else alignment
+                    maneuver.since = time.monotonic() - t_start
             last_command_speed = speed
 
             # ---- Logging ----
@@ -972,7 +1078,9 @@ def main():
                           f"{math.degrees(requested_wheel):.2f}" if requested_wheel is not None else "",
                           f"{math.degrees(curve_steering.angle_for_servo(angle)):.2f}"
                           if requested_wheel is not None else "",
-                          int(steering_limited) if steering_limited is not None else ""])
+                          int(steering_limited) if steering_limited is not None else "",
+                          int(recovery.attempted) if recovery is not None else "",
+                          recovery.reason if recovery is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 mm = f"{line['lateral_mm']:+.1f}mm" if line["found"] else "--"
