@@ -190,6 +190,20 @@ class RollingFilter:
         self.stats["accepted"]+=1
         self.resample()
 
+    def observe_timeout(self,j):
+        """Weak censored observation: no echo is more likely where the LUT
+        predicts no return. Never substitute a numerical range or count it
+        as an accepted real echo. A finite predicted ray can still drop out.
+        """
+        if self.lost:
+            return
+        pred=self.model.table.expected(self.p,j)
+        likelihood=np.where(np.isfinite(pred),.35,.75)
+        self.w*=likelihood
+        self.w/=self.w.sum()
+        self.stats["timeout_observations"]+=1
+        self.resample()
+
     def report(self,motion):
         if self.lost:
             return None
