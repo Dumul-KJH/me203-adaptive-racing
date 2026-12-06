@@ -32,26 +32,25 @@ class EntryTests(unittest.TestCase):
     def release(self):
         e=EntrySync()
         e.feed(echo(1.),1.)
-        self.assertEqual(e.feed(echo(1.1),1.1,green=True,gate_open=True).state,"ENTRY_PAIR")
+        self.assertEqual(e.feed(echo(1.1),1.1,green=True).state,"ENTRY_PAIR")
         return e
 
-    def test_full_sequence_requires_closed_map(self):
+    def test_full_sequence_one_shot(self):
         e=self.release()
         self.assertEqual(e.feed(echo(1.2,l=None),1.2).state,"ENTRY_PAIR")
         self.assertEqual(e.feed(echo(1.3,l=.65),1.3).state,"ENTRY_OPEN")
         for t in (1.4,1.5):
             self.assertEqual(e.feed(echo(t),t).state,"ENTRY_OPEN")
         self.assertTrue(e.feed(echo(1.6),1.6).anchor_candidate)
-        self.assertFalse(e.accept_registration(True))
-        self.assertFalse(e.accept_registration(False,True))
-        self.assertTrue(e.accept_registration(True,True))
+        self.assertFalse(e.accept_registration(False))
+        self.assertTrue(e.accept_registration(True))
         self.assertEqual(e.feed(echo(1.7,l=None),1.7).state,"TRACKING")
-        self.assertFalse(e.accept_registration(True,True))
+        self.assertFalse(e.accept_registration(True))
 
     def test_gate_release_and_waiting(self):
         e=EntrySync()
         e.feed(echo(1.),1.)
-        self.assertEqual(e.feed(echo(1.1),1.1,green=True,gate_open=False).reason,"gate_not_confirmed_open")
+        self.assertEqual(e.feed(echo(1.1),1.1).state,"WAIT_GREEN")
         e=EntrySync()
         self.assertEqual(e.feed(echo(1.),1.,green=True,gate_open=True).reason,"initial_pair_unconfirmed")
 
