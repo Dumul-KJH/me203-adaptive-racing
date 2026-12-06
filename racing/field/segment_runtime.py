@@ -66,6 +66,41 @@ def duty_for_speed(v):
     return float(np.interp(v,[0.,.2387,.317,1.10,1.45],[0.,25.,30.,80.,100.]))
 
 
+def straight_consensus(model,pf,margin=.20):
+    """Geometry-only slow fallback when posterior mass is on one straight.
+
+    This is not a position reset. The longitudinal distribution remains
+    unchanged and must be refined by real echoes approaching a corner.
+    """
+    mean=pf.w@pf.p
+    turn=math.floor(mean[0]/model.total)
+    for a,_,length_m,k in model.pieces:
+        if abs(k)>1e-9 or length_m<=2*margin:
+            continue
+        lo=turn*model.total+a+margin
+        hi=turn*model.total+a+length_m-margin
+        mask=(pf.p[:,0]>=lo)&(pf.p[:,0]<=hi)
+        if float(pf.w[mask].sum())>=.95:
+            return float(np.clip(-2.5*mean[1]-.8*mean[2],-.12,.12))
+    return None
+
+
+def posterior_speed_cap(model,reference,pf,plan,nominal_speed):
+    """Conservative upcoming reference speeds over the posterior support.
+
+    Reserve 180ms reaction time and use 1.5m/s² planning deceleration.
+    Applies only in the simulated experimental mode.
+    """
+    c=np.cumsum(pf.w);c[-1]=1.
+    ids=np.searchsorted(c,(np.arange(32)+.5)/32)
+    q=pf.p[ids,0]
+    delay=max(0.,nominal_speed)*.18
+    offsets=np.linspace(0.,.65,27)
+    j=np.rint((q[:,None]+offsets[None,:]+delay)/model.total*reference.n).astype(int)%reference.n
+    limits=np.sqrt(plan[j]**2+3.*offsets[None,:])
+    return float(np.quantile(limits.min(axis=1),.10))
+
+
 class EntryPace:
     """Simulation-only acceleration with real echoes and recent-duty budget.
 
@@ -432,10 +467,16 @@ class EntryRacelineShadow:
                 proposals=np.asarray([self.reference.command(pos,h,q[0],v1,self.plan)
                                       for pos,h,q in zip(positions,headings,states)])
                 agree=np.quantile(abs(proposals[:,0]-angle),.9)<=.16
+                straight=straight_consensus(self.model,self.filter)
+                if straight is not None and spread[1]<=.025 and spread[2]<=.12:
+                    angle=straight
+                    agree=True
                 if agree:
                     localized=True
                     degraded=True
                     v=min(v,.317,float(np.quantile(proposals[:,1],.1)))
+        if self.simulation_timeout_guard is not None:
+            v=min(v,posterior_speed_cap(self.model,self.reference,self.filter,self.plan,v1))
         # Invert the provisional speed interpolation and use measured
         # symmetric steering cap. Motion commands remain proposals.
         duty=max(25.,min(self.straight_cap,duty_for_speed(v),max(30.,previous_duty+150*dt)))
@@ -459,6 +500,14 @@ class EntryRacelineShadow:
                 self.filter,angle,previous_wheel,recent,v1,side_count)
             recovery=lambda goal,recent:self.simulation_timeout_guard.check(
                 self.filter,goal,previous_wheel,recent,v1,side_count)
+            # Check an extended horizon before the ordinary stop gate has
+            # to intervene, even when a genuine front echo exists.
+            if duty>30 and localized and side_count:
+                ok,_=self.simulation_timeout_guard.check(self.filter,angle,previous_wheel,
+                    max(duty,previous_duty),v1,side_count,preview_s=.18)
+                if not ok:
+                    duty=30.
+                    cmd=ControlCommand(duty/100.,angle)
         if degraded:
             ok,detail=bridge(max(30.,previous_duty))
             if not ok:
