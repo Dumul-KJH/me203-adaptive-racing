@@ -447,3 +447,36 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNotNone(x.filter,out.reason)
         self.assertEqual(out.reason,"provisional_pose_initialized")
         self.assertFalse(x.entry.result().anchor_candidate)
+
+    def test_a_fast_04_bounded_degraded_localization(self):
+        from racing.field.segment_runtime import field_degraded_command
+        mean=np.array([12.118887675728319,.004235174644285807,.22860317281988096,.6610511338257746])
+        std=np.array([.016783668056630566,.0059312248389996915,.026397776852649407,.03159595644285479])
+        pf=SimpleNamespace(lost=False,p=np.stack([mean,mean]),w=np.array([.5,.5]),
+                           report=lambda _: (mean,std,np.zeros(2),0.))
+        model=SimpleNamespace(pose=lambda p:(np.zeros((len(p),2)),np.zeros(len(p))))
+        ref=SimpleNamespace(command=lambda *args:(.05664,.63))
+        pace=FastPacePlan(straight_pct=80,corner_pct=50)
+        z=SensorData(RangeSample(1.98,RangeStatus.OK,.13167564197397041),
+                     RangeSample(1.916,RangeStatus.OK,.8999839799902247),
+                     RangeSample(1.948,RangeStatus.OK,.2016181440312721))
+        checks=[]
+        def check(*args):
+            checks.append(args)
+            return True,"nominal"
+        guard=SimpleNamespace(check=check)
+        def run(sensors=z,last=1.97,history=None,map_guard=guard):
+            return field_degraded_command(model,ref,pf,None,2.,sensors,
+                 {0:1.88} if history is None else history,last,50.,.05664,.63,pace,map_guard)
+        out,why=run()
+        self.assertIsNotNone(out,why)
+        self.assertEqual(why,"field_degraded_localization")
+        self.assertAlmostEqual(out[0],.05664)
+        from racing.field.segment_runtime import duty_for_speed
+        self.assertLessEqual(duty_for_speed(out[1]),40.00001)
+        self.assertEqual(checks[-1][3],50.)
+        self.assertIsNone(run(last=1.6)[0])
+        self.assertIsNone(run(history={})[0])
+        self.assertIsNone(run(sensors=echo(2.,l=.04,f=.90))[0])
+        self.assertIsNone(run(sensors=echo(2.,f=.07))[0])
+        self.assertIsNone(run(map_guard=SimpleNamespace(check=lambda *a:(False,"predicted_braking_gap")))[0])
