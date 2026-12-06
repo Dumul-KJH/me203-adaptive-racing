@@ -78,6 +78,7 @@ class AngledController:
         self._open_count = {"left": 0, "right": 0}
         self._front_stamp = None
         self._front_timeouts = 0
+        self._last_front_ok = None
         self._pd_mode = None
         self._pd_stamps = None
         self._pd_error = 0.
@@ -151,8 +152,17 @@ class AngledController:
             self._front_stamp = f.captured_at_s
             self._front_timeouts = self._front_timeouts+1 if f.status == RangeStatus.TIMEOUT else 0
         front = f.distance_m if f.fresh(now_s,c.max_age_s) and f.distance_m <= c.range_m else None
+        if front is not None:
+            self._last_front_ok = f
         front_far = (f.status == RangeStatus.TIMEOUT and self._front_timeouts >= 2
                      and 0 <= now_s-f.captured_at_s <= c.max_age_s)
+        # A single lost long-range echo may use the last genuinely fresh
+        # observation; the independent supervisor retains its original stamp.
+        if front is None and not front_far and f.status == RangeStatus.TIMEOUT:
+            last = self._last_front_ok
+            if (last is not None and last.fresh(now_s,c.max_age_s)
+                    and last.distance_m > c.front_turn_m):
+                front = last.distance_m
         d = self.debug
         d.left_ok, d.right_ok, d.front_ok = l is not None, r is not None, front is not None
         d.opening_side = 1 if lo and not ro else -1 if ro and not lo else 0
