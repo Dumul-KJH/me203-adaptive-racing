@@ -101,6 +101,22 @@ class DownwardLineTracingTest(unittest.TestCase):
             path = line_tracing.VisibleTapePath(0, forward, right, None, 0, np.array([]))
             self.assertAlmostEqual(controller.wheel_angle(path), math.atan(controller.wheelbase_m / radius))
 
+    def test_straight_damping_preserves_corners_and_large_recovery_corrections(self):
+        controller = line_tracing.CurveSteering(0.18, 0.219)
+
+        def path(offset, preview, curvature):
+            return line_tracing.VisibleTapePath(offset, preview, 0, curvature, 0, np.empty(0))
+
+        for sign in (-1, 1):
+            wheel = math.radians(3 * sign)
+            softened = controller.soften_straight(path(0.001, 0.046, 0.05), wheel, False)
+            self.assertGreater(softened * sign, 0)
+            self.assertLess(abs(softened), abs(wheel) / 2)
+            self.assertEqual(controller.soften_straight(path(0.001, 0.046, 4.5), wheel, False), wheel)
+            self.assertEqual(controller.soften_straight(path(0.001, 0.025, 0.05), wheel, False), wheel)
+            self.assertEqual(controller.soften_straight(path(0.001, 0.046, 0.05), wheel, True), wheel)
+            self.assertEqual(controller.soften_straight(path(0.021, 0.046, 0.05), wheel, False), wheel)
+
     def test_corner_exit_eases_only_the_previous_turn_after_preview_opens(self):
         def path(offset, preview, curvature):
             return line_tracing.VisibleTapePath(offset, preview, 0, curvature, 0, np.empty(0))
@@ -199,7 +215,7 @@ class DownwardLineTracingTest(unittest.TestCase):
         for direction, position in ((1, 50), (-1, 95)):
             frame = self.tape(position)
             lost = np.full_like(frame, 30)
-            frames = [frame] * 3 + [lost] * 17 + [frame] * 22 + [lost] * 45
+            frames = [frame] * 3 + [lost] * 17 + [frame] * 22 + [lost] * 55
             with self.subTest(reverse_steering=direction):
                 rows = self.run_tracing(frames, "--curve-follow", "--lens-to-rear-axle-mm", "243", "--recover-line")
                 reverse = [r for r in rows[:42] if float(r["speed"]) < 0]
@@ -326,3 +342,14 @@ class DownwardLineTracingTest(unittest.TestCase):
         recovery.step(0.72, True, False)
         self.assertEqual(recovery.state, "FOLLOW")
         self.assertFalse(recovery.start(0.72))
+
+    def test_recovery_waits_stopped_for_late_tape_confirmation(self):
+        frame = self.tape(50)
+        lost = np.full_like(frame, 30)
+        frames = [frame] * 3 + [lost] * 17 + [frame] * 4 + [lost] * 17 + [frame] * 12
+        rows = self.run_tracing(frames, "--recover-line")
+        self.assertEqual(rows[20]["state"], "RECOVERY_SETTLE")
+        self.assertTrue(all(r["state"] == "RECOVERY_SETTLE" and float(r["speed"]) == 0
+                            for r in rows[20:42]))
+        self.assertEqual(rows[42]["state"], "FOLLOW")
+        self.assertTrue(any(float(r["speed"]) > 0 for r in rows[43:]))

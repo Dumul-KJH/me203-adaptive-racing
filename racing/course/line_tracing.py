@@ -91,6 +91,8 @@ CURVE_EXIT_WINDOW_S = 0.30       # Fade the correction shortly after a visible b
 CURVE_EXIT_MAX_TRIM = 0.20       # Reduce residual steering into that bend.
 CURVE_EXIT_ARM_WHEEL_DEG = 12.0   # Ignore small steering corrections on straight tape.
 CURVE_EXIT_RELEASE_RATIO = 0.8   # Leave the bend alone until the wheel request has dropped.
+STRAIGHT_WHEEL_DEADBAND_DEG = 1.25  # Initial wheel-angle tolerance for a centred straight.
+STRAIGHT_WHEEL_GAIN = 0.65         # Blend toward this gain when the tape is straight and centred.
 # Measured rear-axle circle radii at steer -0.8 / +0.8 (see fusion/params.py).
 LEFT_TEST_RADIUS_M, RIGHT_TEST_RADIUS_M = 1.095 / 2, 0.930 / 2
 
@@ -129,6 +131,7 @@ ALIGN_MAX_EDGE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolut
 ALIGN_REVERSE_STEER_LIMIT = 0.75
 ALIGN_FORWARD_STEER_LIMIT = 0.45
 RECOVERY_STEER = 0.45           # Initial recovery steering, inside the alignment reverse limit.
+RECOVERY_RECHECK_S = 0.55       # Wait for stable tape after the initial settle, with PWM off.
 
 # ---- Safety ----
 MAX_RUN_S = 90                   # auto stop after this time (line tracing limit is 1 min)
@@ -563,7 +566,7 @@ class LineRecovery:
             if confirmed:
                 self.reason = "line confirmed after reverse"
                 self.enter("FOLLOW", now)
-            elif elapsed >= ALIGN_SETTLE_S + ALIGN_CHECK_S:
+            elif elapsed >= ALIGN_SETTLE_S + RECOVERY_RECHECK_S:
                 self.reason = "line not confirmed after reverse"
                 self.enter("RECOVERY_FAILED", now)
             return 0.0, 0.0, None
@@ -615,6 +618,18 @@ class CurveSteering:
         # The body front and target must lie on the same circle about (0, radius)
         # in rear-axle coordinates. Expand (front_from_rear + f)^2 - front_from_rear^2.
         return math.atan2(2 * self.wheelbase_m * y, f * (2 * self.front_from_rear_m + f) + y * y)
+
+    def soften_straight(self, path, wheel_angle, clipped):
+        """Dampen small corrections on near-straight tape with a full forward view."""
+        preview_mm = LENS_AHEAD_OF_BODY_MM + 0.9 * CAMERA_HALF_GROUND_DEPTH_MM
+        if clipped or path.curvature_inv_m is None or path.preview_forward_m * 1000 < preview_mm:
+            return wheel_angle
+        # A tape turn over the visible ground span progressively restores the original response.
+        curvature_limit = math.radians(2 * FOLLOW_HEADING_DEADBAND_DEG) / (2 * CAMERA_HALF_GROUND_DEPTH_MM / 1000)
+        curvature_weight = max(0.0, 1.0 - abs(path.curvature_inv_m) / curvature_limit)
+        offset_weight = max(0.0, 1.0 - abs(path.front_offset_m) * 1000 / TAPE_WIDTH_MM)
+        softened = STRAIGHT_WHEEL_GAIN * remove_deadband(wheel_angle, math.radians(STRAIGHT_WHEEL_DEADBAND_DEG))
+        return wheel_angle + curvature_weight * offset_weight * (softened - wheel_angle)
 
     def calibration_points(self):
         wheel_angles = [-math.atan2(self.wheelbase_m, LEFT_TEST_RADIUS_M), 0.0,
@@ -924,7 +939,8 @@ def main():
                   "left_cm", "right_cm", "align_state", "align_tries", "align_reason", "camera_orientation",
                   "path_curvature_inv_m", "path_front_offset_mm", "target_ahead_of_front_mm", "target_right_mm",
                   "requested_wheel_deg", "estimated_command_wheel_deg", "steering_limited",
-                  "recovery_attempted", "recovery_reason", "curve_exit_trim_deg", "recovery_attempts"])
+                  "recovery_attempted", "recovery_reason", "curve_exit_trim_deg", "recovery_attempts",
+                  "straight_trim_deg"])
 
     src = ImageFolder(args.images) if offline else PiCam()
     car = Car(dry)
@@ -990,6 +1006,7 @@ def main():
             requested_wheel = None
             steering_limited = None
             exit_trim_deg = None
+            straight_trim_deg = None
             if state == "FOLLOW" and heading is not None and red_cnt < LIGHT_CONFIRM:
                 pre_stop_heading = (now, heading)
 
@@ -1054,11 +1071,20 @@ def main():
                     target_steer, steering_limited = curve_steering.steer_for_angle(requested_wheel)
                     trim = curve_exit.trim(now, path, requested_wheel, bool(line["edge"]))
                     speed_cap = SPEED_STRAIGHT
-                    exit_trim_deg = 0.0
-                    if trim and not steering_limited:
-                        speed_cap = speed_for(target_steer)
-                        exit_trim_deg = math.degrees(abs(requested_wheel) * trim)
-                        target_steer, _ = curve_steering.steer_for_angle(requested_wheel * (1 - trim))
+                    exit_trim_deg = straight_trim_deg = 0.0
+                    if not steering_limited:
+                        exit_wheel = requested_wheel * (1 - trim)
+                        straight_wheel = curve_steering.soften_straight(path, requested_wheel, bool(line["edge"]))
+                        # Use the stronger correction once so straight and exit damping do not compound.
+                        if abs(straight_wheel) < abs(exit_wheel):
+                            straight_trim_deg = math.degrees(abs(requested_wheel - straight_wheel))
+                            wheel_target = straight_wheel
+                        else:
+                            exit_trim_deg = math.degrees(abs(requested_wheel - exit_wheel))
+                            wheel_target = exit_wheel
+                        if wheel_target != requested_wheel:
+                            speed_cap = speed_for(target_steer)
+                            target_steer, _ = curve_steering.steer_for_angle(wheel_target)
                     steer = ctrl.follow_target(target_steer, dt)
                     tight_turn = abs(path.curve_turn_rad) > math.radians(FOLLOW_HEADING_DEADBAND_DEG)
                     speed = SPEED_CURVE if line["edge"] or tight_turn or steering_limited else min(speed_cap, speed_for(steer))
@@ -1127,7 +1153,8 @@ def main():
                           int(recovery.attempts > 0) if recovery is not None else "",
                           recovery.reason if recovery is not None else "",
                           f"{exit_trim_deg:.2f}" if exit_trim_deg is not None else "",
-                          recovery.attempts if recovery is not None else ""])
+                          recovery.attempts if recovery is not None else "",
+                          f"{straight_trim_deg:.2f}" if straight_trim_deg is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 mm = f"{line['lateral_mm']:+.1f}mm" if line["found"] else "--"
