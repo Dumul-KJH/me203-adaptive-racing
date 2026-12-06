@@ -225,6 +225,19 @@ class AngledController:
         self._last_near_front_at = None
         return ControlCommand(0., 0.)
 
+    def _observe_open_arc(self, outer_sample, opening, now_s):
+        c = self.c
+        if self._turn_dir != 1 or not self._turn_open_exit_allowed:
+            return
+        stamp = outer_sample.captured_at_s
+        if self._turn_recede_stamp is None or stamp > self._turn_recede_stamp:
+            self._turn_recede_stamp = stamp
+            receded = (opening and outer_sample.fresh(now_s,c.max_age_s) and
+                       c.open_exit_receded_m <= outer_sample.distance_m <= c.range_m)
+            self._turn_recede_count = self._turn_recede_count+1 if receded else 0
+            if self._turn_recede_count >= c.open_exit_receded_samples:
+                self._turn_outer_receded = True
+
     def _pause_turn(self, now_s):
         self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
         if (self._turn_dir and self._turn_seen is not None and
@@ -303,6 +316,7 @@ class AngledController:
                     # Do NOT update _turn_seen: wide echoes do not establish
                     # a new turn or justify an unbounded blind continuation.
                     self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
+                    self._observe_open_arc(sensors.right,lo,now_s)
                     goal = self._turn_dir*self._turn_fraction*limit
                     self._steer = clamp(goal,self._steer-t.rate_rad_s*dt,
                                         self._steer+t.rate_rad_s*dt)
@@ -377,18 +391,7 @@ class AngledController:
             self._turn_fraction = max(self._turn_fraction,fraction) if turn == old == 1 else fraction
             self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
         active = self._turn_dir
-        if active == 1 and self._turn_open_exit_allowed:
-            # Track actual distinct outer echoes, not control iterations.
-            # A transient centered echo at normal incidence is insufficient.
-            outer_sample = sensors.right
-            stamp = outer_sample.captured_at_s
-            if self._turn_recede_stamp is None or stamp > self._turn_recede_stamp:
-                self._turn_recede_stamp = stamp
-                receded = (lo and outer_sample.fresh(now_s,c.max_age_s) and
-                           c.open_exit_receded_m <= outer_sample.distance_m <= c.range_m)
-                self._turn_recede_count = self._turn_recede_count+1 if receded else 0
-                if self._turn_recede_count >= c.open_exit_receded_samples:
-                    self._turn_outer_receded = True
+        self._observe_open_arc(sensors.right,lo,now_s)
         exit_pending = False
         exit_confirm_pending = False
         if active and turn != active:
