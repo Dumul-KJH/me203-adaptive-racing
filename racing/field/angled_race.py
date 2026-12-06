@@ -528,10 +528,12 @@ def run_once(data,tuning,battery,seconds,dry,label):
                 try:
                     return super().step(sensors,track,now_s)
                 except SupervisorStop as exc:
+                    # Cut motor before any logging/console I/O.
+                    car.drive(0)
                     from racing.field.hooks import sensor_columns
                     detail = sensor_columns(sensors)
                     detail.update(reason=exc.reason,now_s=now_s,
-                                  last_steering_rad=inner._steer,
+                                  controller_steering_state_rad=inner._steer,
                                   supervisor=asdict(self.debug))
                     rec.event("angled_terminal_stop",detail)
                     print("STOP detail:",json.dumps(detail,default=str),flush=True)
