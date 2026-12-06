@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import math
 
 from racing.interfaces import RangeStatus
+from racing.field.segment_narrow_entry import NARROW_RAW_MIN
 
 
 @dataclass(frozen=True)
@@ -61,8 +62,9 @@ class EntrySync:
             return self.fail("echo_clock_regression")
         fresh_pair=(0<=now-stamps[0]<=.18 and 0<=now-stamps[1]<=.18
                     and abs(stamps[0]-stamps[1])<=.10)
-        right=r.fresh(now,.18) and .09<=r.distance_m<=.30
-        left=l.fresh(now,.18) and .09<=l.distance_m<=.30
+        floor=NARROW_RAW_MIN if self.state in ('START_READY','ENTRY_PAIR') else .09
+        right=r.fresh(now,.18) and floor<=r.distance_m<=.30
+        left=l.fresh(now,.18) and floor<=l.distance_m<=.30
         paired=fresh_pair and left and right
         opened=fresh_pair and right and (l.status==RangeStatus.TIMEOUT or
                (l.status==RangeStatus.OK and .35<=l.distance_m<=1.))
