@@ -98,8 +98,8 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
                             [q.tolist() for q in shadow.filter.report([])[:2]],**sensor_columns(z)))
                     raise SupervisorStop("raceline:"+("unavailable" if proposal is None else proposal.reason))
                 cmd,state,reason=proposal.guarded,proposal.state,proposal.reason
-                if state in ("ENTRY_PAIR","ENTRY_OPEN","SYNC_CANDIDATE") and not z.front.fresh(now,.18):
-                    cmd=STOP_REQUEST;reason="entry_front_unknown"
+                # The runtime owns the distinct-timeout and close-range gates.
+                # Do not overwrite its valid known-entry command here.
             else:
                 cmd,state,reason=base.step(z,now)
             if not 0<=cmd.motor_pwm<=hwparams.max_duty/100.+1e-9:
