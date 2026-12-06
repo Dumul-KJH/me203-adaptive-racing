@@ -166,10 +166,43 @@ class TestAngledRace(unittest.TestCase):
         self.step(10.2886,left=.13,right=.70)
         self.assertEqual(self.inner.debug.turn_dir,-1)
 
+    def test_curve_outer_45mm_allowed_at_low_speed(self):
+        sup=AngledSupervisor(self.inner,SupervisorParams(front_stop_m=.20,
+                             v_max_mps=.60,front_reliable_range_m=1.,side_contact_m=.035))
+        for at,right in ((10.,.12),(10.0962,.115),(10.1924,.045)):
+            cmd=sup.step(state(at,left=.70,right=right),TrackState(at),at)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertAlmostEqual(cmd.steering_rad,.3844)
+        with self.assertRaises(SupervisorStop):
+            sup.step(state(10.2886,left=.70,right=.030),TrackState(10.2886),10.2886)
+
+    def test_curve_outer_relaxation_not_used_on_straight_or_inner_wall(self):
+        self.assertEqual(self.step(10.,right=.045).motor_pwm,0.)
+        self.inner.reset()
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        self.assertEqual(self.step(10.1924,left=.045,right=.12).motor_pwm,0.)
+
+    def test_nominal_curve_geometry_is_not_straight_projection(self):
+        from racing.field.angled_race import nominal_outer_clearance
+        c=AngledCalibration()
+        self.assertAlmostEqual(nominal_outer_clearance(.04149,c),.04149,delta=.004)
+        self.assertLess(nominal_outer_clearance(.04,c),nominal_outer_clearance(.09,c))
+
+    def test_single_invalid_echo_pauses_motor_without_centering_steer(self):
+        self.step(10.,left=.70,right=.12)
+        before=self.step(10.0962,left=.70,right=.115)
+        at=10.1924
+        s=SensorData(sample(at,.70),sample(at,.75),RangeSample(at,RangeStatus.INVALID))
+        cmd=self.inner.step(s,TrackState(at),at)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(cmd.steering_rad,before.steering_rad)
+        self.assertEqual(self.inner._turn_dir,1)
+
     def test_corner_memory_never_overrides_side_stop(self):
         self.step(10.,left=.70,right=.12)
         self.step(10.0962,left=.70,right=.115)
-        self.assertEqual(self.step(10.1924,left=.70,right=.05).motor_pwm,0.)
+        self.assertEqual(self.step(10.1924,left=.70,right=.030).motor_pwm,0.)
         self.assertEqual(self.inner._turn_dir,0)
 
     def test_corner_memory_timeout_stops_unresolved_turn(self):
