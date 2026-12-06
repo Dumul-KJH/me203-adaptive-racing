@@ -179,8 +179,19 @@ def field_degraded_command(model,reference,pf,plan,now,sensors,accepted_history,
             return None,"steering_disagreement"
         if direction*previous_wheel<-.05:
             return None,"turn_direction_conflict"
-        left,right=sensors.left.distance_m,sensors.right.distance_m
-        correction=float(np.clip(2.5*.539*(left-right+.0071),-.12,.12))
+        # The inside wall changes naturally at turn entry. Use the
+        # outer wall's measured-minus-map residual, not a straight
+        # left-minus-right centering error on a curved corridor.
+        outer=2 if direction>0 else 0
+        if outer not in sides or outer not in accepted_history or not 0<=now-accepted_history[outer]<=.24:
+            return None,"outer_wall_evidence_missing"
+        predicted=model.table.expected(states,outer)
+        good=np.isfinite(predicted)
+        if np.count_nonzero(good)<.75*len(states):
+            return None,"outer_wall_prediction_missing"
+        expected=float(np.median(predicted[good]))
+        measured=getattr(sensors,NAMES[outer]).distance_m
+        correction=float(np.clip(direction*2*.539*(expected-measured),-.08,.08))
         change=float(np.clip(.5*(angle-previous_wheel)+.5*correction,-.06,.06))
         angle=float(np.clip(previous_wheel+change,-.384,.384))
         if direction*angle<0.:
