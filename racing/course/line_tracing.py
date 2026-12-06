@@ -32,7 +32,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -498,7 +498,6 @@ class LineController:
         self.prev_steer = 0.0
 
     def follow_target(self, target, dt):
-        target = float(np.clip(target, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT))
         step_limit = FOLLOW_STEER_RATE * min(max(dt, 0.0), 0.05)
         self.prev_steer += float(np.clip(target - self.prev_steer, -step_limit, step_limit))
         return self.prev_steer
@@ -514,13 +513,15 @@ class LineController:
                         / (FOLLOW_RECOVERY_OFFSET - FOLLOW_LATERAL_DEADBAND))
             capped_heading = min(abs(heading), FOLLOW_OPPOSING_HEADING_RATIO * abs(lateral))
             heading = math.copysign((1.0 - blend) * abs(heading) + blend * capped_heading, heading)
-        return self.follow_target(lateral + heading + K_D * d, dt)
+        target = np.clip(lateral + heading + K_D * d, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT)
+        return self.follow_target(target, dt)
 
 
 @dataclass(frozen=True)
 class CurveSteering:
     wheelbase_m: float
     front_from_rear_m: float
+    left_calibration: Optional[Tuple[float, float]] = None  # Servo degrees, rear-axle radius in metres.
 
     def wheel_angle(self, path):
         """Return the bicycle front-wheel angle (right positive) to reach the visible target."""
@@ -529,16 +530,26 @@ class CurveSteering:
         # in rear-axle coordinates. Expand (front_from_rear + f)^2 - front_from_rear^2.
         return math.atan2(2 * self.wheelbase_m * y, f * (2 * self.front_from_rear_m + f) + y * y)
 
-    def wheel_limit(self, direction):
-        radius = LEFT_TEST_RADIUS_M if direction < 0 else RIGHT_TEST_RADIUS_M
-        return math.atan2(self.wheelbase_m, radius)
+    def calibration_points(self):
+        wheel_angles = [-math.atan2(self.wheelbase_m, LEFT_TEST_RADIUS_M), 0.0,
+                        math.atan2(self.wheelbase_m, RIGHT_TEST_RADIUS_M)]
+        commands = [-FOLLOW_STEER_LIMIT, 0.0, FOLLOW_STEER_LIMIT]
+        if self.left_calibration is not None:
+            servo_angle, radius = self.left_calibration
+            wheel_angles.insert(0, -math.atan2(self.wheelbase_m, radius))
+            commands.insert(0, (servo_angle - SERVO_CENTER) / (STEER_DIR * STEER_RANGE))
+        return wheel_angles, commands
 
     def steer_for_angle(self, wheel_angle):
-        return FOLLOW_STEER_LIMIT * wheel_angle / self.wheel_limit(wheel_angle)
+        angles, commands = self.calibration_points()
+        steer = float(np.interp(wheel_angle, angles, commands))
+        limited = not angles[0] <= wheel_angle <= angles[-1]
+        return steer, limited
 
     def angle_for_servo(self, servo_angle):
         steer = (servo_angle - SERVO_CENTER) / (STEER_DIR * STEER_RANGE)
-        return steer * self.wheel_limit(steer) / FOLLOW_STEER_LIMIT
+        angles, commands = self.calibration_points()
+        return float(np.interp(steer, commands, angles))
 
 
 def speed_for(steer):
@@ -730,6 +741,8 @@ def main():
     ap.add_argument("--curve-follow", action="store_true", help="aim the body front along the fitted tape path")
     ap.add_argument("--lens-to-rear-axle-mm", type=float,
                     help="measured horizontal lens-to-rear-axle distance for --curve-follow")
+    ap.add_argument("--left-calibration", nargs=2, type=float, metavar=("SERVO_DEG", "RADIUS_MM"),
+                    help="optional tighter left steering point: servo angle and measured rear-axle circle radius")
     ap.add_argument("--center", "--center-right-back", dest="center", action="store_true",
                     help="enable the optional stop and tape-alignment trial")
     ap.add_argument("--center-body-distance-cm", type=float, default=LENS_TO_BODY_CENTER_CM,
@@ -744,6 +757,18 @@ def main():
     camera_orientation = args.camera_orientation or ("normal" if offline else "rotate-180")
     dry = args.dry or offline
     curve_steering = None
+    left_calibration = None
+    if args.left_calibration is not None:
+        if not args.curve_follow or args.lens_to_rear_axle_mm is None:
+            ap.error("--left-calibration requires --curve-follow and --lens-to-rear-axle-mm")
+        servo_angle, radius_mm = args.left_calibration
+        baseline_servo = SERVO_CENTER - STEER_DIR * STEER_RANGE * FOLLOW_STEER_LIMIT
+        steer = (servo_angle - SERVO_CENTER) / (STEER_DIR * STEER_RANGE)
+        if (not SERVO_LIMIT[0] <= servo_angle <= SERVO_LIMIT[1] or steer >= -FOLLOW_STEER_LIMIT
+                or not 0 < radius_mm < LEFT_TEST_RADIUS_M * 1000):
+            ap.error(f"--left-calibration needs an allowed servo angle farther left than {baseline_servo:g} deg "
+                     f"and a measured rear-axle radius below {LEFT_TEST_RADIUS_M * 1000:g} mm")
+        left_calibration = (servo_angle, radius_mm / 1000)
     if args.lens_to_rear_axle_mm is not None:
         if not args.curve_follow:
             ap.error("--lens-to-rear-axle-mm requires --curve-follow")
@@ -753,7 +778,7 @@ def main():
         rear_to_front_m = (args.lens_to_rear_axle_mm - LENS_AHEAD_OF_BODY_MM) / 1000
         if vehicle.wheelbase_m is None or not vehicle.wheelbase_m <= rear_to_front_m <= vehicle.length_m:
             ap.error("check --lens-to-rear-axle-mm: the axles must lie between the front and rear of the body")
-        curve_steering = CurveSteering(vehicle.wheelbase_m, rear_to_front_m)
+        curve_steering = CurveSteering(vehicle.wheelbase_m, rear_to_front_m, left_calibration)
     elif args.curve_follow and not dry:
         ap.error("--curve-follow requires a measured --lens-to-rear-axle-mm for driving")
     use_light = USE_LIGHT and not args.no_light
@@ -766,6 +791,9 @@ def main():
             print("Curve following: path diagnostics only; no lens-to-rear-axle measurement supplied")
         else:
             print(f"Curve following: lens to rear axle {args.lens_to_rear_axle_mm:g} mm")
+            if left_calibration is not None:
+                print(f"Left calibration: servo {left_calibration[0]:g} deg, "
+                      f"rear-axle radius {left_calibration[1] * 1000:g} mm")
 
     run_dir = Path(__file__).resolve().parent / "logs" / time.strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -775,7 +803,7 @@ def main():
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "edge", "front_offset_mm", "center_offset_cm", "center_heading_deg",
                   "left_cm", "right_cm", "align_state", "align_tries", "align_reason", "camera_orientation",
                   "path_curvature_inv_m", "path_front_offset_mm", "target_ahead_of_front_mm", "target_right_mm",
-                  "requested_wheel_deg", "estimated_command_wheel_deg"])
+                  "requested_wheel_deg", "estimated_command_wheel_deg", "steering_limited"])
 
     src = ImageFolder(args.images) if offline else PiCam()
     car = Car(dry)
@@ -837,6 +865,7 @@ def main():
             pulse_s = None
             path = None
             requested_wheel = None
+            steering_limited = None
             if state == "FOLLOW" and pose is not None and red_cnt < LIGHT_CONFIRM:
                 pre_stop_pose = (now, pose)
 
@@ -889,10 +918,10 @@ def main():
                     line_streak = 0  # Clipped tape may only sustain confirmed tracking.
                 if line_streak >= FOLLOW_CONFIRM_FRAMES and curve_steering is not None:
                     requested_wheel = curve_steering.wheel_angle(path)
-                    steer = ctrl.follow_target(curve_steering.steer_for_angle(requested_wheel), dt)
+                    target_steer, steering_limited = curve_steering.steer_for_angle(requested_wheel)
+                    steer = ctrl.follow_target(target_steer, dt)
                     tight_turn = abs(path.curve_turn_rad) > math.radians(FOLLOW_HEADING_DEADBAND_DEG)
-                    outside_limit = abs(requested_wheel) > curve_steering.wheel_limit(requested_wheel)
-                    speed = SPEED_CURVE if line["edge"] or tight_turn or outside_limit else speed_for(steer)
+                    speed = SPEED_CURVE if line["edge"] or tight_turn or steering_limited else speed_for(steer)
                 elif line_streak >= FOLLOW_CONFIRM_FRAMES and not args.curve_follow:
                     steer = ctrl.update(line["e_y"], line["e_psi"], dt)
                     speed = SPEED_CURVE if line["edge"] else speed_for(steer)
@@ -942,7 +971,8 @@ def main():
                           f"{path.preview_right_m * 1000:.2f}" if path is not None else "",
                           f"{math.degrees(requested_wheel):.2f}" if requested_wheel is not None else "",
                           f"{math.degrees(curve_steering.angle_for_servo(angle)):.2f}"
-                          if requested_wheel is not None else ""])
+                          if requested_wheel is not None else "",
+                          int(steering_limited) if steering_limited is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 mm = f"{line['lateral_mm']:+.1f}mm" if line["found"] else "--"

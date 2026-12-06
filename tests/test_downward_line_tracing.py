@@ -102,6 +102,39 @@ class DownwardLineTracingTest(unittest.TestCase):
             path = line_tracing.VisibleTapePath(0, forward, right, None, 0, np.array([]))
             self.assertAlmostEqual(controller.wheel_angle(path), math.atan(controller.wheelbase_m / radius))
 
+    def test_tighter_left_calibration_limits_commands_to_measured_points(self):
+        baseline = line_tracing.CurveSteering(0.18, 0.219)
+        # Synthetic measurement, not a setting for the actual car.
+        calibrated = line_tracing.CurveSteering(0.18, 0.219, (49.0, 0.40))
+        at_58 = baseline.angle_for_servo(58.0)
+        at_49 = -math.atan2(0.18, 0.40)
+        self.assertEqual(calibrated.steer_for_angle(at_58), baseline.steer_for_angle(at_58))
+        self.assertEqual(calibrated.steer_for_angle(1.0), baseline.steer_for_angle(1.0))
+        self.assertEqual(baseline.steer_for_angle(-1.0), (-0.8, True))
+        self.assertEqual(calibrated.steer_for_angle(-1.0), (-1.0, True))
+        self.assertEqual(calibrated.steer_for_angle(at_49), (-1.0, False))
+        self.assertAlmostEqual(calibrated.angle_for_servo(49.0), at_49)
+
+        frame = self.tape(41)
+        frame[:92] = 30  # Only a short close segment is visible, so the requested turn is tight.
+        baseline_rows = self.run_tracing([frame] * 12, "--curve-follow", "--lens-to-rear-axle-mm", "243")
+        rows = self.run_tracing([frame] * 12, "--curve-follow", "--lens-to-rear-axle-mm", "243",
+                                "--left-calibration", "49", "400")
+        self.assertEqual(baseline_rows[-1]["angle"], "58.0")
+        self.assertEqual(baseline_rows[-1]["steering_limited"], "1")
+        self.assertLess(float(rows[-1]["angle"]), 58.0)
+        self.assertGreaterEqual(float(rows[-1]["angle"]), 49.0)
+
+    def test_invalid_left_calibration_is_rejected_before_opening_camera(self):
+        for angle, radius in (("44", "400"), ("54", "0"), ("54", "600"), ("58", "400")):
+            with self.subTest(angle=angle, radius=radius):
+                args = ["line_tracing", "--curve-follow", "--lens-to-rear-axle-mm", "243",
+                        "--left-calibration", angle, radius]
+                with (patch("sys.argv", args), patch.object(line_tracing, "PiCam") as camera,
+                      patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit)):
+                    line_tracing.main()
+                camera.assert_not_called()
+
     def test_curve_follow_reports_curvature_steers_toward_curve_and_stops_on_loss(self):
         y, x = np.indices((line_tracing.PROC_H, line_tracing.PROC_W))
         centers = 72 + 0.002 * (line_tracing.PROC_H - 1 - y) ** 2
