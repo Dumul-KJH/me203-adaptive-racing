@@ -183,11 +183,14 @@ def main(argv=None):
         from racing.simulation.segment_closed_loop import LocalMap, Reference
         from racing.simulation.measured_track import Dimensions
         from racing.simulation.segment_raceline import generate
+        from racing.simulation.segment_timeout_guard import MapTimeoutGuard
         print("Preparing map before start...",flush=True)
-        model=LocalMap(Dimensions(width=.42))
+        dimensions=Dimensions(width=.42)
+        model=LocalMap(dimensions)
         shadow=EntryRacelineShadow(model,Reference(generate(margin=.075)),p,replace(sp),
                                   entry_cap=args.entry_cap,straight_cap=args.straight,corner_cap=args.corner,
-                                  field_pace=pace if args.mode=='raceline' else None)
+                                  field_pace=pace if args.mode=='raceline' else None,
+                                  field_map_guard=MapTimeoutGuard(model,dimensions) if args.mode=='raceline' else None)
     print("Mode:",args.mode,"drive:",args.drive,"cap:",args.straight,args.corner,"entry:",args.entry_cap,flush=True)
     if args.drive:
         print("Empty track, entrance open, car stationary, operator ready at Ctrl+C / power switch.")
@@ -200,7 +203,7 @@ def main(argv=None):
         if hw.fake:hw.world.front_m=.95
         rec=RunRecorder(folder,metadata=dict(tool="segment_field_trial",mode=args.mode,
                         dry=not args.drive,shadow=bool(shadow),pace=asdict(pace),
-                        map_timeout_actuation=False,entry_cap=args.entry_cap,measurements=data),clock=hw.clock,video=False)
+                        map_timeout_actuation=False,field_correlated_timeout=args.mode=='raceline',entry_cap=args.entry_cap,measurements=data),clock=hw.clock,video=False)
         print("LOG:",folder,flush=True)
         result=run(hw,rec,p,hwparams,sp,smap,pace,args.seconds,args.mode,shadow)
     finally:
