@@ -1,0 +1,127 @@
+"""Offline tests for the M1 angled sonar controller and supervisor."""
+import unittest
+from dataclasses import replace
+
+from racing.interfaces import RangeSample,RangeStatus,SensorData,TrackState
+from racing.fusion.params import FusionParams
+from racing.field.angled_race import AngledController,AngledSupervisor,AngledCalibration,AngledTuning
+from racing.field.supervisor import SupervisorParams,SupervisorStop
+
+
+def sample(at,d):
+    return RangeSample(at,RangeStatus.OK,d) if d is not None else RangeSample(at,RangeStatus.TIMEOUT)
+
+
+def state(at,left=.1655,front=.75,right=.1726):
+    return SensorData(sample(at,left),sample(at,front),sample(at,right))
+
+
+class TestAngledRace(unittest.TestCase):
+    def setUp(self):
+        p=FusionParams()
+        p.vehicle=replace(p.vehicle,max_steering_rad=.3844)
+        p.speed=replace(p.speed,front_stop_m=.20)
+        self.p=p
+        self.inner=AngledController(p)
+
+    def step(self,at,left=.1655,front=.75,right=.1726):
+        return self.inner.step(state(at,left,front,right),TrackState(at),at)
+
+    def test_center(self):
+        cmd=self.step(10.)
+        self.assertAlmostEqual(cmd.steering_rad,0.,places=7)
+        self.assertAlmostEqual(cmd.motor_pwm,.30)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
+
+    def test_left_and_right_signs_from_second_measurement(self):
+        self.assertLess(self.step(10.,left=.1151,right=.2180).steering_rad,0)
+        self.inner.reset()
+        self.assertGreater(self.step(10.,left=.2080,right=.1253).steering_rad,0)
+
+    def test_open_left_at_start_not_corner(self):
+        for i in range(3):
+            cmd=self.step(10.+i*.0962,left=None)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_RIGHT_WALL")
+        self.assertAlmostEqual(cmd.steering_rad,0.,places=7)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertGreater(cmd.motor_pwm,0)
+
+    def test_corner_assist_left(self):
+        self.step(10.,left=.60,right=.115,front=.48)
+        cmd=self.step(10.0962,left=.61,right=.115,front=.43)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_CORNER")
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertGreater(cmd.steering_rad,.25)
+
+    def test_corner_assist_right(self):
+        self.step(10.,left=.115,right=.60,front=.48)
+        cmd=self.step(10.0962,left=.115,right=.61,front=.43)
+        self.assertEqual(self.inner.debug.turn_dir,-1)
+        self.assertLess(cmd.steering_rad,-.25)
+
+    def test_open_count_needs_new_sample(self):
+        s=state(10.,left=.6,front=.48,right=.15)
+        self.inner.step(s,TrackState(10.),10.)
+        self.inner.step(s,TrackState(10.03),10.03)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+
+    def test_return_to_pair_has_no_time_lock(self):
+        self.step(10.,left=.60,right=.115,front=.48)
+        self.step(10.0962,left=.60,right=.115,front=.45)
+        self.step(10.1924)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
+        self.assertEqual(self.inner.debug.turn_dir,0)
+
+    def test_close_side_stops(self):
+        self.assertEqual(self.step(10.,left=.045).motor_pwm,0.)
+
+    def test_close_front_stops(self):
+        self.assertEqual(self.step(10.,front=.19).motor_pwm,0.)
+
+    def test_both_missing_stops(self):
+        self.assertEqual(self.step(10.,left=None,right=None).motor_pwm,0.)
+
+    def test_stale_stops(self):
+        self.assertEqual(self.inner.step(state(10.),TrackState(10.2),10.2).motor_pwm,0.)
+
+    def test_duplicate_does_not_update_derivative(self):
+        self.step(10.)
+        s=state(10.0962,left=.18)
+        self.inner.step(s,TrackState(10.0962),10.0962)
+        d=self.inner._d
+        self.inner.step(s,TrackState(10.13),10.13)
+        self.assertEqual(self.inner._d,d)
+
+    def test_recent_front_single_timeout(self):
+        self.step(10.)
+        cmd=self.step(10.0962,front=None)
+        self.assertGreater(cmd.motor_pwm,0.)
+
+    def test_front_invalid_not_invented_as_far(self):
+        self.step(10.)
+        s=SensorData(sample(10.0962,.1655),
+                     RangeSample(10.0962,RangeStatus.INVALID),
+                     sample(10.0962,.1726))
+        self.assertEqual(self.inner.step(s,TrackState(10.0962),10.0962).motor_pwm,0.)
+
+    def test_supervisor_near_obstacle_not_erased_by_timeout(self):
+        sup=AngledSupervisor(self.inner,SupervisorParams(front_stop_m=.20,
+                             v_max_mps=.60,front_reliable_range_m=1.,side_contact_m=.055))
+        sup.step(state(10.,front=.30),TrackState(10.),10.)
+        sup.step(state(10.0962,front=None),TrackState(10.0962),10.0962)
+        with self.assertRaises(SupervisorStop):
+            sup.step(state(10.1924,front=None),TrackState(10.1924),10.1924)
+
+    def test_supervisor_close_stop_latched_for_trial(self):
+        sup=AngledSupervisor(self.inner,SupervisorParams(front_stop_m=.20,
+                             v_max_mps=.60,front_reliable_range_m=1.,side_contact_m=.055))
+        with self.assertRaises(SupervisorStop):
+            sup.step(state(10.,front=.18),TrackState(10.),10.)
+
+    def test_m1_cap_cannot_be_raised(self):
+        with self.assertRaises(ValueError):
+            AngledTuning(cap_pct=40.)
+
+
+if __name__=="__main__":
+    unittest.main()
