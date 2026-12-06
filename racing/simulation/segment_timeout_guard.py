@@ -19,7 +19,7 @@ class MapTimeoutGuard:
         self.width=dimensions.width
         self.cloud=cKDTree(np.asarray([p[:2] for p in samples(dimensions,.005)]))
 
-    def check(self,pf,steer,previous_steer,duty,v_est,accepted_side):
+    def check(self,pf,steer,previous_steer,duty,v_est,accepted_side,preview_s=0.):
         # Require side evidence independent of the absent front echo.
         if pf is None or pf.lost or accepted_side<1:
             return False,"no_side_localization"
@@ -36,7 +36,7 @@ class MapTimeoutGuard:
         # Travel under 140ms observation delay plus provisional braking.
         # Upper speed uses recent nominal duty and estimated speed margin.
         v=max(speed(duty),v_est)*1.15
-        travel=v*.14+v*v/(2*3.)+.025
+        travel=v*(.14+preview_s)+v*v/(2*3.)+.025
         n=max(1,math.ceil(travel/.025))
         ds=travel/n
         # Cover held previous steering and the rate-limited new command.
