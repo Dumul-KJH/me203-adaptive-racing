@@ -176,12 +176,17 @@ class RollingFilter:
         self.w/=self.w.sum()
         self.resample()
 
-    def observe(self,j,z):
+    def observe(self,j,z,transition=False):
         if self.lost or z is None or not .04<z<=1.:
             return
         pred=self.model.table.expected(self.p,j)
         error=np.where(np.isfinite(pred),abs(pred-z),np.inf)
         sigma=.045 if j==1 else .023 if z<.30 else .055
+        # Wider measurement uncertainty near turns: finite beam width,
+        # discrete lookup and assembly error make a single ray approximate.
+        # Still require nontrivial support for the genuine measurement.
+        if transition:
+            sigma=max(sigma,.065 if j==1 else .040)
         if self.w[error<3*sigma].sum()<.07:
             self.stats["mismatch"]+=1
             return
