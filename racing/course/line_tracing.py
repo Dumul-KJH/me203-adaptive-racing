@@ -9,6 +9,9 @@ Run (Raspberry Pi, with ~/venvs/mecha activated):
     python3 line_tracing.py --dry            # camera + vision only, motors off (calibration, prints values)
     python3 line_tracing.py                  # real run (Enter to start, Ctrl+C to stop)
     python3 line_tracing.py --save-every 5   # run and save an annotated image every 5 frames
+Alignment trial (enable only when the area behind the car is clear):
+    python3 -m racing.course.line_tracing --center --dry --show
+    python3 -m racing.course.line_tracing --center --save-every 5
 Offline test (works on a PC too, no motors/camera needed):
     python3 line_tracing.py --images <image folder> --save-every 1
 
@@ -16,12 +19,13 @@ Coordinate / sign conventions (image frame, processing resolution 160x120):
     e_y   > 0 : line is right of the vehicle reference          -> steer right
     e_psi > 0 : line leans right going up ("/")       -> steer right
     steer > 0 : right. servo angle = SERVO_CENTER + STEER_DIR * STEER_RANGE * steer
-                (Lab 9: 45 deg = left, 90 deg = straight, 135 deg = right)
+                (smaller angles turn left, 94 deg = straight)
 """
 
 import argparse
 import csv
 import math
+import threading
 import time
 from pathlib import Path
 
@@ -39,7 +43,7 @@ SERVO_MIN_DUTY, SERVO_MAX_DUTY = 3, 12
 SERVO_LIMIT = (45, 135)          # same safety range as the Lab 6/9 code
 
 # ---- Steering ----
-SERVO_CENTER = 90                # [CALIB] servo angle at which the wheels are actually straight
+SERVO_CENTER = 94                # [CALIB] servo angle at which the wheels are actually straight
 STEER_RANGE = 45                 # servo deflection from centre at steer = +/-1
 STEER_DIR = +1                   # [CALIB] set to -1 if the car steers the wrong way
 SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo jitter)
@@ -85,6 +89,28 @@ CAMERA_HFOV_DEG = 53.5           # Nominal Raspberry Pi Camera Rev 1.3 field of 
 CAMERA_VFOV_DEG = 41.4           # Nominal Raspberry Pi Camera Rev 1.3 field of view
 # Approximate the camera as vertical, with the bottom of the image toward the car.
 FRAME_US = 33333                 # lock frame time (30 fps) so auto exposure cannot slow the loop in dark spots
+
+# ---- Optional tape alignment ----
+LENS_TO_BODY_CENTER_CM = 12.5    # Horizontal distance behind the lens
+ALIGN_OFFSET_CM = 0.8
+ALIGN_HEADING_DEG = 3.0
+ALIGN_FRAMES = 3
+ALIGN_SETTLE_S = 0.25
+ALIGN_CHECK_S = 0.18
+ALIGN_LOOKBACK_S = 0.25
+ALIGN_PRESTEER_S = 0.12
+ALIGN_REVERSE_MIN_S = 0.20
+ALIGN_REVERSE_MAX_S = 0.35
+ALIGN_MAX_TRIES = 3
+ALIGN_SIDE_MIN_CM = 4.5
+ALIGN_REVERSE_PWM = 30
+ALIGN_FORWARD_PWM = 34
+ALIGN_MIN_TAPE_SPAN = 0.45       # Initial image threshold: fraction of image height
+ALIGN_MAX_TAPE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolution
+ALIGN_MAX_POSE_HEADING_DEG = 15.0
+ALIGN_HEADING_FIRST_DEG = 5.0
+ALIGN_REVERSE_STEER_LIMIT = 0.75
+ALIGN_FORWARD_STEER_LIMIT = 0.45
 
 # ---- Safety ----
 MAX_RUN_S = 90                   # auto stop after this time (line tracing limit is 1 min)
@@ -165,6 +191,157 @@ def detect_line(small, color_mask=None):
                e_psi=float(math.atan(-a)))          # + when the line leans right going up
     return out
 
+def tape_pose(line, body_center_cm):
+    """Return line position at the body centre (cm) and heading (radians)."""
+    if not line["found"] or line["edge"]:
+        return None
+    rows = line["rows"]
+    if (rows[-1] - rows[0] < ALIGN_MIN_TAPE_SPAN * PROC_H
+            or len(rows) < 0.8 * (rows[-1] - rows[0] + 1)):
+        return None
+    residual = line["xs"] - (line["a"] * rows + line["b"])
+    if float(np.sqrt(np.mean(residual ** 2))) > ALIGN_MAX_TAPE_RESIDUAL_PX:
+        return None
+
+    mm_per_x = 2 * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2)) / PROC_W
+    mm_per_y = 2 * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_VFOV_DEG / 2)) / PROC_H
+    tape_width_cm = float(np.median(line["mask"][rows].sum(axis=1))) * mm_per_x / 10
+    if not 0.9 <= tape_width_cm <= 3.2:
+        return None
+    heading = math.atan(-line["a"] * mm_per_x / mm_per_y)
+    if abs(math.degrees(heading)) > ALIGN_MAX_POSE_HEADING_DEG:
+        return None
+    front_to_center_cm = body_center_cm - LENS_AHEAD_OF_BODY_MM / 10.0
+    offset = line["lateral_mm"] / 10.0 - front_to_center_cm * math.tan(heading)
+    return offset, heading
+
+
+class TapeAlignment:
+    def __init__(self):
+        self.state = "IDLE"
+        self.since = 0.0
+        self.tries = 0
+        self.streak = 0
+        self.back_duration = 0.0
+        self.steer = 0.0
+        self.before_stop = None
+        self.after_stop = None
+        self.stop_row = -1.0
+        self.reason = ""
+
+    def enter(self, state, now):
+        self.state, self.since, self.streak = state, now, 0
+        if state == "CENTER_CHECK":
+            self.after_stop = None
+
+    def start(self, now, pose_before_stop, stop_row):
+        self.before_stop = pose_before_stop
+        self.stop_row = stop_row
+        self.enter("CENTER_CHECK", now)
+
+    def abort(self, now, reason):
+        self.reason = reason
+        self.enter("ALIGN_ABORT", now)
+        return 0.0, 0.0, None
+
+    @staticmethod
+    def side_clear(sides):
+        return sides is not None and all(
+            value is not None and value >= ALIGN_SIDE_MIN_CM for value in sides
+        )
+
+    def step(self, now, pose, sides, green, red_row):
+        """Return steering, signed duty and an optional motor pulse duration."""
+        elapsed = now - self.since
+        if green:
+            return self.abort(now, "green appeared before alignment finished")
+
+        if sides is not None and any(
+            value is not None and value < ALIGN_SIDE_MIN_CM for value in sides
+        ):
+            return self.abort(now, "side wall too close")
+        sides_ok = self.side_clear(sides)
+
+        if self.state == "CENTER_CHECK":
+            if elapsed < ALIGN_SETTLE_S:
+                return self.steer, 0.0, None
+
+            if pose is not None:
+                self.after_stop = pose
+            offset, heading = pose if pose is not None else (math.inf, math.inf)
+            aligned = abs(offset) <= ALIGN_OFFSET_CM and abs(math.degrees(heading)) <= ALIGN_HEADING_DEG
+            self.streak = self.streak + 1 if aligned else 0
+            if self.streak >= ALIGN_FRAMES:
+                self.enter("ALIGN_DONE", now)
+                return 0.0, 0.0, None
+            if aligned or elapsed < ALIGN_SETTLE_S + ALIGN_CHECK_S:
+                return self.steer, 0.0, None
+            if self.tries >= ALIGN_MAX_TRIES:
+                return self.abort(now, "alignment attempt limit reached")
+
+            pose = self.after_stop
+            if pose is None and self.tries == 0:
+                pose = self.before_stop
+            if pose is None:
+                return self.abort(now, "no reliable tape pose")
+            if not sides_ok:
+                return self.abort(now, "both side ranges are required")
+            offset, heading = pose
+            if abs(offset) <= ALIGN_OFFSET_CM and abs(math.degrees(heading)) <= ALIGN_HEADING_DEG:
+                return self.abort(now, "centred pose was not confirmed after stopping")
+            lateral_term = 0.0 if abs(math.degrees(heading)) > ALIGN_HEADING_FIRST_DEG else 0.13 * offset
+            self.steer = float(np.clip(lateral_term - 4.0 * heading,
+                                       -ALIGN_REVERSE_STEER_LIMIT, ALIGN_REVERSE_STEER_LIMIT))
+            self.tries += 1
+            self.back_duration = 0.0
+            self.enter("CENTER_PRESTEER", now)
+            return self.steer, 0.0, None
+
+        if self.state == "CENTER_PRESTEER":
+            if not sides_ok:
+                return self.abort(now, "lost a side range before reversing")
+            if elapsed < ALIGN_PRESTEER_S:
+                return self.steer, 0.0, None
+            self.enter("CENTER_BACK", now)
+            return self.steer, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
+
+        if self.state == "CENTER_BACK":
+            if not sides_ok:
+                return self.abort(now, "lost a side range while reversing")
+            self.streak = self.streak + 1 if elapsed >= ALIGN_REVERSE_MIN_S and pose is not None else 0
+            if elapsed >= ALIGN_REVERSE_MAX_S or (elapsed >= ALIGN_REVERSE_MIN_S
+                                                 and self.streak >= ALIGN_FRAMES):
+                self.back_duration = min(elapsed, ALIGN_REVERSE_MAX_S)
+                self.enter("CENTER_BACK_SETTLE", now)
+                return self.steer, 0.0, None
+            return self.steer, -ALIGN_REVERSE_PWM, None
+
+        if self.state == "CENTER_BACK_SETTLE":
+            if elapsed < ALIGN_SETTLE_S:
+                return self.steer, 0.0, None
+            if not sides_ok or pose is None:
+                return self.abort(now, "no reliable tape or side range for forward correction")
+            offset, heading = pose
+            if (abs(offset) <= ALIGN_OFFSET_CM and abs(math.degrees(heading)) <= ALIGN_HEADING_DEG
+                    or self.back_duration <= 0 or red_row >= self.stop_row):
+                self.enter("CENTER_CHECK", now)
+                return self.steer, 0.0, None
+            self.enter("CENTER_FORWARD", now)
+            self.steer = float(np.clip(0.3 * offset + 2.5 * heading,
+                                       -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
+            return self.steer, ALIGN_FORWARD_PWM, self.back_duration
+
+        if self.state == "CENTER_FORWARD":
+            if not sides_ok or pose is None:
+                return self.abort(now, "lost tape or side range while correcting forward")
+            if elapsed >= self.back_duration or red_row >= self.stop_row:
+                self.enter("CENTER_CHECK", now)
+                return self.steer, 0.0, None
+            return self.steer, ALIGN_FORWARD_PWM, None
+
+        raise RuntimeError(f"Unexpected alignment state: {self.state}")
+
+
 # =====================================================================
 # 3. Controller
 # =====================================================================
@@ -195,6 +372,8 @@ class Car:
         self.dry = dry
         self.angle = None
         self.speed = 0.0
+        self.motor_lock = threading.Lock()
+        self.motor_timer = None
         if dry:
             return
         import RPi.GPIO as GPIO
@@ -218,20 +397,59 @@ class Car:
             self.servo.ChangeDutyCycle(duty)
         return angle
 
-    def drive(self, speed):
-        self.speed = max(0.0, speed)
-        if self.dry:
-            return
-        self.GPIO.output(DIR_PIN, self.GPIO.HIGH)
-        self.motor.ChangeDutyCycle(self.speed)
+    def drive(self, speed, pulse_s=None):
+        with self.motor_lock:
+            if self.motor_timer is not None:
+                self.motor_timer.cancel()
+                self.motor_timer = None
+            self.speed = float(np.clip(speed, -100, 100))
+            if self.dry:
+                return
+            if self.speed:
+                self.GPIO.output(DIR_PIN, self.GPIO.HIGH if self.speed > 0 else self.GPIO.LOW)
+            self.motor.ChangeDutyCycle(abs(self.speed))
+            if self.speed and pulse_s is not None:
+                self.motor_timer = threading.Timer(pulse_s, self.end_pulse)
+                self.motor_timer.daemon = True
+                self.motor_timer.start()
+
+    def end_pulse(self):
+        with self.motor_lock:
+            if self.motor_timer is threading.current_thread():
+                self.motor.ChangeDutyCycle(0)
+                self.speed = 0.0
+                self.motor_timer = None
 
     def close(self):
         if self.dry:
             return
-        self.motor.ChangeDutyCycle(0)
+        self.drive(0)
         self.motor.stop()
         self.servo.stop()
         self.GPIO.cleanup()
+
+
+def open_side_sonar():
+    import RPi.GPIO as GPIO
+    from racing.fusion.params import HardwareParams
+    from racing.fusion.sonar import UltrasonicReader
+
+    hw = HardwareParams()
+    pins = {"left": hw.left_pins, "right": hw.right_pins}
+    used = [pin for pair in pins.values() for pin in pair]
+    if None in used or len(set(used)) != len(used) or set(used) & {DIR_PIN, PWM_PIN, SERVO_PIN}:
+        raise ValueError("Invalid side ultrasonic pins in racing/fusion/params.py")
+    GPIO.setmode(GPIO.BCM)
+    return UltrasonicReader(GPIO, pins, hw, max_range_m=0.25)
+
+
+def read_side_clearances(sonar):
+    from racing.interfaces import RangeStatus
+
+    samples = [sonar.read(name) for name in ("left", "right")]
+    return tuple(sample.distance_m * 100 if sample.status == RangeStatus.OK else None
+                 for sample in samples)
+
 
 # =====================================================================
 # 5. Image input (Pi camera / image folder)
@@ -319,7 +537,15 @@ def main():
     ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
     ap.add_argument("--no-light", action="store_true", help="ignore the traffic light (line tracing only)")
     ap.add_argument("--no-wait", action="store_true", help="start immediately without Enter")
+    ap.add_argument("--center", "--center-right-back", dest="center", action="store_true",
+                    help="enable the optional stop and tape-alignment trial")
+    ap.add_argument("--center-body-distance-cm", type=float, default=LENS_TO_BODY_CENTER_CM,
+                    help="horizontal distance from the lens back to the vehicle centre")
     args = ap.parse_args()
+    if not math.isfinite(args.center_body_distance_cm) or args.center_body_distance_cm <= 0:
+        ap.error("--center-body-distance-cm must be positive")
+    if args.center and args.no_light:
+        ap.error("--center requires the traffic-light stage")
 
     offline = args.images is not None
     dry = args.dry or offline
@@ -333,7 +559,8 @@ def main():
     log_f = open(run_dir / "log.csv", "w", newline="")
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
-                  "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "edge", "front_offset_mm"])
+                  "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "edge", "front_offset_mm", "center_offset_cm", "center_heading_deg",
+                  "left_cm", "right_cm", "align_state", "align_tries", "align_reason"])
 
     src = ImageFolder(args.images) if offline else PiCam()
     car = Car(dry)
@@ -346,11 +573,17 @@ def main():
     sim_t = 0.0
     go_t = None
     frame_i = 0
+    alignment = TapeAlignment() if args.center else None
+    pre_stop_pose = None
+    sonar = None
+    last_command_speed = 0.0
 
     try:
+        if alignment is not None and not offline:
+            sonar = open_side_sonar()
         if not offline and not dry and not args.no_wait:
             input("Press Enter to start (Ctrl+C to stop) ")
-        t_start = time.time()
+        t_start = time.monotonic()
         last_seen_t = 0.0
 
         while True:
@@ -362,7 +595,7 @@ def main():
                 sim_t += 1 / 30
                 now = sim_t
             else:
-                now = time.time() - t_start
+                now = time.monotonic() - t_start
             dt = 0.0 if t_prev is None else now - t_prev
             t_prev = now
             if now > MAX_RUN_S:
@@ -381,11 +614,24 @@ def main():
             green_cnt = green_cnt + 1 if light["green"] >= LIGHT_MIN_FRAC else 0
             light_visible = red_cnt > 0 or green_cnt > 0
 
+            pose = tape_pose(line, args.center_body_distance_cm) if alignment is not None else None
+            sides = None
+            pulse_s = None
+            if state == "FOLLOW" and pose is not None and red_cnt < LIGHT_CONFIRM:
+                pre_stop_pose = (now, pose)
+
             # ---- State transitions ----
             if state == "FOLLOW":
                 if red_cnt >= LIGHT_CONFIRM and light["red_bot"] >= STOP_ROW:
                     state = "STOP"
                     print(f"[{now:5.2f}s] red light -> STOP")
+                    if alignment is not None:
+                        previous = None
+                        if pre_stop_pose is not None and now - pre_stop_pose[0] <= ALIGN_LOOKBACK_S:
+                            previous = pre_stop_pose[1]
+                        stop_time = now if offline else time.monotonic() - t_start
+                        alignment.start(stop_time, previous, light["red_bot"])
+                        state = alignment.state
                 elif green_cnt >= LIGHT_CONFIRM and light["green_bot"] >= STOP_ROW:
                     state, go_t = "GO", now
                     print(f"[{now:5.2f}s] green light (already green on arrival) -> GO")
@@ -394,7 +640,25 @@ def main():
                 print(f"[{now:5.2f}s] green light -> GO")
 
             # ---- Control per state ----
-            if state == "FOLLOW":
+            if state.startswith("CENTER_"):
+                old_state = state
+                # Do not ping before sending the first zero-duty command at the stop.
+                if state != "CENTER_CHECK" or now - alignment.since >= ALIGN_SETTLE_S:
+                    sides = read_side_clearances(sonar) if sonar is not None else None
+                    if not offline:
+                        now = time.monotonic() - t_start
+                steer, speed, pulse_s = alignment.step(
+                    now, pose, sides, green_cnt >= LIGHT_CONFIRM and red_cnt == 0, light["red_bot"])
+                state = alignment.state
+                if state == "ALIGN_DONE":
+                    print(f"[{now:5.2f}s] Tape alignment complete -> STOP")
+                    state = "STOP"
+                    green_cnt = 0
+                elif state == "ALIGN_ABORT":
+                    print(f"[{now:5.2f}s] Alignment stopped: {alignment.reason}")
+                elif state != old_state:
+                    print(f"[{now:5.2f}s] {state}, attempt {alignment.tries}")
+            elif state == "FOLLOW":
                 if line["found"]:
                     steer = ctrl.update(line["e_y"], line["e_psi"], dt)
                     if line["edge"] == "L" and line["e_y"] < -EDGE_EY:
@@ -414,7 +678,7 @@ def main():
                         speed = SPEED_SEARCH
                     else:
                         speed = 0.0
-            elif state == "STOP":
+            elif state in ("STOP", "ALIGN_ABORT"):
                 speed = 0.0
             else:  # GO
                 steer, speed = 0.0, SPEED_GO
@@ -422,8 +686,14 @@ def main():
                     print("GO phase finished (hand-off point to racing code)")
                     break
 
+            if speed == 0:
+                car.drive(0)
             angle = car.steer(steer)
-            car.drive(speed)
+            if speed and (pulse_s is not None or speed != last_command_speed):
+                car.drive(speed, pulse_s=pulse_s)
+                if pulse_s is not None and not offline:
+                    alignment.since = time.monotonic() - t_start
+            last_command_speed = speed
 
             # ---- Logging ----
             loop_ms = (time.perf_counter() - loop_t0) * 1e3
@@ -436,7 +706,14 @@ def main():
                           f"{light['green']:.3f}", f"{light['green_bot']:.2f}",
                           f"{proc_ms:.1f}", f"{loop_ms:.1f}",
                           line.get("edge", ""),
-                          f"{line['lateral_mm']:.2f}" if line["found"] else ""])
+                          f"{line['lateral_mm']:.2f}" if line["found"] else "",
+                          f"{pose[0]:.2f}" if pose is not None else "",
+                          f"{math.degrees(pose[1]):.2f}" if pose is not None else "",
+                          *(f"{value:.2f}" if value is not None else ""
+                            for value in (sides or (None, None))),
+                          alignment.state if alignment is not None else "",
+                          alignment.tries if alignment is not None else "",
+                          alignment.reason if alignment is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 mm = f"{line['lateral_mm']:+.1f}mm" if line["found"] else "--"
@@ -460,6 +737,8 @@ def main():
         print("\nCtrl+C -> stop")
     finally:
         car.drive(0)
+        if sonar is not None:
+            sonar.close()
         car.close()
         src.close()
         log_f.close()
