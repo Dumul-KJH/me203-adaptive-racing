@@ -84,6 +84,47 @@ class LocalMap:
         return np.c_[s,e,wrap(h+dh-c[:,2]),p[:,3]]
 
 
+def stationary_prior(model,reference,batches):
+    """One robust observation per channel, with a registered local start prior.
+
+    Cannot establish longitudinal position on a featureless straight. Reject
+    insufficient sides, close returns and inconsistent map hypotheses.
+    Repeated static readings reduce measurement noise, not state ambiguity.
+    """
+    measured={}
+    for j in range(3):
+        values=[float(v) for v in batches.get(j,[]) if v is not None and math.isfinite(v) and 0<v<=1.]
+        if any(v<(.15 if j==1 else .05) for v in values):
+            return None,"close_return"
+        if len(values)>=3:
+            measured[j]=float(np.median(values))
+    if not all(j in measured and .05<=measured[j]<=.65 for j in (0,2)):
+        return None,"paired_stationary_echoes_required"
+    base_e=float(reference.xy[0,1]); base_h=float(reference.yaw[0])
+    grid=np.meshgrid(np.arange(-.08,.081,.02),
+                     base_e+np.arange(-.07,.071,.01),
+                     base_h+np.arange(-.24,.241,.04),indexing="ij")
+    states=np.column_stack([g.ravel() for g in grid]+[np.ones(grid[0].size)])
+    valid=(abs(states[:,1])<=.12)&(abs(states[:,2])<=.60)
+    score=-.5*((states[:,0]/.05)**2+((states[:,1]-base_e)/.05)**2+
+               ((states[:,2]-base_h)/.16)**2)
+    for j,z in measured.items():
+        pred=model.table.expected(states,j)
+        sigma=.045 if j==1 else .030
+        err=np.where(np.isfinite(pred),abs(pred-z),np.inf)
+        valid&=err<=3*sigma
+        score-=.5*(err/sigma)**2
+    if not np.any(valid):
+        return None,"stationary_map_mismatch"
+    states=states[valid]
+    score=score[valid]
+    weights=np.exp(score-score.max()); weights/=weights.sum()
+    mean=weights@states; spread=np.sqrt(weights@((states-mean)**2))
+    if spread[1]>.045 or spread[2]>.18:
+        return None,"stationary_pose_ambiguous"
+    return (states,weights),"accepted"
+
+
 class RollingFilter:
     """Local Frenet particles, overlapping segment windows, no oracle anchors."""
     def __init__(self,model,reference,seed,count=512):
@@ -97,6 +138,17 @@ class RollingFilter:
         self.w=np.full(count,1/count)
         self.stats=Counter()
         self.lost=False
+
+    def initialize_stationary(self,reference,batches):
+        prior,reason=stationary_prior(self.model,reference,batches)
+        if prior is None:
+            return reason
+        states,weights=prior
+        self.p=states[self.rng.choice(len(states),size=self.n,p=weights)].copy()
+        self.p[:,:3]+=self.rng.normal(0,[.005,.004,.015],(self.n,3))
+        self.p[:,3]=self.rng.uniform(.7,1.3,self.n)
+        self.w.fill(1/self.n)
+        return reason
 
     def resample(self):
         if 1/np.dot(self.w,self.w)>=self.n*.55:
@@ -186,7 +238,7 @@ class Reference:
 
 def run(model,reference,plan,mode="sonar",seed=7,scale=1.,drop=.10,
         sensor_ticks=1,command_ticks=2,offset=0.,yaw_error=0.,noise=.01,
-        physical_width=.42,max_seconds=176.):
+        physical_width=.42,max_seconds=176.,stationary_calibration=False):
     if mode not in ("oracle","sonar") or not 0<=sensor_ticks<=4 or not 0<=command_ticks<=4:
         raise ValueError("invalid benchmark mode or lag")
     rng=np.random.default_rng(seed)
@@ -198,6 +250,25 @@ def run(model,reference,plan,mode="sonar",seed=7,scale=1.,drop=.10,
     h=reference.yaw[0]+yaw_error
     pos=reference.xy[0]+offset*np.array([-math.sin(reference.yaw[0]),math.cos(reference.yaw[0])])
     v=vn=steer=truth_s=0.
+    calibration="disabled"
+    if pf is not None and stationary_calibration:
+        # 18 stationary pings, six per channel, from an independent RNG.
+        # Do not change the dynamic noise sequence across A/B comparisons.
+        init_rng=np.random.default_rng(seed+1000003)
+        batches={0:[],1:[],2:[]}
+        for tick in range(18):
+            j=tick%3
+            mx,my,mh=MOUNTS[j]
+            hit=ray_hit(world((mx,my),(*pos,h)),(math.cos(h+mh),math.sin(h+mh)),track.walls,1.)
+            n=init_rng.normal(0,noise*(2 if j==1 else 1))
+            dropped=init_rng.random()<drop
+            batches[j].append(hit[0]+n if hit and hit[0]>.02 and hit[1]>=.35 and not dropped else None)
+        calibration=pf.initialize_stationary(reference,batches)
+        if calibration!="accepted":
+            return dict(mode=mode,seed=seed,scale=scale,status="start_rejected",
+                        time_s=0.,laps=0.,stationary_calibration=calibration,
+                        simulated_only=True,physical_pose_verified=False,
+                        actuation_enabled=False,live_supervisor_verified=False)
     commands=[]; motion=[]; observations=[]; latest={}
     gmin=math.inf; pose_errors=[]; progress_errors=[]; heading_errors=[]
     uncertain=slow=0; status="timeout"; stop_channels=[]
@@ -263,6 +334,7 @@ def run(model,reference,plan,mode="sonar",seed=7,scale=1.,drop=.10,
                 stop_channels=stop_channels,sensor_delay_ms=sensor_ticks*32,command_delay_ms=command_ticks*32,
                 physical_width_m=physical_width,filter_stats=dict(pf.stats) if pf is not None else {},
                 simulated_only=True,physical_pose_verified=False,actuation_enabled=False,
+                stationary_calibration=calibration,stationary_preflight_s=.576 if stationary_calibration and pf is not None else 0.,
                 initial_pose_prior="registered_reference",swept_clearance_verified=False,
                 live_supervisor_verified=False)
 
@@ -271,10 +343,13 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--profile",choices=["30/25","80/50","100/80","curvature","all"],default="80/50")
     ap.add_argument("--stress",action="store_true")
+    ap.add_argument("--robust-reference",action="store_true",help="7.5cm sampled footprint margin")
+    ap.add_argument("--stationary-calibration",action="store_true",help="stationary sonar prior before movement")
     ap.add_argument("--quick",action="store_true",help="one matched oracle and one sonar scenario")
     args=ap.parse_args()
     model=LocalMap(Dimensions(width=.42))
-    ref=Reference(generate())
+    margin=.075 if args.robust_reference else .05
+    ref=Reference(generate(margin=margin))
     profiles={"30/25":(30,25),"80/50":(80,50),"100/80":(100,80),"curvature":(100,None)}
     for name,(a,b) in profiles.items():
         if args.profile not in (name,"all"):
@@ -290,7 +365,7 @@ def main():
                           dict(seed=19,scale=.93,noise=.02),
                           dict(seed=19,physical_width=.39),dict(seed=19,physical_width=.45)])
         for case in cases:
-            print(json.dumps(dict(profile=name,**run(model,ref,plan,**case)),allow_nan=False),flush=True)
+            print(json.dumps(dict(profile=name,reference_margin_m=margin,**run(model,ref,plan,stationary_calibration=args.stationary_calibration,**case)),allow_nan=False),flush=True)
 
 
 if __name__=="__main__":
