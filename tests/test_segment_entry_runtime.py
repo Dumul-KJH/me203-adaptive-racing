@@ -242,3 +242,34 @@ class RuntimeTests(unittest.TestCase):
                                lambda duty:(False,"predicted_braking_gap"))
         self.assertEqual(reason,"map_timeout_predicted_braking_gap")
         self.assertEqual(cmd.motor_pwm,0.)
+
+    def test_near_recovery_keeps_nine_cm_trigger_and_five_cm_stop(self):
+        for name,direction in (("left",-1),("right",1)):
+            z=echo(1.,l=.08 if name=="left" else .17,r=.08 if name=="right" else .17)
+            base=ControlCommand(.30,-direction*.05)
+            guard=ProposalSafety(self.params(),.384)
+            cmd,reason=guard.check(z,1.,base,True,30.)
+            self.assertEqual(reason,"near_side_"+name)
+            self.assertEqual(cmd.motor_pwm,0.)
+            guard=ProposalSafety(self.params(),.384)
+            calls=[]
+            def recovery(angle,duty):
+                calls.append((angle,duty))
+                return True,"nominal"
+            cmd,reason=guard.check(z,1.,base,True,30.,recovery_guard=recovery)
+            self.assertEqual(reason,"simulated_near_recovery")
+            self.assertGreater(direction*cmd.steering_rad,0.)
+            self.assertLessEqual(cmd.motor_pwm,.30)
+            self.assertTrue(calls)
+            guard=ProposalSafety(self.params(),.384)
+            cmd,reason=guard.check(echo(1.,l=.04),1.,base,True,30.,recovery_guard=recovery)
+            self.assertEqual(reason,"side_contact_left")
+            self.assertEqual(cmd.motor_pwm,0.)
+
+    def test_side_recovery_requires_model_approval(self):
+        guard=ProposalSafety(self.params(),.384)
+        base=ControlCommand(.30,0.)
+        cmd,reason=guard.check(echo(1.,l=None,r=None),1.,base,True,30.,
+                               recovery_guard=lambda a,d:(False,"no_side_localization"))
+        self.assertEqual(reason,"side_recovery_no_side_localization")
+        self.assertEqual(cmd.motor_pwm,0.)
