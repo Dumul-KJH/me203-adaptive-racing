@@ -1,6 +1,6 @@
 """First-entry topology state machine. No actuators, no geometric entry map.
 
-The sequence is one-shot and explicitly armed by the traffic-light stage.
+Create this object only after the external traffic-light stage releases racing.
 A timeout is a possible missing-wall observation, never proof of free space.
 A returned pair is a cue for local registration, not a physical pose fix.
 """
@@ -24,14 +24,15 @@ class EntrySync:
         if not math.isfinite(max_entry_s) or max_entry_s<=0:
             raise ValueError("invalid entry limit")
         self.max_entry_s=max_entry_s
-        self.state="WAIT_GREEN"
+        self.state="START_READY"
         self.last_now=None
         self.started=None
         self.stamps=None
         self.ready_pairs=0
         self.open_count=0
         self.pair_count=0
-        self.reason="waiting"
+        self.reason="initial_sonar_readiness"
+        self.invoked_at=None
 
     def result(self):
         return EntryResult(self.state,self.reason,self.open_count,self.pair_count,
@@ -41,8 +42,8 @@ class EntrySync:
         self.state="FAILED"; self.reason=reason
         return self.result()
 
-    def feed(self,sensors,now,green=False):
-        # Exam contract: green releases the entrance; gate closes after passage.
+    def feed(self,sensors,now):
+        # Invocation is the start event; no traffic-light or gate detector.
         if self.state in ("FAILED","TRACKING"):
             return self.result()
         if not math.isfinite(now) or (self.last_now is not None and now<=self.last_now):
@@ -50,6 +51,8 @@ class EntrySync:
         if self.started is not None and (now-self.started>self.max_entry_s or now-self.last_now>.25):
             return self.fail("entry_deadline_or_gap")
         self.last_now=now
+        if self.invoked_at is None:
+            self.invoked_at=now
         l,r,f=sensors.left,sensors.right,sensors.front
         stamps=(l.captured_at_s,r.captured_at_s)
         if any(s.captured_at_s>now for s in (l,r,f)):
@@ -66,16 +69,16 @@ class EntrySync:
         distinct=self.stamps is None or all(a>b for a,b in zip(stamps,self.stamps))
         if distinct:
             self.stamps=stamps
-        if self.state=="WAIT_GREEN":
+        if self.state=="START_READY":
             if distinct:
                 self.ready_pairs=self.ready_pairs+1 if paired else 0
             elif not paired:
                 self.ready_pairs=0
-            if green:
-                if self.ready_pairs<2 or not paired:
-                    return self.fail("initial_pair_unconfirmed")
+            if self.ready_pairs>=2 and paired:
                 self.started=now
-                self.state="ENTRY_PAIR"; self.reason="green_release"
+                self.state="ENTRY_PAIR"; self.reason="sonar_ready"
+            elif now-self.invoked_at>2.:
+                return self.fail("initial_pair_unconfirmed")
             return self.result()
         if not right:
             self.open_count=self.pair_count=0
