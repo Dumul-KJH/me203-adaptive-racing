@@ -96,6 +96,12 @@ TARGET_MAX_CM = 2.7
 CURVE_PREVIEW_FULL_KAPPA = 0.035  # cm^-1 at full normalized curvature
 CURVE_PREVIEW_MAX_ADJUST_CM = 0.40
 CURVE_PREVIEW_FILTER_S = 0.12
+CURVE_ENTRY_HEADING_DEG = 6.0
+CURVE_ENTRY_MIN_KAPPA = 0.012      # cm^-1
+CURVE_ENTRY_CONFIRM = 3
+CURVE_EXIT_HEADING_DEG = 3.5
+CURVE_EXIT_CONFIRM = 4
+CURVE_LOCK_LOST_MAX_S = 0.55       # keep the same bend through a brief tape dropout
 # [CALIB] Lost line in a corner. The camera only sees about 6-15 cm ahead, so
 # in a sharp bend the line can leave the image before the car has turned
 # enough (12/03 video). Instead of stopping at once, keep turning at full
@@ -562,13 +568,18 @@ class LineController:
         self.curve_outside_cm = curve_outside_cm
         self.reset()
 
-    def reset(self):
+    def reset(self, keep_curve=False):
         self.prev_e_y = None
         self.t = 0.0
         self.headings = []               # (time, e_psi), oldest first
         self.prev_steer = 0.0            # the main loop steers straight while the line is lost
         self.target_cm = 0.0             # last wanted line position (for the log)
-        self.curve_adjustment_cm = 0.0
+        self.curve_entry_samples = []
+        self.curve_exit_frames = 0
+        if not keep_curve:
+            self.locked_curvature = None
+            self.locked_adjustment_cm = 0.0
+            self.curve_adjustment_cm = 0.0
         self.raw_steer = 0.0             # last command before the rate limit (for the log)
 
     def delayed_heading(self, e_psi, dt):
@@ -580,18 +591,44 @@ class LineController:
             self.headings.pop(0)
         return self.headings[0][1]
 
-    def update(self, e_y, e_psi, dt, curvature=None):
-        # Positive steering puts the corner outside to the left of the tape.
-        # Keep the steering-based target and add a bounded curvature correction.
-        adjustment_cm = 0.0
-        if curvature is not None:
-            bend = float(np.clip(curvature / CURVE_PREVIEW_FULL_KAPPA, -1.0, 1.0))
+    def wants_curve_sample(self, e_psi):
+        return self.locked_curvature is None and abs(math.degrees(e_psi)) >= CURVE_ENTRY_HEADING_DEG
+
+    def update_curve(self, e_psi, curvature):
+        heading_deg = math.degrees(e_psi)
+        if self.locked_curvature is not None:
+            straight = abs(heading_deg) <= CURVE_EXIT_HEADING_DEG
+            other_turn = abs(heading_deg) >= CURVE_ENTRY_HEADING_DEG and e_psi * self.locked_curvature < 0
+            self.curve_exit_frames = self.curve_exit_frames + 1 if straight or other_turn else 0
+            if self.curve_exit_frames >= CURVE_EXIT_CONFIRM:
+                self.locked_curvature = None
+                self.locked_adjustment_cm = 0.0
+            return
+
+        if (not self.wants_curve_sample(e_psi) or curvature is None
+                or abs(curvature) < CURVE_ENTRY_MIN_KAPPA or curvature * e_psi <= 0):
+            self.curve_entry_samples.clear()
+            return
+        if self.curve_entry_samples and self.curve_entry_samples[-1] * curvature < 0:
+            self.curve_entry_samples.clear()
+        self.curve_entry_samples.append(curvature)
+        if len(self.curve_entry_samples) >= CURVE_ENTRY_CONFIRM:
+            self.locked_curvature = float(np.median(self.curve_entry_samples))
+            bend = float(np.clip(self.locked_curvature / CURVE_PREVIEW_FULL_KAPPA, -1.0, 1.0))
             preview_cm = 0.5 * self.curve_outside_cm * (bend - self.prev_steer)
-            adjustment_cm = float(np.clip(preview_cm, -CURVE_PREVIEW_MAX_ADJUST_CM,
-                                         CURVE_PREVIEW_MAX_ADJUST_CM))
-        sample_dt = max(dt, 0.0)
-        alpha = sample_dt / (CURVE_PREVIEW_FILTER_S + sample_dt)
-        self.curve_adjustment_cm += alpha * (adjustment_cm - self.curve_adjustment_cm)
+            self.locked_adjustment_cm = float(np.clip(preview_cm, -CURVE_PREVIEW_MAX_ADJUST_CM,
+                                                     CURVE_PREVIEW_MAX_ADJUST_CM))
+            self.curve_entry_samples.clear()
+            self.curve_exit_frames = 0
+
+    def update(self, e_y, e_psi, dt, curvature=None):
+        self.update_curve(e_psi, curvature)
+        if self.locked_curvature is None:
+            self.curve_adjustment_cm = 0.0
+        else:
+            sample_dt = max(dt, 0.0)
+            alpha = sample_dt / (CURVE_PREVIEW_FILTER_S + sample_dt)
+            self.curve_adjustment_cm += alpha * (self.locked_adjustment_cm - self.curve_adjustment_cm)
         target = self.curve_outside_cm * self.prev_steer + self.curve_adjustment_cm - self.approach_right_cm
         self.target_cm = float(np.clip(target, -TARGET_MAX_CM, TARGET_MAX_CM))
         e_y = float(np.clip(e_y - self.target_cm / ERROR_SCALE_CM, -1.5, 1.5))
@@ -1535,7 +1572,8 @@ def main(argv=None, on_green=None):
                   "threshold", "floor_median", "why_not_found",
                   "us_left_cm", "us_right_cm", "us_front_cm",
                   "us_left_age_ms", "us_right_age_ms", "us_front_age_ms",
-                  "tape_curvature_cm_inv", "curve_preview_cm", "body_tape_error_cm", "body_tape_heading_deg"])
+                  "tape_curvature_cm_inv", "curve_preview_cm", "body_tape_error_cm", "body_tape_heading_deg",
+                  "curve_segment", "locked_tape_curvature_cm_inv"])
 
     src = car = sonar = None
     ctrl = LineController(args.k_y, args.k_psi, K_D, args.heading_delay_s, args.max_steer_rate,
@@ -1636,13 +1674,15 @@ def main(argv=None, on_green=None):
             following = command is None and line["found"]
             if command is None and not line["found"] and lost_since is None:
                 lost_since, hold_steer = now, steer
+                ctrl.curve_entry_samples.clear()
+                ctrl.curve_exit_frames = 0
             elif line["found"] or command is not None:
                 lost_since = None
             curvature = None
             if command is not None:
                 steer, speed = command
             elif following:
-                if args.center_right_back:
+                if args.center_right_back and ctrl.wants_curve_sample(line["e_psi"]):
                     curvature = estimate_tape_curvature(line, view)
                 steer = ctrl.update(line["e_y"], line["e_psi"], dt, curvature)
                 speed = speed_for(steer)
@@ -1654,7 +1694,8 @@ def main(argv=None, on_green=None):
             elif lost_since is not None and now - lost_since < args.lost_hold_s:
                 steer, speed = hold_steer, SPEED_CURVE   # brief dropout: keep going
             else:
-                ctrl.reset()
+                ctrl.reset(keep_curve=(args.center_right_back and lost_since is not None
+                                       and now - lost_since <= CURVE_LOCK_LOST_MAX_S))
                 search_steer = search.steer(
                     now, line_near=line.get("why", "").startswith("cut by image side"))
                 if search_steer is None:
@@ -1676,6 +1717,8 @@ def main(argv=None, on_green=None):
             # ---- Logging ----
             loop_ms = (time.perf_counter() - loop_t0) * 1e3
             body_pose = finish.tape_pose if finish is not None else None
+            curve_active = args.center_right_back and state == "FOLLOW"
+            segment = ("CURVE" if ctrl.locked_curvature is not None else "STRAIGHT") if curve_active else ""
             log.writerow([f"{now:.3f}", src.name if offline else frame_i, state,
                           int(line["found"]),
                           f"{line['e_y']:.3f}" if line["found"] else "",
@@ -1705,7 +1748,10 @@ def main(argv=None, on_green=None):
                           f"{curvature:.5f}" if curvature is not None else "",
                           f"{ctrl.curve_adjustment_cm:.2f}" if following and args.center_right_back else "",
                           f"{body_pose[0]:.2f}" if body_pose is not None else "",
-                          f"{math.degrees(body_pose[1]):.2f}" if body_pose is not None else ""])
+                          f"{math.degrees(body_pose[1]):.2f}" if body_pose is not None else "",
+                          segment,
+                          f"{ctrl.locked_curvature:.5f}" if curve_active and ctrl.locked_curvature is not None
+                          else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 ep = f"{math.degrees(line['e_psi']):+5.1f}" if line["found"] else "  -  "
