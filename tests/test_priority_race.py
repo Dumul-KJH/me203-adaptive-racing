@@ -2033,6 +2033,100 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.source,"camera")
         self.assertEqual(self.c.post_turn_dir,0)
 
+    def c6_preview_setup(self):
+        self.exam_s_entry_setup(corner=6)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
+                            s_curve_path=True).validate()
+        for _ in range(3):
+            self.tick(l=.202159,r=.109555)
+        self.c._begin(1,"camera_path",self.now-.05)
+        # 163247_race1: 17.238 and 17.304 s, real observed centerlines.
+        self.c6_path=((.423835,.064393),(.521016,.065203),
+                      (.563258,.095284),(.589705,.155806),
+                      (.618362,.255828))
+        self.c6_mixed=((.408455,-.124433),(.434030,-.139569),
+                       (.528446,.075766),(.553727,.042910),
+                       (.591675,.207066),(.613860,.220748))
+
+    def test_c6_preview_recorded_tightening_bend(self):
+        self.c6_preview_setup()
+        out=self.tick(l=.202159,r=.109555,f=.816,path=self.c6_path,
+                      kind="BEND",curvature=1.0)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_TURN")
+        self.assertAlmostEqual(self.c.path_steer_rad,.12547,places=4)
+        self.assertGreater(self.c.turn_feedforward,.20)
+        self.assertLessEqual(self.c.turn_feedforward,self.c.p.vehicle.max_steering_rad)
+        self.assertGreater(out.steering_rad,0.)
+        self.assertGreater(out.motor_pwm,0.)
+        self.assertEqual(self.c.corner,6)
+
+    def test_c6_preview_ignores_minority_opposite_points(self):
+        self.c6_preview_setup()
+        out=self.tick(l=.202159,r=.109555,path=self.c6_mixed,
+                      kind="BEND",curvature=1.0)
+        self.assertGreater(self.c.turn_feedforward,.19)
+        self.assertGreater(self.c.turn_feedforward,self.c.path_steer_rad)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_c6_preview_not_used_on_other_corners_or_high_cap(self):
+        for corner,cap in ((1,30),(2,30),(3,30),(6,100)):
+            with self.subTest(corner=corner,cap=cap):
+                self.c6_preview_setup()
+                self.c.corner=corner
+                self.c.cap_pct=cap
+                self.tick(l=.202159,r=.109555,path=self.c6_path,
+                          kind="BEND",curvature=1.0)
+                self.assertAlmostEqual(self.c.turn_feedforward,
+                                       self.c.path_steer_rad)
+
+    def test_c6_preview_requires_real_compatible_geometry_and_clearance(self):
+        self.c6_preview_setup()
+        now=self.now
+        maximum=self.c.p.vehicle.max_steering_rad
+        raw_l=RangeSample(now,RangeStatus.OK,.202159)
+        raw_r=RangeSample(now,RangeStatus.OK,.109555)
+        def preview(path,kind="BEND",left=raw_l,right=raw_r,
+                    front=.816,d=0,age=0.):
+            self.c.cue_direction=d
+            track=with_image_cue(TrackState(now-age,True,centerline=path,
+                                           confidence=.8),ImageCue(d,False),kind)
+            return self.c._c6_preview_steer(track,.12,now,left,right,
+                                            front,.20,maximum)
+        self.assertGreater(preview(self.c6_path),.20)
+        for result in (preview(self.c6_path,kind="STRAIGHT"),
+                       preview(self.c6_path,kind="OPENING"),
+                       preview(self.c6_path,d=-1),
+                       preview(self.c6_path,age=.20),
+                       preview(self.c6_path,left=RangeSample(now,RangeStatus.OK,.10)),
+                       preview(self.c6_path,right=RangeSample(now,RangeStatus.OK,.05)),
+                       preview(self.c6_path,front=.22),
+                       preview(tuple((x,.14) for x,y in self.c6_path)),
+                       preview(tuple((x,-y) for x,y in self.c6_path))):
+            self.assertAlmostEqual(result,.12)
+
+    def test_c6_preview_preserves_hard_stop_and_path_loss(self):
+        for l,r,f,path in ((.202159,.109555,.10,None),
+                           (.025,.109555,.9,None),
+                           (.202159,.109555,.9,((.4,.03),(.5,.08)))):
+            with self.subTest(l=l,r=r,f=f,path=path):
+                self.c6_preview_setup()
+                out=self.tick(l=l,r=r,f=f,path=path or self.c6_path,
+                              kind="BEND",curvature=1.0)
+                self.assertEqual(out.motor_pwm,0.)
+                self.assertEqual(self.c.corner,6)
+
+    def test_c6_single_direction_lattice_keeps_both_curvature_knots_left(self):
+        from racing.field.s_curve import SPlanner
+        self.c6_preview_setup()
+        planner=SPlanner(self.c.p.vehicle.wheelbase_m,
+                         self.c.p.vehicle.max_steering_rad,self.c.tune.lookahead_m)
+        plan=planner.plan(self.c6_path,0.,1,left=.20,right=.11,
+                          preview=True,allowed_sign=1,turn_only=True)
+        self.assertIsNotNone(plan)
+        self.assertGreaterEqual(plan.near_curvature,0.)
+        self.assertGreaterEqual(plan.far_curvature,0.)
+        self.assertGreater(plan.steering,.20)
+
     def test_s_integrated_far_entry_can_take_over_safe_alignment(self):
         self.far_entry_setup()
         self.c.corner=4
