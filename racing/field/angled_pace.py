@@ -677,6 +677,8 @@ class PacedSupervisor(AngledSupervisor):
         candidate=self._side_spike_candidate(sensors,now_s,recent)
         prior_steer=self.inner._steer
         prior_turn=self.inner._turn_dir
+        prior_exit_kind=self.inner._exit_kind
+        prior_exit_samples={name:self._last_ok[name] for name in ("left","right")} if (isinstance(p,FastPacePlan) and p.exit_flow_enabled and prior_turn and prior_exit_kind=="pair") else {}
         try:
             base=super().step(sensors,track,now_s)
         except SupervisorStop as exc:
@@ -713,11 +715,18 @@ class PacedSupervisor(AngledSupervisor):
                 return self._recheck_output(now_s,"side_recovery_low_duty",
                     base.steering_rad,min(25.,base.motor_pwm*100.))
             b=self.inner.debug
-            if (p.exit_flow_enabled and prior_turn and not b.turn_dir
+            if (p.exit_flow_enabled and prior_turn and prior_exit_kind=="pair" and not b.turn_dir
                     and b.mode=="ANGLED_PAIR" and base.motor_pwm>0
                     and not b.near_wall and not b.opening_side):
                 self._clear_exit_flow()
                 self._exit_flow_until=now_s+.65
+                # First exit tick can already compare to the previous paired
+                # observation; a retained sample never creates a new slope.
+                for name,old in prior_exit_samples.items():
+                    sample=getattr(sensors,name)
+                    if (old is not None and .105<old.distance_m<=.27
+                            and 0<=sample.captured_at_s-old.captured_at_s<=.15):
+                        self._exit_flow_samples[name]=(old.captured_at_s,old.distance_m,0.)
             target,reason,held=self._fast_target(base,sensors,now_s)
             requested=target
             base_pct=base.motor_pwm*100.
