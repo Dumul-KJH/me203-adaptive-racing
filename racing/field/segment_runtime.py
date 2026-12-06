@@ -1,6 +1,6 @@
 """Integrated, non-actuating entry -> local registration -> raceline proposal.
 
-The traffic-light stage must supply green and the external gate state.
+The traffic-light stage supplies green; exam gate closes after passage.
 No controller is allowed to send its proposal to GPIO here. Initial entry
 uses the existing low-speed angled controller/supervisor; the raceline
 candidate is independently checked against actual sensor evidence.
@@ -160,16 +160,16 @@ class EntryRacelineShadow:
         self.speed_nominal=0.
         self.terminal=None
 
-    def step(self,sensors,now,green=False,gate_open=False,gate_closed=False,
+    def step(self,sensors,now,green=False,
              previous_duty=0.,previous_wheel=0.):
         begin=time.perf_counter()
         try:
-            return self._step(sensors,now,green,gate_open,gate_closed,
+            return self._step(sensors,now,green,
                               previous_duty,previous_wheel)
         finally:
             self.compute_ms.append((time.perf_counter()-begin)*1000.)
 
-    def _step(self,sensors,now,green,gate_open,gate_closed,previous_duty,previous_wheel):
+    def _step(self,sensors,now,green,previous_duty,previous_wheel):
         def stopped(reason):
             self.terminal=reason
             return ShadowStep("STOP",reason,STOP_REQUEST,STOP_REQUEST)
@@ -183,7 +183,7 @@ class EntryRacelineShadow:
         if not math.isfinite(now) or (old is not None and not 0<now-old<=.15):
             return stopped("clock_or_loop_gap")
         self.clock=now
-        state=self.entry.feed(sensors,now,green,gate_open)
+        state=self.entry.feed(sensors,now,green)
         if state.state=="FAILED":
             return stopped(state.reason)
         if state.state=="WAIT_GREEN":
@@ -197,7 +197,7 @@ class EntryRacelineShadow:
             if self.baseline.debug.turn_dir and not state.anchor_candidate:
                 return stopped("unexpected_entry_turn")
             # Entry uses the existing supervisor, never a raceline override.
-            if state.anchor_candidate and gate_closed:
+            if state.anchor_candidate:
                 stamps=tuple(getattr(sensors,n).captured_at_s for n in NAMES)
                 if self.last_registration is None or all(a>b for a,b in zip(stamps,self.last_registration)):
                     self.last_registration=stamps
@@ -209,7 +209,7 @@ class EntryRacelineShadow:
                         pf.p=states[pf.rng.choice(len(states),size=pf.n,p=w)].copy()
                         pf.p[:,3]=pf.rng.uniform(.70,1.30,pf.n)
                         pf.w.fill(1/pf.n)
-                        if self.entry.accept_registration(True,gate_closed):
+                        if self.entry.accept_registration(True):
                             self.filter=pf
                             self.last=dict(zip(NAMES,stamps))
                             self.accepted_echo=dict(zip(range(3),stamps))
@@ -221,8 +221,6 @@ class EntryRacelineShadow:
                 return ShadowStep("SYNC_CANDIDATE","waiting_for_consistent_pose",base,base)
             self.registration_count=0
             return ShadowStep(state.state,state.reason,base,base)
-        if not gate_closed:
-            return stopped("closed_map_confirmation_lost")
         dt=now-old
         target=speed(previous_duty)
         v0=self.speed_nominal
