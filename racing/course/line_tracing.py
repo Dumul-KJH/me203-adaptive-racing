@@ -2,8 +2,8 @@
 """
 ME203 Term Project - (1) Line tracing + (2) Traffic light
 Detect the white line with the camera and steer from lateral error e_y and heading error e_psi.
-    steer = K_Y * e_y + K_PSI * e_psi (+ K_D * de_y/dt, default 0)
-(Look-ahead point idea from EE585 Ch2_3 kinematic control; the e_psi term acts as the D term)
+    Small errors are tolerated. As lateral error grows, opposing heading
+    correction gives way to steering back toward the tape.
 
 Run (Raspberry Pi, with ~/venvs/mecha activated):
     python3 line_tracing.py --dry            # camera + vision only, motors off (calibration, prints values)
@@ -48,10 +48,14 @@ STEER_RANGE = 45                 # servo deflection from centre at steer = +/-1
 STEER_DIR = +1                   # [CALIB] set to -1 if the car steers the wrong way
 SERVO_DEADBAND = 0.5             # ignore smaller angle changes (reduces servo jitter)
 
-# ---- Control gains ----
-K_Y = 0.8                        # [CALIB] lateral error gain (0.6 -> 0.8: under-steered in curve, 11/24)
-K_PSI = 2.5                      # [CALIB] heading error gain (error in rad) (0.8 -> 1.5 -> 2.5, 11/24: still under-steered)
-K_D = 0.0                        # [CALIB] add ~0.05-0.2 only if oscillation remains
+# ---- Follow controller tuning ----
+K_Y = 1.05                      # Initial lateral gain for the downward camera
+K_PSI = 2.5                     # Heading gain per radian outside the deadband
+K_D = 0.0                       # Optional derivative gain
+FOLLOW_LATERAL_DEADBAND = 0.05   # Normalized error, about 1.5 mm with this camera
+FOLLOW_HEADING_DEADBAND_DEG = 3.0
+FOLLOW_RECOVERY_OFFSET = 0.15    # Fully prioritize lateral recovery at about 4.5 mm
+FOLLOW_OPPOSING_HEADING_RATIO = 0.35
 
 # ---- Speed (motor PWM duty %) ----
 SPEED_STRAIGHT = 34              # [CALIB] at zero steering
@@ -374,6 +378,10 @@ class TapeAlignment:
 # 3. Controller
 # =====================================================================
 
+def remove_deadband(value, threshold):
+    return math.copysign(max(0.0, abs(value) - threshold), value)
+
+
 class LineController:
     def __init__(self):
         self.reset()
@@ -385,8 +393,15 @@ class LineController:
     def update(self, e_y, e_psi, dt):
         d = 0.0 if self.prev_e_y is None or dt <= 0 else (e_y - self.prev_e_y) / dt
         self.prev_e_y = e_y
-        steer = K_Y * e_y + K_PSI * e_psi + K_D * d
-        target = np.clip(steer, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT)
+        lateral = K_Y * remove_deadband(e_y, FOLLOW_LATERAL_DEADBAND)
+        heading = K_PSI * remove_deadband(e_psi, math.radians(FOLLOW_HEADING_DEADBAND_DEG))
+        if lateral * heading < 0:
+            # Blend into lateral recovery instead of letting heading steer away from the tape.
+            blend = min(1.0, (abs(e_y) - FOLLOW_LATERAL_DEADBAND)
+                        / (FOLLOW_RECOVERY_OFFSET - FOLLOW_LATERAL_DEADBAND))
+            capped_heading = min(abs(heading), FOLLOW_OPPOSING_HEADING_RATIO * abs(lateral))
+            heading = math.copysign((1.0 - blend) * abs(heading) + blend * capped_heading, heading)
+        target = np.clip(lateral + heading + K_D * d, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT)
         step_limit = FOLLOW_STEER_RATE * min(max(dt, 0.0), 0.05)
         self.prev_steer += float(np.clip(target - self.prev_steer, -step_limit, step_limit))
         return self.prev_steer
