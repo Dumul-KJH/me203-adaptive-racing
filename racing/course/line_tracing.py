@@ -128,10 +128,12 @@ ALIGN_REVERSE_MAX_S = 0.35
 ALIGN_INITIAL_REVERSE_S = 0.50   # Longer straight initial retreat so the car clears red onto the tape.
 ALIGN_INITIAL_PULLBACK_S = 0.08  # Leave ~1.5 cm more margin before the red light after the first retreat.
 ALIGN_STOP_ROW_MAX = 0.28        # Stop forward return as soon as red re-enters the upper frame.
-ALIGN_RED_FRAC = 0.015           # Early red threshold during alignment return to limit coast overshoot.
-ALIGN_MAX_TRIES = 3
+ALIGN_RED_FRAC = 0.004           # Early red threshold during alignment return to stop ~0.5 cm earlier.
+ALIGN_MAX_TRIES = 4
 ALIGN_REVERSE_PWM = 28
-ALIGN_FORWARD_PWM = 28
+ALIGN_FORWARD_PWM = 27
+ALIGN_LATERAL_FULL_DEG = 4.0     # Allow full lateral centering once heading is within 4 deg.
+ALIGN_LATERAL_ZERO_DEG = 7.0     # Suppress opposing lateral offset above 7 deg so heading straightens first.
 ALIGN_MIN_EDGE_SPAN = 0.35       # Require this span to estimate the tape at the body centre.
 ALIGN_MIN_SHORT_EDGE_SPAN = 0.20 # Recognize short lower edges without estimating body-centre offset.
 ALIGN_MAX_EDGE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolution
@@ -598,8 +600,8 @@ class TapeAlignment:
     @staticmethod
     def _opposing_lateral_weight(heading_rad):
         heading_deg = abs(math.degrees(heading_rad))
-        half = ALIGN_HEADING_DEG / 2
-        return max(0.0, min(1.0, (ALIGN_HEADING_DEG - heading_deg) / half))
+        span = ALIGN_LATERAL_ZERO_DEG - ALIGN_LATERAL_FULL_DEG
+        return max(0.0, min(1.0, (ALIGN_LATERAL_ZERO_DEG - heading_deg) / span))
 
     @classmethod
     def correction_steer(cls, edge):

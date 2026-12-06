@@ -355,6 +355,11 @@ class DownwardLineTracingTest(unittest.TestCase):
             lateral_only = line_tracing.AlignmentEdge(0.0, (60, 0), (60, 119), 1.5 * sign)
             self.assertGreater(sign * line_tracing.TapeAlignment.correction_steer(lateral_only), 0.0)
             self.assertLess(sign * line_tracing.TapeAlignment.reverse_correction_steer(lateral_only), 0.0)
+        # Once heading is already within +/-5 deg (e.g. -4.3 deg, +3.4 cm from run 20261206_233247),
+        # lateral centering must pull the car right instead of being suppressed by opposing heading.
+        nearly_straight_left = line_tracing.AlignmentEdge(math.radians(-4.3), (60, 0), (68, 119), 3.4)
+        self.assertGreater(line_tracing.TapeAlignment.correction_steer(nearly_straight_left), 0.20)
+        self.assertLess(line_tracing.TapeAlignment.reverse_correction_steer(nearly_straight_left), -0.15)
 
     def test_center_forward_stops_at_red_without_aborting_when_tape_ends(self):
         alignment = line_tracing.TapeAlignment()
