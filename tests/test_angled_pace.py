@@ -2,8 +2,8 @@
 import unittest
 from dataclasses import replace
 
-from racing.field.angled_race import AngledController, AngledSupervisorParams
-from racing.field.angled_pace import PacePlan, PacedSupervisor, corrected_copy
+from racing.field.angled_race import AngledCalibration, AngledController, AngledSupervisorParams
+from racing.field.angled_pace import FastPacePlan, PacePlan, PacedSupervisor, corrected_copy
 from racing.field.supervisor import SupervisorStop
 from racing.fusion.params import FusionParams
 from racing.interfaces import RangeSample, RangeStatus, SensorData, TrackState
@@ -104,6 +104,113 @@ class TestAngledPace(unittest.TestCase):
             PacePlan(straight_pct=101)
         with self.assertRaises(ValueError):
             PacePlan(straight_pct=30,corner_pct=40)
+
+
+class TestFastPace(unittest.TestCase):
+    def setUp(self):
+        self.pace=FastPacePlan(straight_pct=80,corner_pct=40)
+        self.p=FusionParams()
+        self.p.vehicle=replace(self.p.vehicle,max_steering_rad=.3844)
+        v,stop,credit=self.pace.budget(30)
+        self.p.speed=replace(self.p.speed,front_stop_m=stop)
+        self.inner=AngledController(self.p,calibration=AngledCalibration(
+            general_arc_relax_fraction=self.pace.arc_relax_fraction))
+        self.sup=PacedSupervisor(self.inner,AngledSupervisorParams(
+            front_stop_m=stop,v_max_mps=v,front_reliable_range_m=1.,
+            side_contact_m=.030,front_age_credit_s=credit),self.pace)
+
+    def step(self,at,**kw):
+        return self.sup.step(state(at,**kw),TrackState(at),at)
+
+    def accelerate(self):
+        for i in range(6):
+            cmd=self.step(10+i*.0962)
+        self.assertAlmostEqual(cmd.motor_pwm,.80)
+        return 10+5*.0962
+
+    def test_two_distinct_confirmations_then_faster_ramp(self):
+        s=state(10.)
+        self.assertAlmostEqual(self.sup.step(s,TrackState(10.),10.).motor_pwm,.30)
+        self.assertAlmostEqual(self.sup.step(s,TrackState(10.03),10.03).motor_pwm,.30)
+        cmd=self.step(10.0962)
+        self.assertGreater(cmd.motor_pwm,.39)
+        self.assertLessEqual(cmd.motor_pwm,.45)
+        self.assertEqual(self.sup.debug.pace_reason,"straight_boost")
+
+    def test_reaches_cap(self):
+        self.accelerate()
+
+    def test_single_timeout_maintains_but_does_not_raise_active_pace(self):
+        self.step(10.)
+        before=self.step(10.0962)
+        after=self.step(10.1924,front=None)
+        self.assertAlmostEqual(after.motor_pwm,before.motor_pwm)
+        self.assertTrue(self.sup.debug.pace_front_hold)
+        self.assertEqual(self.sup.debug.pace_straight_count,2)
+
+    def test_two_timeouts_remove_boost_and_keep_real_bound(self):
+        t=self.accelerate()
+        original=self.sup._bound
+        self.step(t+.0962,front=None)
+        cmd=self.step(t+.1924,front=None)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertEqual(self.sup._bound,original)
+        self.assertEqual(self.sup.debug.pace_straight_count,0)
+
+    def test_timeout_never_starts_boost(self):
+        self.step(10.)
+        cmd=self.step(10.0962,front=None)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+
+    def test_close_front_stop_preserved(self):
+        t=self.accelerate()
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.0962,front=.08)
+
+    def test_side_opening_immediately_cuts_straight_boost(self):
+        t=self.accelerate()
+        cmd=self.step(t+.0962,left=.70,right=.15)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertEqual(self.sup.debug.pace_straight_count,0)
+        self.assertAlmostEqual(self.sup.sp.v_max_mps,self.pace.budget(80)[0])
+
+    def test_corner_pace_scales_with_outer_clearance(self):
+        self.step(10.,left=.70,right=.12)
+        cmd=self.step(10.0962,left=.70,right=.12)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertGreater(cmd.motor_pwm,.30)
+        self.assertLess(cmd.motor_pwm,.40)
+        cmd=self.step(10.1924,left=.70,right=.18)
+        self.assertAlmostEqual(cmd.motor_pwm,.40)
+        cmd=self.step(10.2886,left=.70,right=.065)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+
+    def test_ordinary_corner_relaxation_only_with_clear_front_and_outer(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.12)
+        for i in range(1,6):
+            cmd=self.step(10.0962+i*.0962,left=.70,right=.26)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertGreater(cmd.steering_rad,.80*.3844)
+        self.assertLess(cmd.steering_rad,.92*.3844)
+        cmd=self.step(10.6734,left=.70,right=.12)
+        self.assertGreaterEqual(cmd.steering_rad,.92*.3844-1e-8)
+
+    def test_front_distance_hysteresis_does_not_start_at_hold_threshold(self):
+        for i in range(4):
+            cmd=self.step(10+i*.0962,front=.67)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.sup.reset()
+        t=self.accelerate()
+        self.assertAlmostEqual(self.step(t+.0962,front=.67).motor_pwm,.80)
+
+    def test_fast_plan_limits(self):
+        with self.assertRaises(ValueError):
+            FastPacePlan(accel_pct_s=200.)
+        with self.assertRaises(ValueError):
+            FastPacePlan(straight_confirm=1)
+        with self.assertRaises(ValueError):
+            FastPacePlan(arc_relax_fraction=.2)
 
 
 if __name__=="__main__":
