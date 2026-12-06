@@ -102,6 +102,26 @@ class DownwardLineTracingTest(unittest.TestCase):
             path = line_tracing.VisibleTapePath(0, forward, right, None, 0, np.array([]))
             self.assertAlmostEqual(controller.wheel_angle(path), math.atan(controller.wheelbase_m / radius))
 
+    def test_corner_exit_eases_only_the_previous_turn_after_preview_opens(self):
+        def path(offset, preview, curvature):
+            return line_tracing.VisibleTapePath(offset, preview, 0, curvature, 0, np.empty(0))
+
+        for direction in (-1, 1):
+            with self.subTest(direction=direction):
+                assist = line_tracing.CurveExitAssist()
+                corner, exit_angle = [direction * math.radians(angle) for angle in (20, 8)]
+                straight = path(0, 0.046, 0.0)
+                self.assertEqual(assist.trim(0.00, straight, exit_angle, False), 0)
+                self.assertEqual(assist.trim(0.03, path(0, 0.024, None), corner, False), 0)
+                self.assertEqual(assist.trim(0.06, path(0, 0.035, 4 * direction), corner, False), 0)
+                self.assertEqual(assist.trim(0.09, path(0.003 * direction, 0.043, 0), exit_angle, False), 0)
+                self.assertEqual(assist.trim(0.12, straight, -exit_angle, False), 0)
+                opening = path(-0.001 * direction, 0.046, -2 * direction)
+                self.assertEqual(assist.trim(0.15, opening, exit_angle, False), 0)
+                self.assertGreater(assist.trim(0.18, opening, exit_angle, False), 0)
+                self.assertEqual(assist.trim(0.27, straight, exit_angle, True), 0)
+                self.assertEqual(assist.trim(0.30, straight, exit_angle, False), 0)
+
     def test_tighter_left_calibration_limits_commands_to_measured_points(self):
         baseline = line_tracing.CurveSteering(0.18, 0.219)
         # Synthetic measurement, not a setting for the actual car.

@@ -87,6 +87,10 @@ FOLLOW_CONFIRM_FRAMES = 2
 FOLLOW_STEER_LIMIT = 0.8
 FOLLOW_STEER_RATE = 4.0          # Maximum normalized steering change per second
 CURVE_MIN_SPAN_ROWS = PROC_H // 3
+CURVE_EXIT_WINDOW_S = 0.25       # Apply only briefly after a visible bend.
+CURVE_EXIT_MAX_TRIM = 0.15       # Initial reduction of residual steering into that bend.
+CURVE_EXIT_ARM_WHEEL_DEG = 12.0   # Ignore small steering corrections on straight tape.
+CURVE_EXIT_RELEASE_RATIO = 0.8   # Leave the bend alone until the wheel request has dropped.
 # Measured rear-axle circle radii at steer -0.8 / +0.8 (see fusion/params.py).
 LEFT_TEST_RADIUS_M, RIGHT_TEST_RADIUS_M = 1.095 / 2, 0.930 / 2
 
@@ -103,6 +107,7 @@ CAMERA_HEIGHT_MM = 59.0          # Floor to lens centre, measured vertically
 LENS_AHEAD_OF_BODY_MM = 24.0      # Body front to lens centre, measured forward
 CAMERA_HFOV_DEG = 53.5           # Nominal Raspberry Pi Camera Rev 1.3 field of view
 CAMERA_VFOV_DEG = 41.4           # Nominal Raspberry Pi Camera Rev 1.3 field of view
+CAMERA_HALF_GROUND_DEPTH_MM = CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_VFOV_DEG / 2))
 # Approximate the camera as vertical, with the bottom of the image toward the car.
 FRAME_US = 33333                 # lock frame time (30 fps) so auto exposure cannot slow the loop in dark spots
 
@@ -157,8 +162,7 @@ def detect_light(small):
 
 def front_reference_row(height):
     """Return the image row of the vehicle front, possibly just outside the frame."""
-    half_ground_depth = CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_VFOV_DEG / 2))
-    return (height - 1) / 2 + (height / 2) * LENS_AHEAD_OF_BODY_MM / half_ground_depth
+    return (height - 1) / 2 + (height / 2) * LENS_AHEAD_OF_BODY_MM / CAMERA_HALF_GROUND_DEPTH_MM
 
 
 def clipped_tape_side(smooth, saturation, excluded, rows, xs, widths, a, b):
@@ -304,7 +308,7 @@ def fit_visible_path(line, width=PROC_W, height=PROC_H):
 
     camera_height_m = CAMERA_HEIGHT_MM / 1000
     x_scale = 2 * camera_height_m * math.tan(math.radians(CAMERA_HFOV_DEG / 2)) / width
-    y_scale = 2 * camera_height_m * math.tan(math.radians(CAMERA_VFOV_DEG / 2)) / height
+    y_scale = 2 * CAMERA_HALF_GROUND_DEPTH_MM / 1000 / height
     forward = ((height - 1) / 2 - rows) * y_scale
     center_column = (width - 1) / 2 + CAM_X_OFFSET * width / 2
     right = (xs - center_column) * x_scale
@@ -633,6 +637,55 @@ class CurveSteering:
         return float(np.interp(steer, commands, angles))
 
 
+class CurveExitAssist:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.bend_at = None
+        self.direction = 0
+        self.peak_wheel = 0.0
+        self.exit_streak = 0
+
+    def trim(self, now, path, wheel_angle, clipped):
+        """Ease the old steering direction as the path opens out and the request falls."""
+        if clipped:
+            self.reset()
+            return 0.0
+        if self.bend_at is None or now - self.bend_at > CURVE_EXIT_WINDOW_S:
+            self.reset()
+
+        open_preview_m = (LENS_AHEAD_OF_BODY_MM + CAMERA_HALF_GROUND_DEPTH_MM / 2) / 1000
+        bend_threshold = math.radians(FOLLOW_HEADING_DEADBAND_DEG) / (2 * CAMERA_HALF_GROUND_DEPTH_MM / 1000)
+        open_preview = path.preview_forward_m >= open_preview_m
+        curvature = path.curvature_inv_m
+        direction = math.copysign(1, wheel_angle)
+        still_turning = curvature is not None and curvature * direction >= bend_threshold
+        if abs(wheel_angle) >= math.radians(CURVE_EXIT_ARM_WHEEL_DEG) and (not open_preview or still_turning):
+            if direction != self.direction:
+                self.peak_wheel = 0.0
+            self.peak_wheel = max(self.peak_wheel, abs(wheel_angle))
+            self.bend_at, self.direction, self.exit_streak = now, direction, 0
+            return 0.0
+
+        depth_m = CAMERA_HEIGHT_MM / 1000 * math.tan(math.radians(CAMERA_HFOV_DEG / 2))
+        offset = path.front_offset_m * direction
+        straight_threshold = bend_threshold / 2
+        if (self.bend_at is None or not open_preview or curvature is None or wheel_angle * self.direction <= 0
+                or curvature * direction >= straight_threshold
+                or abs(wheel_angle) > CURVE_EXIT_RELEASE_RATIO * self.peak_wheel
+                or not -FOLLOW_RECOVERY_OFFSET * depth_m <= offset <= FOLLOW_LATERAL_DEADBAND * depth_m):
+            self.exit_streak = 0
+            return 0.0
+
+        self.exit_streak += 1
+        if self.exit_streak < FOLLOW_CONFIRM_FRAMES:
+            return 0.0
+        straight_weight = 1.0 - max(0.0, curvature * direction) / straight_threshold
+        time_weight = min(1.0, 2.0 * (1.0 - (now - self.bend_at) / CURVE_EXIT_WINDOW_S))
+        return CURVE_EXIT_MAX_TRIM * straight_weight * time_weight
+
+
 def speed_for(steer):
     return SPEED_STRAIGHT - (SPEED_STRAIGHT - SPEED_CURVE) * min(abs(steer), 1.0)
 
@@ -887,11 +940,12 @@ def main():
                   "left_cm", "right_cm", "align_state", "align_tries", "align_reason", "camera_orientation",
                   "path_curvature_inv_m", "path_front_offset_mm", "target_ahead_of_front_mm", "target_right_mm",
                   "requested_wheel_deg", "estimated_command_wheel_deg", "steering_limited",
-                  "recovery_attempted", "recovery_reason"])
+                  "recovery_attempted", "recovery_reason", "curve_exit_trim_deg"])
 
     src = ImageFolder(args.images) if offline else PiCam()
     car = Car(dry)
     ctrl = LineController()
+    curve_exit = CurveExitAssist()
 
     state = "FOLLOW"
     red_cnt = green_cnt = 0
@@ -952,6 +1006,7 @@ def main():
             path = None
             requested_wheel = None
             steering_limited = None
+            exit_trim_deg = None
             if state == "FOLLOW" and pose is not None and red_cnt < LIGHT_CONFIRM:
                 pre_stop_pose = (now, pose)
 
@@ -1016,14 +1071,22 @@ def main():
                 if line_streak >= FOLLOW_CONFIRM_FRAMES and curve_steering is not None:
                     requested_wheel = curve_steering.wheel_angle(path)
                     target_steer, steering_limited = curve_steering.steer_for_angle(requested_wheel)
+                    trim = curve_exit.trim(now, path, requested_wheel, bool(line["edge"]))
+                    speed_cap = SPEED_STRAIGHT
+                    exit_trim_deg = 0.0
+                    if trim and not steering_limited:
+                        speed_cap = speed_for(target_steer)
+                        exit_trim_deg = math.degrees(abs(requested_wheel) * trim)
+                        target_steer, _ = curve_steering.steer_for_angle(requested_wheel * (1 - trim))
                     steer = ctrl.follow_target(target_steer, dt)
                     tight_turn = abs(path.curve_turn_rad) > math.radians(FOLLOW_HEADING_DEADBAND_DEG)
-                    speed = SPEED_CURVE if line["edge"] or tight_turn or steering_limited else speed_for(steer)
+                    speed = SPEED_CURVE if line["edge"] or tight_turn or steering_limited else min(speed_cap, speed_for(steer))
                 elif line_streak >= FOLLOW_CONFIRM_FRAMES and not args.curve_follow:
                     steer = ctrl.update(line["e_y"], line["e_psi"], dt)
                     speed = SPEED_CURVE if line["edge"] else speed_for(steer)
                 else:
                     ctrl.reset()
+                    curve_exit.reset()
                     steer, speed = 0.0, 0.0
                 if recovery is not None and not recovery.attempted:
                     if speed > 0 and not line["edge"]:
@@ -1082,7 +1145,8 @@ def main():
                           if requested_wheel is not None else "",
                           int(steering_limited) if steering_limited is not None else "",
                           int(recovery.attempted) if recovery is not None else "",
-                          recovery.reason if recovery is not None else ""])
+                          recovery.reason if recovery is not None else "",
+                          f"{exit_trim_deg:.2f}" if exit_trim_deg is not None else ""])
             if dry and frame_i % 5 == 0:
                 ey = f"{line['e_y']:+.2f}" if line["found"] else "  -  "
                 mm = f"{line['lateral_mm']:+.1f}mm" if line["found"] else "--"
