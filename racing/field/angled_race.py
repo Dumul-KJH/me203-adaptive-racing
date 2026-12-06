@@ -72,6 +72,7 @@ class AngledCalibration:
     general_arc_relax_fraction: float = 0.
     # V6 opt-in: bounded steering preparation, not a new turn latch.
     early_turn_enabled: bool = False
+    early_turn_v2_enabled: bool = False
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -164,6 +165,9 @@ class AngledController:
         self._lead_until=-math.inf
         self._lead_active=0
         self._lead_source=""
+        self._lead_wide_dir=0
+        self._lead_wide_at=-math.inf
+        self._lead_wide_armed=False
 
     def _reset_turn(self):
         self._turn_dir = 0
@@ -266,6 +270,50 @@ class AngledController:
             return ControlCommand(0.,self._steer)
         return self._stop("ANGLED_TURN_EVIDENCE_LOST")
 
+    def _opening_lead(self,sensors,now,l,r):
+        """V8: one fresh opening AND independently closing outer range,
+        after a stable paired corridor. No new turn latch on a lone echo.
+        """
+        c=self.c
+        if not c.early_turn_v2_enabled:
+            return 0,0.
+        if now-self._lead_center_at>.45:
+            self._lead_wide_dir=0
+            self._lead_wide_armed=False
+            return 0,0.
+        for direction,inside,outside,outer,ref in (
+                (1,"left","right",r,c.right_ref_m),
+                (-1,"right","left",l,c.left_ref_m)):
+            a,b=getattr(sensors,inside),getattr(sensors,outside)
+            pa,pb=self._lead_previous[inside],self._lead_previous[outside]
+            wide=(0<=now-a.captured_at_s<=c.max_age_s
+                  and (a.status==RangeStatus.TIMEOUT or
+                       (a.status==RangeStatus.OK and c.wall_max_m<a.distance_m<=c.range_m)))
+            if not (wide and outer is not None and .10<outer<=.18
+                    and b.fresh(now,c.max_age_s)):
+                continue
+            ir=c.left_ref_m if direction==1 else c.right_ref_m
+            if (pa is not None and pa.status==RangeStatus.OK
+                    and abs(pa.distance_m-ir)<=.045
+                    and .04<=a.captured_at_s-pa.captured_at_s<=.15
+                    and a.captured_at_s>self._lead_wide_at):
+                self._lead_wide_dir=direction
+                self._lead_wide_at=a.captured_at_s
+                self._lead_wide_armed=False
+            if self._lead_wide_dir!=direction or not 0<=now-self._lead_wide_at<=.19:
+                continue
+            if (pb is not None and pb.status==RangeStatus.OK
+                    and abs(pb.distance_m-ref)<=.045
+                    and .04<=b.captured_at_s-pb.captured_at_s<=.15
+                    and b.captured_at_s>=self._lead_wide_at-.10
+                    and pb.distance_m-outer>=.018 and outer<=ref-.015):
+                self._lead_wide_armed=True
+            if self._lead_wide_armed and outer<=ref-.015:
+                self._lead_active=direction
+                self._lead_source="opening_outer_trend"
+                return direction,.70
+        return 0,0.
+
     def _early_turn(self,sensors,now,l,r,front):
         """V6: distinguish coherent corner approach from a lone missing echo.
         Only prepare after a recent stable two-wall corridor. A preview is
@@ -297,6 +345,8 @@ class AngledController:
             self._lead_center_count=0
             self._lead_center_at=-math.inf
             self._lead_center_stamps=None
+            self._lead_wide_dir=0
+            self._lead_wide_armed=False
             return 0,0.
         pair=(l is not None and r is not None and l>.10 and r>.10
               and abs(sensors.left.captured_at_s-sensors.right.captured_at_s)<=.10)
@@ -304,6 +354,8 @@ class AngledController:
             stamps=(sensors.left.captured_at_s,sensors.right.captured_at_s)
             centered=(abs(l-c.left_ref_m)<=.025 and abs(r-c.right_ref_m)<=.025)
             if centered:
+                self._lead_wide_dir=0
+                self._lead_wide_armed=False
                 if self._lead_center_stamps is None or all(
                         a>b for a,b in zip(stamps,self._lead_center_stamps)):
                     self._lead_center_count+=1
@@ -368,7 +420,7 @@ class AngledController:
                 return self._lead_dir,.80
         self._lead_dir=0
         self._lead_until=-math.inf
-        return 0,0.
+        return self._opening_lead(sensors,now,l,r)
 
     def step(self, sensors, track, now_s):
         c, t = self.c, self.t
@@ -790,7 +842,8 @@ def run_once(data,tuning,battery,seconds,dry,label,pace=None):
         from racing.field.angled_pace import PacedSupervisor, FastPacePlan
         if isinstance(pace,FastPacePlan):
             calibration = replace(calibration,general_arc_relax_fraction=pace.arc_relax_fraction,
-                                  early_turn_enabled=bool(pace.early_turn_enabled))
+                                  early_turn_enabled=bool(pace.early_turn_enabled),
+                                  early_turn_v2_enabled=bool(pace.early_turn_v2_enabled))
         hwparams = replace(hwparams,max_duty=pace.straight_pct)
         supervisor_class = PacedSupervisor
     else:
