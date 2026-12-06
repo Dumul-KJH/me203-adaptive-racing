@@ -1,0 +1,149 @@
+"""One-shot entry, independent safety and local synchronization tests."""
+import unittest
+from types import SimpleNamespace
+
+from racing.interfaces import ControlCommand, RangeSample, RangeStatus, SensorData
+from racing.field.segment_entry import EntrySync
+from racing.field.segment_entry_probe import probe
+from racing.field.hardware import open_fake
+
+try:
+    import numpy as np
+    import scipy
+except ImportError:
+    np=None
+
+if np is not None:
+    from racing.field.segment_runtime import ProposalSafety, straight_prior, EntryRacelineShadow
+    from racing.simulation.segment_closed_loop import LocalMap, Reference
+    from racing.simulation.measured_track import Dimensions
+    from racing.simulation.segment_raceline import generate
+    from racing.field.angled_race import AngledSupervisorParams
+    from racing.fusion.params import FusionParams
+
+
+def echo(t,l=.16,r=.17,f=.75):
+    def sample(v):
+        return RangeSample(t,RangeStatus.OK,v) if v is not None else RangeSample(t,RangeStatus.TIMEOUT)
+    return SensorData(sample(l),sample(f),sample(r))
+
+
+class EntryTests(unittest.TestCase):
+    def release(self):
+        e=EntrySync()
+        e.feed(echo(1.),1.)
+        self.assertEqual(e.feed(echo(1.1),1.1,green=True,gate_open=True).state,"ENTRY_PAIR")
+        return e
+
+    def test_full_sequence_requires_closed_map(self):
+        e=self.release()
+        self.assertEqual(e.feed(echo(1.2,l=None),1.2).state,"ENTRY_PAIR")
+        self.assertEqual(e.feed(echo(1.3,l=.65),1.3).state,"ENTRY_OPEN")
+        for t in (1.4,1.5):
+            self.assertEqual(e.feed(echo(t),t).state,"ENTRY_OPEN")
+        self.assertTrue(e.feed(echo(1.6),1.6).anchor_candidate)
+        self.assertFalse(e.accept_registration(True))
+        self.assertFalse(e.accept_registration(False,True))
+        self.assertTrue(e.accept_registration(True,True))
+        self.assertEqual(e.feed(echo(1.7,l=None),1.7).state,"TRACKING")
+        self.assertFalse(e.accept_registration(True,True))
+
+    def test_gate_release_and_waiting(self):
+        e=EntrySync()
+        e.feed(echo(1.),1.)
+        self.assertEqual(e.feed(echo(1.1),1.1,green=True,gate_open=False).reason,"gate_not_confirmed_open")
+        e=EntrySync()
+        self.assertEqual(e.feed(echo(1.),1.,green=True,gate_open=True).reason,"initial_pair_unconfirmed")
+
+    def test_repeated_samples_do_not_count(self):
+        e=self.release()
+        a=echo(1.2,l=None)
+        for t in (1.2,1.23,1.26,1.29):
+            self.assertEqual(e.feed(a,t).state,"ENTRY_PAIR")
+        self.assertEqual(e.feed(echo(1.3,l=None),1.3).state,"ENTRY_OPEN")
+
+    def test_right_wall_loss_breaks_confirmation(self):
+        e=self.release()
+        e.feed(echo(1.2,l=None),1.2)
+        e.feed(echo(1.3,l=None,r=None),1.3)
+        self.assertEqual(e.feed(echo(1.4,l=None),1.4).state,"ENTRY_PAIR")
+
+    def test_initial_pair_alone_never_handoffs(self):
+        e=self.release()
+        for i in range(1,20):
+            t=1.1+i*.1
+            self.assertFalse(e.feed(echo(t),t).anchor_candidate)
+
+    def test_fake_straight_probe_never_registers(self):
+        hw=open_fake(dry=True,sensors=("left","front","right"),camera=False,motor=False,max_range_m=1.)
+        try:
+            r=probe(hw.sonar,hw.clock,max_seconds=1.,echo=lambda *a:None)
+            self.assertNotEqual(r["final_state"],"SYNC_CANDIDATE")
+            self.assertFalse(r["actuation_enabled"])
+            self.assertFalse(r["map_registered"])
+            self.assertIsNone(hw.car)
+        finally:
+            hw.close()
+
+
+@unittest.skipIf(np is None,"NumPy/SciPy required")
+class RuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model=LocalMap(Dimensions(width=.42))
+        cls.ref=Reference(generate(margin=.075))
+
+    def params(self):
+        return AngledSupervisorParams(front_stop_m=.15,v_max_mps=.60,
+                                     front_reliable_range_m=1.,front_age_credit_s=.08)
+
+    def test_safety_latches_no_timeout_free_space(self):
+        g=ProposalSafety(self.params(),.384)
+        cmd=ControlCommand(.25,.02)
+        out,why=g.check(echo(1.,f=None),1.,cmd,True)
+        self.assertEqual(why,"front_unknown")
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(g.check(echo(1.1),1.1,cmd,True)[0].motor_pwm,0.)
+
+    def test_guard_close_side_and_speed(self):
+        for sensors,cmd,reason in [(echo(1.,r=.04),ControlCommand(.25,0.),"side_contact_right"),
+                                   (echo(1.),ControlCommand(.31,0.),"command_outside_low_speed_envelope"),
+                                   (echo(1.,f=.12),ControlCommand(.25,0.),"front_clearance")]:
+            g=ProposalSafety(self.params(),.384)
+            out,why=g.check(sensors,1.,cmd,True)
+            self.assertEqual(why,reason)
+            self.assertEqual(out.motor_pwm,0.)
+
+    def test_straight_prior_never_uses_timeout_as_range(self):
+        prior,reason=straight_prior(self.model,echo(1.,f=None),1.)
+        self.assertIsNone(prior)
+        self.assertEqual(reason,"missing_or_stale_echo")
+
+    def test_pre_green_and_invalid_command_are_zero(self):
+        x=EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params())
+        out=x.step(echo(1.),1.)
+        self.assertEqual(out.state,"WAIT_GREEN")
+        self.assertEqual(out.guarded.motor_pwm,0.)
+        self.assertFalse(out.actuation_enabled)
+        out=x.step(echo(1.1),1.1,previous_duty=80.)
+        self.assertEqual(out.state,"STOP")
+        self.assertEqual(out.guarded.motor_pwm,0.)
+
+    def test_prior_if_accepted_stays_in_post_c6_band(self):
+        a,b=self.model.table.bounds["6:after"]
+        accepted=0
+        for s in np.linspace(a+.05,b-.1,16):
+            q=np.asarray([[s,0.,0.,1.]])
+            z=[self.model.table.expected(q,j)[0] for j in range(3)]
+            if not all(np.isfinite(z)):
+                continue
+            prior,reason=straight_prior(self.model,echo(1.,float(z[0]),float(z[2]),float(z[1])),1.)
+            if prior is not None:
+                states,w=prior
+                self.assertGreaterEqual(states[:,0].min(),a-.081)
+                self.assertLessEqual(states[:,0].max(),b+.001)
+                self.assertAlmostEqual(float(w.sum()),1.)
+                accepted+=1
+        # No assumption that all poses are observable; at least one local
+        # candidate must be possible on the nominal closed straight.
+        self.assertGreater(accepted,0)
