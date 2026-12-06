@@ -454,6 +454,91 @@ class TestFastPace(unittest.TestCase):
         with self.assertRaises(SupervisorStop):
             self.step(at+8*.0962,left=.70,right=.20,front=.08)
 
+    def enable_early_turn(self):
+        self.pace=replace(self.pace,corner_pct=50,early_turn_enabled=1)
+        self.sup.pace=self.pace
+        self.inner.c=replace(self.inner.c,early_turn_enabled=True)
+
+    def test_v6_c3_pair_trend_brakes_and_presteers_before_opening(self):
+        self.enable_early_turn()
+        t=self.accelerate()
+        # C3 trace: both sensors trend coherently before the inner wall opens.
+        a=t+.0962
+        cmd=self.step(a,left=.198086,right=.142283,front=.851174)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.sup.debug.early_turn_dir,1)
+        self.assertEqual(self.sup.debug.pace_reason,"early_turn_prepare")
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertGreaterEqual(cmd.steering_rad,.54*.3844)
+        self.assertAlmostEqual(self.sup.sp.front_stop_m,self.pace.budget(80)[1])
+        cmd=self.step(a+.032,left=.617597,right=.142283,front=.851174)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.sup.debug.early_turn_source,"opening_after_trend")
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertGreaterEqual(cmd.steering_rad,.79*.3844)
+        # Second distinct opening confirms even before outer range <=.125.
+        cmd=self.step(a+.1282,left=.597729,right=.142283,front=.801681)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertGreaterEqual(cmd.steering_rad,.90*.3844)
+        self.assertLessEqual(cmd.motor_pwm,.40)
+
+    def test_v6_mirrored_pair_trend_prepares_right(self):
+        self.enable_early_turn()
+        t=self.accelerate()
+        cmd=self.step(t+.0962,left=.135,right=.210,front=.85)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.sup.debug.early_turn_dir,-1)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertLessEqual(cmd.steering_rad,-.54*.3844)
+
+    def test_v6_open_start_without_pair_history_not_previewed(self):
+        self.enable_early_turn()
+        for i in range(5):
+            cmd=self.step(10+i*.0962,left=None,right=.17)
+            self.assertEqual(self.inner.debug.turn_dir,0)
+            self.assertEqual(self.sup.debug.early_turn_dir,0)
+            self.assertLessEqual(cmd.motor_pwm,.30)
+
+    def test_v6_lone_opening_and_centered_outer_not_previewed(self):
+        self.enable_early_turn()
+        t=self.accelerate()
+        cmd=self.step(t+.0962,left=.70,right=.17)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.sup.debug.early_turn_dir,0)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+
+    def test_v6_preview_expires_on_retained_pair(self):
+        self.enable_early_turn()
+        t=self.accelerate()+.0962
+        s=state(t,left=.198086,right=.142283)
+        self.sup.step(s,TrackState(t),t)
+        for dt in (.03,.06,.09,.12,.15,.18,.19):
+            cmd=self.sup.step(s,TrackState(t+dt),t+dt)
+        self.assertEqual(self.sup.debug.early_turn_dir,0)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+
+    def test_v6_centered_return_cancels_preview(self):
+        self.enable_early_turn()
+        t=self.accelerate()
+        self.step(t+.0962,left=.198086,right=.142283)
+        self.assertEqual(self.sup.debug.early_turn_dir,1)
+        self.step(t+.1924)
+        self.assertEqual(self.sup.debug.early_turn_dir,0)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+
+    def test_v6_preview_cannot_override_front_contact(self):
+        self.enable_early_turn()
+        t=self.accelerate()
+        self.step(t+.0962,left=.198086,right=.142283)
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.1924,left=.70,right=.142,front=.08)
+
+    def test_v6_disabled_by_default(self):
+        t=self.accelerate()
+        self.step(t+.0962,left=.198086,right=.142283)
+        self.assertEqual(self.sup.debug.early_turn_dir,0)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+
     def test_fast_plan_limits(self):
         with self.assertRaises(ValueError):
             FastPacePlan(accel_pct_s=200.)
