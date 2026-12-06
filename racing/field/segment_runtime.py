@@ -434,7 +434,16 @@ class EntryRacelineShadow:
             base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate,
                                          narrow=is_narrow,allow_timeout=self.field_pace is not None)
             if self.entry_pace.stop_reason:
-                return stopped(self.entry_pace.stop_reason)
+                reason=self.entry_pace.stop_reason
+                if reason=="entry_baseline_stop_at_speed":
+                    # Expose the original stop source rather than just the
+                    # downstream latch, so field logs identify the failure.
+                    source=active.debug.stop_reason or active.debug.b_mode
+                    if self.field_pace is not None and sensors.front.status in (RangeStatus.INVALID,RangeStatus.MISSING):
+                        source="front_fault"
+                    if source:
+                        reason+=":"+source
+                return stopped(reason)
             if not state.anchor_candidate:
                 self.filter=None
                 self.registration_count=0
