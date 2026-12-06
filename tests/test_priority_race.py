@@ -2033,6 +2033,110 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.source,"camera")
         self.assertEqual(self.c.post_turn_dir,0)
 
+    def unified_setup(self,corner=3):
+        self.exam_s_entry_setup(corner=corner)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
+                            s_curve_path=True,unified_path=True).validate()
+        k=1.5
+        self.unified_bend=tuple((math.sin(k*s)/k,(1.-math.cos(k*s))/k)
+                                for s in (.22,.30,.38,.46,.54,.62))
+        self.unified_straight=((.20,0.),(.30,0.),(.45,0.),(.60,0.))
+
+    def assert_unified_command(self,out,source):
+        plan=self.c.unified_plan
+        self.assertIsNotNone(plan)
+        self.assertEqual(self.c.unified_source,source)
+        self.assertAlmostEqual(plan.steering,
+                               math.atan(self.c.p.vehicle.wheelbase_m*plan.near_curvature))
+        self.assertAlmostEqual(out.steering_rad,plan.steering)
+        self.assertEqual(self.c.approach_weight,0.)
+        self.assertGreater(out.motor_pwm,0.)
+
+    def test_unified_plan_reachable_and_matches_initial_curvature(self):
+        from racing.field.s_curve import SPlanner
+        self.unified_setup()
+        p=SPlanner(.18,.384,.35)
+        plan=p.continuous_plan(self.unified_bend,.10,1,left=.17,right=.15,
+                               max_delta=.03,allowed_sign=1,turn_only=True)
+        self.assertIsNotNone(plan)
+        self.assertLessEqual(abs(plan.steering-.10),.03+1e-9)
+        self.assertAlmostEqual(plan.steering,math.atan(.18*plan.near_curvature))
+        self.assertAlmostEqual(plan.points[0][0],.05*math.cos(.025*plan.near_curvature))
+        self.assertAlmostEqual(plan.points[0][1],.05*math.sin(.025*plan.near_curvature))
+        self.assertGreaterEqual(plan.far_curvature,0.)
+        self.assertIsNone(p.continuous_plan(self.unified_bend,.10,1,
+                          left=.04,right=.15,max_delta=.03,allowed_sign=1))
+        self.assertIsNone(p.continuous_plan(self.unified_bend,-.20,1,
+                          left=.15,right=.15,max_delta=.03,allowed_sign=1))
+
+    def test_unified_approach_turn_share_initial_curvature_command(self):
+        for corner in (1,2,3,4,6):
+            with self.subTest(corner=corner):
+                self.unified_setup(corner)
+                out=self.tick(path=self.unified_bend,kind="BEND",curvature=1.5)
+                self.assertIsNone(self.c.turn_at)
+                self.assert_unified_command(out,"camera_approach")
+                self.assertGreater(out.steering_rad,0.)
+                out=self.tick(path=self.unified_bend,kind="BEND",curvature=1.5)
+                self.assertIsNotNone(self.c.turn_at)
+                self.assert_unified_command(out,"camera_s" if corner==4 else "camera_turn")
+                self.assertEqual(self.c.corner,corner)
+
+    def test_unified_straight_and_alignment_use_one_fit(self):
+        self.unified_setup()
+        out=self.tick(path=self.unified_straight,kind="STRAIGHT",curvature=0.)
+        self.assert_unified_command(out,"camera_approach")
+        self.c.post_turn_dir=1
+        out=self.tick(path=self.unified_straight,kind="STRAIGHT",curvature=0.)
+        self.assert_unified_command(out,"camera_align")
+        self.assertIsNone(self.c.turn_at)
+
+    def test_unified_invalid_or_opposed_approach_is_explicit_fallback(self):
+        for path,kind,curv,d in (
+            (self._unified_test_path(-1),"BEND",-1.5,0),
+            (self._unified_test_path(1),"BEND",1.5,-1),
+            (self._unified_test_path(1),"OPENING",1.5,0),
+            (((.20,.0),(.30,.0)),"STRAIGHT",0.,0)):
+            with self.subTest(kind=kind,curv=curv,d=d):
+                self.unified_setup()
+                self.tick(path=path,kind=kind,curvature=curv,d=d)
+                self.assertIsNone(self.c.unified_plan)
+                self.assertEqual(self.c.unified_source,"fallback")
+                self.assertIsNone(self.c.turn_at)
+
+    @staticmethod
+    def _unified_test_path(d):
+        return tuple((math.sin(1.5*s)/1.5,d*(1.-math.cos(1.5*s))/1.5)
+                     for s in (.22,.30,.38,.46,.54,.62))
+
+    def test_unified_turn_without_supported_fit_stops(self):
+        self.unified_setup()
+        self.c._begin(1,"camera_path",self.now-.05)
+        out=self.tick(path=((.65,.10),(.70,.15),(.75,.23)),kind="BEND",curvature=1.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(self.c.debug.mode,"PRIORITY_PATH_UNKNOWN")
+        self.assertIsNone(self.c.unified_plan)
+        self.assertEqual(self.c.corner,3)
+
+    def test_unified_safety_override_cannot_be_cancelled(self):
+        self.unified_setup()
+        maximum=self.c.p.vehicle.max_steering_rad
+        self.assertAlmostEqual(self.c._unified_turn_safety(.20,-.08,maximum),-.08)
+        self.assertAlmostEqual(self.c._unified_turn_safety(-.20,-.08,maximum),-.20)
+        for l,r,f in ((.15,.15,.10),(.025,.15,.9),(.15,.025,.9)):
+            self.unified_setup()
+            out=self.tick(l=l,r=r,f=f,path=self.unified_bend,kind="BEND",curvature=1.5)
+            self.assertEqual(out.motor_pwm,0.)
+            self.assertIsNone(self.c.unified_plan)
+
+    def test_unified_and_approach_preview_mutually_exclusive(self):
+        self.assertFalse(Tuning().unified_path)
+        self.unified_setup()
+        with self.assertRaises(ValueError):
+            replace(self.c.tune,approach_preview=True).validate()
+        with self.assertRaises(ValueError):
+            replace(self.c.tune,s_curve_path=False).validate()
+
     def approach_preview_setup(self,corner=3,enabled=True):
         self.exam_s_entry_setup(corner=corner)
         self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
