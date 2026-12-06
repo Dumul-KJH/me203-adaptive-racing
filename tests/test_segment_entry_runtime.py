@@ -14,11 +14,12 @@ except ImportError:
     np=None
 
 if np is not None:
-    from racing.field.segment_runtime import ProposalSafety, straight_prior, EntryRacelineShadow
+    from racing.field.segment_runtime import ProposalSafety, straight_prior, EntryRacelineShadow, EntryPace
     from racing.simulation.segment_closed_loop import LocalMap, Reference
     from racing.simulation.measured_track import Dimensions
     from racing.simulation.segment_raceline import generate
     from racing.field.angled_race import AngledSupervisorParams
+    from racing.field.angled_pace import FastPacePlan
     from racing.fusion.params import FusionParams
 
 
@@ -149,3 +150,28 @@ class RuntimeTests(unittest.TestCase):
         # No assumption that all poses are observable; at least one local
         # candidate must be possible on the nominal closed straight.
         self.assertGreater(accepted,0)
+
+    def test_entry_pace_preserves_steering_and_stop(self):
+        pace=EntryPace(80,FastPacePlan(straight_pct=80,corner_pct=50))
+        base=ControlCommand(.30,.03)
+        cmd=pace.command(base,echo(1.,f=.9),1.,30.,False)
+        self.assertGreater(cmd.motor_pwm,.30)
+        self.assertEqual(cmd.steering_rad,base.steering_rad)
+        self.assertLessEqual(cmd.motor_pwm,.80)
+        stop=pace.command(ControlCommand(0.,0.),echo(1.03,f=.9),1.03,35.,False)
+        self.assertEqual(stop.motor_pwm,0.)
+        self.assertTrue(pace.stop_reason)
+
+    def test_entry_pace_timeout_is_not_clearance(self):
+        pace=EntryPace(80,FastPacePlan(straight_pct=80,corner_pct=50))
+        base=ControlCommand(.30,0.)
+        self.assertEqual(pace.command(base,echo(1.,f=None),1.,80.,False).motor_pwm,0.)
+        self.assertEqual(pace.command(base,echo(1.03,f=.9),1.03,30.,False).motor_pwm,0.)
+
+    def test_recent_high_duty_budget_survives_slow_command(self):
+        pace=FastPacePlan(straight_pct=100,corner_pct=60)
+        guard=ProposalSafety(self.params(),.384,100,pace)
+        cmd=ControlCommand(.30,0.)
+        out,reason=guard.check(echo(1.,f=.25),1.,cmd,True,previous_duty=100.)
+        self.assertEqual(out.motor_pwm,0.)
+        self.assertEqual(reason,"front_clearance")
