@@ -1004,6 +1004,12 @@ class PriorityRace(FusionController):
                 self.phase="RECOVER" if aligned and self.straight_frames>=3 else "TURN"
                 # Signed bounded clearance correction; outer and inner
                 # distances constrain the target without inventing a yaw.
+                # Only C6 may use the single-direction observed-horizon
+                # fit. Keep exit witnesses based on the original path,
+                # and apply the same side trim and soft clamp afterwards.
+                if dbg.camera_ok and self.corner==6:
+                    steer=self._c6_preview_steer(track,steer,now,raw_l,raw_r,
+                                                 front,stop,maximum)
                 self.turn_feedforward=_clamp(steer,-maximum,maximum)
                 self.turn_feedback=0.
                 for away,raw,guard in ((-1,raw_l,self.guard_left),(1,raw_r,self.guard_right)):
@@ -1738,6 +1744,42 @@ class PriorityRace(FusionController):
             return False
         ys=[y for _,y in points]
         return median(ys)>=.08 and median(ys[-2:])-median(ys[:2])>=.065
+
+    def _c6_preview_steer(self,track,steer,now,raw_l,raw_r,front,stop,maximum):
+        """Fit the observed left branch, not the entrance closure wall.
+
+        The C6 prior is a single left turn, not a fixed radius or a
+        mapped wall position. Preserve the existing pursuit command
+        unless a physically bounded tighter candidate fits real points.
+        """
+        if (self.corner!=6 or self._turn_dir!=1 or self.cap_pct>30
+                or not self.tune.s_curve_path or not self.tune.priority_side_near_m
+                or track.perception_mode!="BEND" or track.confidence<.6
+                or self.cue_direction not in (0,1)
+                or not 0<=now-track.captured_at_s<=.15
+                or track.captured_at_s<self.turn_at or steer<0.
+                or front<=stop+.05):
+            return steer
+        left=raw_l.distance_m-.15*self.guard_left.closing_mps
+        right=raw_r.distance_m-.15*self.guard_right.closing_mps
+        if left<.12 or right<.06:
+            return steer
+        points=sorted((x,y) for x,y in track.centerline
+                      if math.isfinite(x) and math.isfinite(y) and x>0.
+                      and .15<=math.hypot(x,y)<=.85)
+        branch=[(x,y) for x,y in points if y>=0.]
+        if (len(branch)<3 or len(branch)*2<len(points)
+                or branch[-1][0]-branch[0][0]<.08
+                or median(y for _,y in branch[-2:])-median(y for _,y in branch[:2])<.065):
+            return steer
+        if self._s_planner is None:
+            self._s_planner=SPlanner(self.p.vehicle.wheelbase_m,maximum,self.tune.lookahead_m)
+        plan=self._s_planner.plan(branch,self._steer,1,left=left,right=right,
+                                  observed_direction=1,preview=True,
+                                  allowed_sign=1,turn_only=True)
+        if plan is None or plan.error_m>.08:
+            return steer
+        return max(steer,min(maximum,plan.steering))
 
     def _observed_path_steer(self,track,direction=0):
         # Same rear-axle Pure Pursuit geometry as FusionController.
