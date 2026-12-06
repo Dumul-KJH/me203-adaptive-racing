@@ -2033,6 +2033,98 @@ class PriorityRaceTests(unittest.TestCase):
         self.assertEqual(self.c.source,"camera")
         self.assertEqual(self.c.post_turn_dir,0)
 
+    def approach_preview_setup(self,corner=3,enabled=True):
+        self.exam_s_entry_setup(corner=corner)
+        self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
+                            s_curve_path=True,approach_preview=enabled).validate()
+        self.preview_path=((.28,.025),(.34,.05),(.40,.10),(.47,.15))
+        self._preview_kwargs=dict(path=self.preview_path,kind="BEND",curvature=1.2)
+
+    def test_approach_preview_first_frame_all_ordinary_and_s_entry(self):
+        for corner in (1,2,3,4,6):
+            with self.subTest(corner=corner):
+                self.approach_preview_setup(corner,False)
+                self.tick(**self._preview_kwargs)
+                baseline=self.c.requested
+                self.assertIsNone(self.c.turn_at)
+                self.approach_preview_setup(corner,True)
+                out=self.tick(**self._preview_kwargs)
+                self.assertIsNone(self.c.turn_at)
+                self.assertGreater(self.c.approach_weight,0.)
+                self.assertGreater(self.c.requested,baseline)
+                self.assertLessEqual(abs(self.c.requested),self.c.p.vehicle.max_steering_rad*.45)
+                self.assertGreater(out.motor_pwm,0.)
+                self.assertEqual(self.c.corner,corner)
+
+    def test_approach_preview_preserves_turn_entry_and_clears_diagnostics(self):
+        for corner in (3,4):
+            self.approach_preview_setup(corner)
+            self.tick(**self._preview_kwargs)
+            self.assertGreater(self.c.approach_weight,0.)
+            self.assertIsNone(self.c.turn_at)
+            self.tick(**self._preview_kwargs)
+            self.assertIsNotNone(self.c.turn_at)
+            self.assertEqual(self.c.approach_weight,0.)
+            self.assertIsNone(self.c.approach_target)
+
+    def test_approach_preview_c4_current_direction_cue(self):
+        self.approach_preview_setup(4)
+        self.tick(d=1,**self._preview_kwargs)
+        self.assertIsNone(self.c.turn_at)
+        self.assertGreater(self.c.approach_weight,0.)
+
+    def test_approach_preview_rejects_incompatible_or_unobserved_paths(self):
+        for path,kind,curvature,d in (
+            (((.28,.14),(.34,.14),(.40,.14),(.47,.14)),"BEND",2.,0),
+            (((.28,-.025),(.34,-.05),(.40,-.10),(.47,-.15)),"BEND",-2.,0),
+            (((.28,.025),(.34,.05),(.40,.10),(.47,.15)),"BEND",-2.,0),
+            (((.28,.025),(.34,.05),(.40,.10),(.47,.15)),"BEND",2.,-1),
+            (((.28,.025),(.34,.05),(.40,.10),(.47,.15)),"OPENING",2.,0),
+            (((.28,.025),(.34,.05),(.40,.10),(.47,.15)),"STRAIGHT",2.,0)):
+            with self.subTest(kind=kind,curvature=curvature,d=d):
+                self.approach_preview_setup()
+                self.tick(path=path,kind=kind,curvature=curvature,d=d)
+                self.assertEqual(self.c.approach_weight,0.)
+                self.assertIsNone(self.c.turn_at)
+
+    def test_approach_preview_respects_front_stop_and_missing_ranges(self):
+        for l,r,f in ((.15,.15,.10),(.15,.15,None),(.15,None,.9),
+                      (.025,.15,.9),(.10,.20,.9),(.23,.07,.9)):
+            with self.subTest(l=l,r=r,f=f):
+                self.approach_preview_setup()
+                out=self.tick(l=l,r=r,f=f,**self._preview_kwargs)
+                self.assertEqual(self.c.approach_weight,0.)
+                self.assertIsNone(self.c.turn_at)
+                if f==.10 or l==.025:
+                    self.assertEqual(out.motor_pwm,0.)
+
+    def test_approach_preview_rejects_old_frame_and_alignment(self):
+        self.approach_preview_setup()
+        self.c.cue_stamp=self.now+.1
+        self.tick(**self._preview_kwargs)
+        self.assertEqual(self.c.approach_weight,0.)
+        self.approach_preview_setup()
+        self.c.post_turn_dir=1
+        self.tick(**self._preview_kwargs)
+        self.assertEqual(self.c.approach_weight,0.)
+
+    def test_approach_preview_tapers_for_predicted_inner_clearance(self):
+        self.approach_preview_setup()
+        for _ in range(3):
+            self.tick(l=.15,r=.15)
+        self.tick(l=.15,r=.15,**self._preview_kwargs)
+        weight=self.c.approach_weight
+        self.assertGreater(weight,0.)
+        self.approach_preview_setup()
+        for _ in range(3):
+            self.tick(l=.13,r=.17)
+        self.tick(l=.13,r=.17,**self._preview_kwargs)
+        self.assertLess(self.c.approach_weight,weight)
+        self.approach_preview_setup()
+        self.c.cap_pct=100
+        self.tick(**self._preview_kwargs)
+        self.assertEqual(self.c.approach_weight,0.)
+
     def c6_preview_setup(self):
         self.exam_s_entry_setup(corner=6)
         self.c.tune=replace(self.c.tune,priority_side_near_m=.04,
