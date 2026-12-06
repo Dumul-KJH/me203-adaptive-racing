@@ -364,3 +364,31 @@ class RuntimeTests(unittest.TestCase):
         out,reason=g.check(z,1.,cmd,True,50.,field_timeout_guard=lambda d:(True,"map"))
         self.assertEqual(reason,"front_fault")
         self.assertEqual(out.motor_pwm,0.)
+
+    def test_field_entry_a_fast_02_wide_left_transition_has_no_stop(self):
+        pace=FastPacePlan(straight_pct=80,corner_pct=50)
+        x=EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params(),
+                             entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace)
+        x.step(echo(1.,l=.035,r=.042,f=.91),1.)
+        x.step(echo(1.1,l=.035,r=.042,f=.91),1.1)
+        x.step(echo(1.2,l=.44,r=.13,f=.91),1.2,30.)
+        out=x.step(echo(1.3,l=.44,r=.13,f=.91),1.3,30.)
+        self.assertEqual(out.state,"ENTRY_OPEN",out.reason)
+        for t,l,r,f in [(1.4,.41346,.10859,.91703),
+                         (1.5,.38003,.13207,.89448),
+                         (1.6,.35055,.18281,.85023)]:
+            out=x.step(echo(t,l=l,r=r,f=f),t,50.)
+            self.assertGreater(out.guarded.motor_pwm,0.,out.reason)
+            self.assertEqual(out.state,"ENTRY_OPEN")
+        # Actual terminal sensor readings, with the measured acquisition skew.
+        z=SensorData(RangeSample(1.696,RangeStatus.OK,.30613847598840493),
+                     RangeSample(1.632,RangeStatus.OK,.9068462094883216),
+                     RangeSample(1.664,RangeStatus.OK,.1720638919987323))
+        out=x.step(z,1.7,50.,-.01354)
+        self.assertEqual(out.state,"ENTRY_OPEN",out.reason)
+        self.assertGreater(out.guarded.motor_pwm,0.,out.reason)
+        self.assertFalse(x.entry_pace.stop_reason)
+        self.assertIsNone(x.filter)
+        # Do not relax true front or side contact checks.
+        out=x.step(echo(1.8,l=.306,r=.172,f=.07),1.8,50.)
+        self.assertEqual(out.guarded.motor_pwm,0.)
