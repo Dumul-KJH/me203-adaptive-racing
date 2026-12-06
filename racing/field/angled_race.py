@@ -36,6 +36,11 @@ class AngledCalibration:
     wall_max_m: float = .30
     near_m: float = .09
     contact_m: float = .055
+    # Provisional low-speed hard floor, only for the confirmed outer wall.
+    corner_outer_contact_m: float = .035
+    nominal_centerline_radius_m: float = .38
+    nominal_track_width_m: float = .45
+    corner_full_lock_gap_m: float = .070
     front_turn_m: float = .52
     # Front-assisted left bend: distinct near echoes plus a confirmed opening.
     left_front_prepare_m: float = .65
@@ -72,6 +77,26 @@ class AngledTuning:
 
 def clamp(x, lo, hi):
     return max(lo, min(hi, x))
+
+
+def nominal_outer_clearance(distance_m, c):
+    """Tangent-pose circular outer-wall model, steering heuristic only.
+
+    Rear axle at origin; outer sensor x=.24, |y|=.065, yaw=60 deg.
+    Includes approximate body, sensor mount and bumper envelope.
+    Not a guaranteed clearance bound: heading, echo beam and wall shape vary.
+    """
+    radius = c.nominal_centerline_radius_m+c.nominal_track_width_m/2
+    x = c.left_x_m+distance_m*math.cos(math.radians(c.left_yaw_deg))
+    y = c.left_y_m+distance_m*math.sin(math.radians(c.left_yaw_deg))
+    if x >= radius:
+        return None
+    rear_radius = math.sqrt(radius*radius-x*x)-y
+    if rear_radius <= 0:
+        return None
+    envelope = max(math.hypot(px,rear_radius+py) for px,py in
+                   ((.21,.075),(.24,.065),(.27,.025),(-.04,.075)))
+    return radius-envelope
 
 
 class AngledController:
@@ -213,10 +238,22 @@ class AngledController:
             return self._stop("ANGLED_FRONT_UNKNOWN")
         if front is not None and front <= self.p.speed.front_stop_m:
             return self._stop("ANGLED_FRONT_STOP")
-        if ((l is not None and l <= c.contact_m) or
-                (r is not None and r <= c.contact_m)):
+        # Relax only the *outer* wall in an already confirmed turn with
+        # fresh opening evidence. Straight, inner and uncertain-side limits
+        # remain unchanged. The independent raw floor still applies.
+        left_contact = c.corner_outer_contact_m if self._turn_dir == -1 and ro else c.contact_m
+        right_contact = c.corner_outer_contact_m if self._turn_dir == 1 and lo else c.contact_m
+        if ((l is not None and l <= left_contact) or
+                (r is not None and r <= right_contact)):
             return self._stop("ANGLED_SIDE_STOP")
         if l is None and r is None:
+            if (self._turn_dir and self._turn_seen is not None and
+                    now_s-self._turn_seen <= c.turn_loss_hold_s):
+                # Stop drive on missing walls, but don't snap the servo to
+                # center or discard the turn on one invalid echo.
+                d.mode = "ANGLED_TURN_PAUSE"
+                d.turn_dir = self._turn_dir
+                return ControlCommand(0.,self._steer)
             return self._stop("ANGLED_NO_WALL")
 
         if l is not None and r is not None:
@@ -330,7 +367,15 @@ class AngledController:
                 # Taper toward zero without an opposite kick during handoff.
                 goal = turn*clamp(turn*goal,0.,.50*limit)
             else:
-                goal = turn*max(turn*goal,self._turn_fraction*limit)
+                # Straight-wall PD is not a curvature estimator. Use the
+                # retained bend steering; nominal arc clearance can increase
+                # it to full lock near the outer wall, never reduce safety.
+                outer = r if turn == 1 else l
+                gap = nominal_outer_clearance(outer,c) if outer is not None else None
+                corner_fraction = self._turn_fraction
+                if gap is not None and gap <= c.corner_full_lock_gap_m:
+                    corner_fraction = 1.
+                goal = turn*corner_fraction*limit
             mode = "ANGLED_CORNER"
             d.turn_dir, d.turn_source = turn, "ultrasonic"
         if l is not None and l < c.near_m:
@@ -438,7 +483,7 @@ def resolve_m1(data, tuning):
     stop = max(.20,1.5*row["coast_stop_m"]+vmax*delay+.05+.009)
     p.speed = replace(p.speed,front_stop_m=stop)
     sp = SupervisorParams(front_stop_m=stop,v_max_mps=vmax,front_reliable_range_m=1.,
-                          side_contact_m=AngledCalibration().contact_m)
+                          side_contact_m=AngledCalibration().corner_outer_contact_m)
     if sp.problems():
         raise ValueError("; ".join(sp.problems()))
     return p,hw,sp,steering_map
