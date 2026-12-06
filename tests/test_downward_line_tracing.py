@@ -41,15 +41,17 @@ class DownwardLineTracingTest(unittest.TestCase):
         frame[-18:] = 30
         self.assertFalse(line_tracing.detect_line(frame)["found"])
 
-    def run_offline(self, frames, *options):
+    def run_tracing(self, frames, *options, live=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             images = root / "images"
             images.mkdir()
             for index, frame in enumerate(frames):
                 self.assertTrue(cv2.imwrite(str(images / f"{index:02}.png"), frame))
+            input_args = ["--dry"] if live else ["--images", str(images)]
             with (patch.object(line_tracing, "__file__", str(root / "line_tracing.py")),
-                  patch("sys.argv", ["line_tracing", "--images", str(images), *options]),
+                  patch.object(line_tracing, "PiCam", return_value=line_tracing.ImageFolder(images)),
+                  patch("sys.argv", ["line_tracing", *input_args, *options]),
                   redirect_stdout(io.StringIO())):
                 line_tracing.main()
             log_path, = root.glob("logs/*/log.csv")
@@ -61,7 +63,7 @@ class DownwardLineTracingTest(unittest.TestCase):
         for frame in (left, right):
             frame[10:20, 4:19] = (0, 0, 255)
         frames = (left, right)
-        normal = self.run_offline(frames)
+        normal = self.run_tracing(frames)
         self.assertLess(float(normal[0]["front_offset_mm"]), 0)
         self.assertGreater(float(normal[1]["front_offset_mm"]), 0)
         self.assertEqual(normal[1]["red_bot"], "0.16")
@@ -71,19 +73,31 @@ class DownwardLineTracingTest(unittest.TestCase):
             ("rotate-180", [frame[::-1, ::-1] for frame in frames]),
         ):
             with self.subTest(orientation=orientation):
-                corrected = self.run_offline(raw, "--camera-orientation", orientation)
+                corrected = self.run_tracing(raw, "--camera-orientation", orientation)
                 self.assertEqual(len(corrected), len(normal))
                 for expected, actual in zip(normal, corrected):
                     self.assertEqual(actual["camera_orientation"], orientation)
                     for field in ("found", "front_offset_mm", "e_psi_deg", "red_bot"):
                         self.assertEqual(actual[field], expected[field], field)
 
+    def test_live_camera_defaults_to_rotation_and_image_replay_does_not(self):
+        upright = self.tape(94, -0.04)
+        raw = upright[::-1, ::-1]
+        replay, = self.run_tracing([upright])
+        live, = self.run_tracing([raw], live=True)
+        override, = self.run_tracing([raw], "--camera-orientation", "normal", live=True)
+        self.assertEqual(replay["camera_orientation"], "normal")
+        self.assertEqual(live["camera_orientation"], "rotate-180")
+        self.assertEqual(live["front_offset_mm"], replay["front_offset_mm"])
+        self.assertGreater(float(live["front_offset_mm"]), 0)
+        self.assertLess(float(override["front_offset_mm"]), 0)
+
     def test_offline_follow_only_uses_clipped_tape_after_full_confirmation(self):
         full = self.tape(85)
         edge = self.tape(115, 0.14)
         lost = np.full_like(full, 30)
         frames = (edge, edge, full, full, edge, lost, edge, full, edge, full, full)
-        rows = self.run_offline(frames, "--center")
+        rows = self.run_tracing(frames, "--center")
         self.assertEqual(len(rows), len(frames))
         self.assertEqual([row["edge"] for row in rows], [
             "right", "right", "", "", "right", "", "right", "", "right", "", "",
