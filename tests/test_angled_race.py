@@ -189,6 +189,35 @@ class TestAngledRace(unittest.TestCase):
         self.assertAlmostEqual(nominal_outer_clearance(.04149,c),.04149,delta=.004)
         self.assertLess(nominal_outer_clearance(.04,c),nominal_outer_clearance(.09,c))
 
+    def test_turn_recovers_after_two_opening_samples_within_pause_window(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        for at in (10.1924,10.2886):
+            sensors=SensorData(RangeSample(at,RangeStatus.INVALID),
+                               sample(at,.75),sample(at,.17))
+            cmd=self.inner.step(sensors,TrackState(at),at)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_TURN_PAUSE")
+        self.assertEqual(self.inner._turn_dir,1)
+        cmd=self.step(10.3848,left=.70,right=.115)
+        self.assertEqual(cmd.motor_pwm,0.)
+        cmd=self.step(10.4810,left=.70,right=.115)
+        self.assertGreater(cmd.motor_pwm,0.)
+        self.assertGreater(cmd.steering_rad,0.)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+
+    def test_reacquisition_expiry_ends_turn(self):
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.115)
+        for i in range(1,6):
+            at=10.0962+i*.0962
+            sensors=SensorData(RangeSample(at,RangeStatus.INVALID),
+                               sample(at,.75),sample(at,.17))
+            cmd=self.inner.step(sensors,TrackState(at),at)
+        self.assertEqual(cmd.motor_pwm,0.)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_TURN_EVIDENCE_LOST")
+        self.assertEqual(self.inner._turn_dir,0)
+
     def test_single_invalid_echo_pauses_motor_without_centering_steer(self):
         self.step(10.,left=.70,right=.12)
         before=self.step(10.0962,left=.70,right=.115)
