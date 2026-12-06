@@ -539,6 +539,82 @@ class TestFastPace(unittest.TestCase):
         self.assertEqual(self.sup.debug.early_turn_dir,0)
         self.assertEqual(self.inner.debug.turn_dir,0)
 
+    def enter_exit_flow(self):
+        self.pace=replace(self.pace,corner_pct=50,exit_flow_enabled=1)
+        self.sup.pace=self.pace
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.12)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        cmd=self.step(10.1924,left=.22,right=.118)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        cmd=self.step(10.2886,left=.22,right=.118)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
+        self.assertEqual(self.sup.debug.pace_reason,"exit_flow_recenter")
+        self.assertTrue(self.sup.debug.exit_flow_active)
+        self.assertGreater(cmd.motor_pwm,.30)
+        self.assertLessEqual(cmd.motor_pwm,.60)
+        self.assertGreater(cmd.steering_rad,self.pace.straight_steer_rad)
+        self.assertEqual(self.sup._straight_count,0)
+        return 10.2886,cmd
+
+    def test_v7_exit_flow_accelerates_while_pd_recenters(self):
+        t,cmd=self.enter_exit_flow()
+        self.assertAlmostEqual(cmd.steering_rad,self.inner._steer)
+        self.assertGreater(self.sup.debug.exit_flow_target_pct,35.)
+        cmd=self.step(t+.0962,left=.19,right=.145)
+        self.assertGreater(cmd.motor_pwm,.30)
+        self.assertEqual(self.sup.debug.pace_reason,"exit_flow_recenter")
+        cmd=self.step(t+.1924)
+        self.assertGreater(cmd.motor_pwm,.30)
+        for i in range(3,9):
+            cmd=self.step(t+i*.0962)
+        self.assertAlmostEqual(cmd.motor_pwm,.80)
+        self.assertFalse(self.sup.debug.exit_flow_active)
+
+    def test_v7_exit_flow_closing_side_cancels_immediately(self):
+        t,_=self.enter_exit_flow()
+        cmd=self.step(t+.0962,left=.22,right=.106)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertFalse(self.sup.debug.exit_flow_active)
+        self.assertEqual(self.sup.debug.pace_reason,"exit_flow_cancel")
+
+    def test_v7_exit_flow_new_opening_cannot_keep_boost(self):
+        t,_=self.enter_exit_flow()
+        cmd=self.step(t+.0962,left=.22,right=.70)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertFalse(self.sup.debug.exit_flow_active)
+
+    def test_v7_exit_flow_front_timeout_cancels(self):
+        t,_=self.enter_exit_flow()
+        cmd=self.step(t+.0962,left=.22,right=.118,front=None)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertFalse(self.sup.debug.exit_flow_active)
+
+    def test_v7_exit_flow_close_front_stop_preserved(self):
+        t,_=self.enter_exit_flow()
+        with self.assertRaises(SupervisorStop):
+            self.step(t+.0962,left=.22,right=.118,front=.08)
+
+    def test_v7_exit_flow_not_armed_at_start(self):
+        self.pace=replace(self.pace,corner_pct=50,exit_flow_enabled=1)
+        self.sup.pace=self.pace
+        cmd=self.step(10.,left=.22,right=.118)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertFalse(self.sup.debug.exit_flow_active)
+
+    def test_v7_disabled_preserves_old_recenter_pace(self):
+        self.pace=replace(self.pace,corner_pct=50)
+        self.sup.pace=self.pace
+        self.step(10.,left=.70,right=.12)
+        self.step(10.0962,left=.70,right=.12)
+        self.step(10.1924,left=.22,right=.118)
+        cmd=self.step(10.2886,left=.22,right=.118)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertFalse(self.sup.debug.exit_flow_active)
+
     def test_fast_plan_limits(self):
         with self.assertRaises(ValueError):
             FastPacePlan(accel_pct_s=200.)
