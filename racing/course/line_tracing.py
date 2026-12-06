@@ -505,14 +505,13 @@ class LineRecovery:
         self.state, self.since, self.streak = state, now, 0
 
     def start(self, now):
-        if self.attempted or self.last_seen is None:
+        if self.state != "FOLLOW" or self.attempted or self.last_seen is None:
             return False
         seen_at, offset = self.last_seen
         # An offset inside the follow deadband does not give a reliable search direction.
         threshold = FOLLOW_LATERAL_DEADBAND * CAMERA_HEIGHT_MM * math.tan(math.radians(CAMERA_HFOV_DEG / 2))
         if now - seen_at > ALIGN_LOOKBACK_S or abs(offset) <= threshold:
             return False
-        self.attempted = True
         self.steer = -math.copysign(RECOVERY_STEER, offset)
         self.enter("RECOVERY_STOP", now)
         return True
@@ -543,6 +542,8 @@ class LineRecovery:
                 self.enter("FOLLOW", now)
                 return 0.0, 0.0, None
             if elapsed >= ALIGN_PRESTEER_S:
+                # Only issuing reverse consumes the run's attempt; the tape may return while stopped.
+                self.attempted = True
                 self.enter("RECOVERY_BACK", now)
                 return self.steer, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
             return self.steer, 0.0, None

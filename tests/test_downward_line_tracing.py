@@ -236,6 +236,23 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertTrue(all(r["speed"] == "0.0" for r in rows[19:]))
         self.assertEqual(rows[-1]["state"], "STOP")
 
+    def test_recovery_attempt_is_only_used_when_reverse_is_commanded(self):
+        frame = self.tape(50)
+        lost = np.full_like(frame, 30)
+        frames = [frame] * 3 + [lost] * 3 + [frame] * 12 + [lost] * 17 + [frame] * 22 + [lost] * 35
+        rows = self.run_tracing(frames, "--recover-line")
+        self.assertEqual(rows[3]["state"], "RECOVERY_STOP")
+        self.assertTrue(all(r["recovery_attempted"] == "0" for r in rows[:18]))
+        self.assertTrue(any(float(r["speed"]) > 0 for r in rows[6:18]))
+        self.assertEqual(rows[18]["state"], "RECOVERY_STOP")
+
+        first_reverse = next(i for i, row in enumerate(rows) if float(row["speed"]) < 0)
+        self.assertLess(first_reverse, 35)
+        self.assertEqual(rows[first_reverse - 1]["recovery_attempted"], "0")
+        self.assertEqual(rows[first_reverse]["recovery_attempted"], "1")
+        self.assertTrue(any(float(r["speed"]) > 0 for r in rows[35:57]))
+        self.assertTrue(all(float(r["speed"]) == 0 for r in rows[57:]))
+
     def test_recovery_requires_a_bounded_pulse_and_a_settled_confirmation(self):
         recovery = line_tracing.LineRecovery()
         recovery.last_seen = (0.0, -8.0)
