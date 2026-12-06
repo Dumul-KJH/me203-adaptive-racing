@@ -166,6 +166,8 @@ class PriorityRace(FusionController):
         self.left_m=self.right_m=self.front_m=None
         self.target_offset=0.
         self.requested=0.
+        self.approach_weight=0.
+        self.approach_target=None
 
     @property
     def expected(self):
@@ -361,6 +363,8 @@ class PriorityRace(FusionController):
         self.target_offset=0.
         self.requested=0.
         self.turn_feedforward=self.turn_feedback=0.
+        self.approach_weight=0.
+        self.approach_target=None
         raw_l,raw_r=sensors.left,sensors.right
         self.guard_left.observe(raw_l,now,near)
         self.guard_right.observe(raw_r,now,near)
@@ -1352,6 +1356,11 @@ class PriorityRace(FusionController):
                          or raw_l.distance_m<=near+.02 and self._steer>0.)
             else:
                 reverse=False
+                # Preview is a steering overlay, not another entry gate.
+                # Never reuse an old turn's final image on the handoff tick.
+                if not handover_now and dbg.camera_ok and not opening and not observed_opening:
+                    steer=self._approach_preview_steer(
+                        steer,track,now,raw_l,raw_r,f,l,r,front,stop,near,maximum)
             # Bias is advisory: release toward-wall steering in the
             # soft 2 cm band, without a speed penalty for offset error.
             if raw_r.fresh(now,.15) and raw_r.distance_m<=near+.02:
@@ -1744,6 +1753,78 @@ class PriorityRace(FusionController):
             return False
         ys=[y for _,y in points]
         return median(ys)>=.08 and median(ys[-2:])-median(ys[:2])>=.065
+
+    def _approach_preview_steer(self,base,track,now,raw_l,raw_r,f,l,r,front,stop,near,maximum):
+        """Bounded first-frame camera feedforward before committed TURN.
+
+        Use the actual observed path, not a guessed corner radius or a
+        synthetic OPENING arc. The ordinary entry state machine is
+        unchanged. This is a low-speed advisory overlay, not clearance
+        certification or localization.
+        """
+        t=self.tune
+        d=self.expected
+        if (not t.approach_preview or self.cap_pct>30 or not self.armed
+                or self.phase not in ("STRAIGHT","PREPARE") or self.turn_at is not None
+                or self.post_turn_dir or d not in (-1,1)
+                or track.perception_mode!="BEND" or track.confidence<.6
+                or self.cue_direction not in (0,d)
+                or not 0<=now-track.captured_at_s<=.15
+                or track.captured_at_s<=self.cue_stamp
+                or self.path_steer_rad is None or d*self.path_steer_rad<.035
+                or not self._entry_bend_geometry(track,d)
+                or not raw_l.fresh(now,.15) or not raw_r.fresh(now,.15)
+                or not f.fresh(now,.15) or front is None or front<=stop+.10
+                or not self._normal(raw_l.distance_m,raw_r.distance_m)
+                or self._opening(raw_l.distance_m,raw_r.distance_m)
+                or self.guard_left.active or self.guard_right.active
+                or self.guard_left.contact or self.guard_right.contact):
+            return base
+        # Signed path geometry and curvature must agree. Far bend
+        # evidence is accepted only with real distributed points.
+        curvature=track.curvature_inv_m
+        if ((curvature is not None and d*curvature<0.)
+                or not ((curvature is not None and d*curvature>=.6)
+                        or self._far_bend(track,d))):
+            return base
+        inner,outer=((raw_l,raw_r) if d>0 else (raw_r,raw_l))
+        gi,go=((self.guard_left,self.guard_right) if d>0 else
+               (self.guard_right,self.guard_left))
+        inner_gap=inner.distance_m-.15*gi.closing_mps
+        outer_gap=outer.distance_m-.15*go.closing_mps
+        inner_floor=max(.12,near+.04)
+        outer_floor=max(.075,near+.015)
+        if (min(l,r)<outer_floor or inner_gap<=inner_floor
+                or outer_gap<=outer_floor):
+            return base
+        pts=[math.hypot(x,y) for x,y in track.centerline
+             if x>0. and math.isfinite(x) and math.isfinite(y)
+             and d*y>=0.]
+        if not pts:
+            return base
+        # Scale with observed distance (not the distance to the front
+        # wall), steer magnitude, and available predicted inner space.
+        # Never replace a stronger safe away-wall correction with a
+        # weaker same-direction command.
+        distance=min(pts)
+        proximity=_clamp((.55-distance)/.30,0.,1.)
+        weight=(.25+.40*proximity)*_clamp((inner_gap-inner_floor)/.05,0.,1.)
+        if weight<=0.:
+            return base
+        camera=d*min(maximum*.45,d*self.path_steer_rad)
+        blended=(1.-weight)*base+weight*camera
+        if d*blended<=d*base:
+            return base
+        # Short command-arc lateral allowance: keep 2 cm extra above
+        # the inner floor. Do not interpret it as swept body clearance.
+        steer=_clamp(blended,-maximum*.45,maximum*.45)
+        k=abs(math.tan(steer))/self.p.vehicle.wheelbase_m
+        lateral=(1.-math.cos(.15*k))/k if k>1e-8 else 0.
+        if d*steer>0. and inner_gap-lateral<inner_floor:
+            return base
+        self.approach_weight=weight
+        self.approach_target=camera
+        return steer
 
     def _c6_preview_steer(self,track,steer,now,raw_l,raw_r,front,stop,maximum):
         """Fit the observed left branch, not the entrance closure wall.
