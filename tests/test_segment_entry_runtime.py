@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from racing.interfaces import ControlCommand, RangeSample, RangeStatus, SensorData
 from racing.field.segment_entry import EntrySync
+from racing.field.segment_narrow_entry import NARROW_RAW_MIN, NarrowEntryController
 from racing.field.segment_entry_probe import probe
 from racing.field.hardware import open_fake
 
@@ -76,6 +77,26 @@ class EntryTests(unittest.TestCase):
         for i in range(1,20):
             t=1.1+i*.1
             self.assertFalse(e.feed(echo(t),t).anchor_candidate)
+
+    def test_narrow_pair_and_one_shot_restore(self):
+        e=EntrySync()
+        self.assertEqual(e.feed(echo(1.,l=.035,r=.042),1.).state,"START_READY")
+        self.assertEqual(e.feed(echo(1.1,l=.035,r=.042),1.1).state,"ENTRY_PAIR")
+        e.feed(echo(1.2,l=None,r=.042),1.2)
+        self.assertEqual(e.feed(echo(1.3,l=None,r=.042),1.3).state,"ENTRY_OPEN")
+        for t in (1.4,1.5,1.6):
+            self.assertFalse(e.feed(echo(t,l=.035,r=.042),t).anchor_candidate)
+        for t in (1.7,1.8,1.9):
+            out=e.feed(echo(t),t)
+        self.assertTrue(out.anchor_candidate)
+        self.assertTrue(e.accept_registration(True))
+        self.assertEqual(e.feed(echo(2.,l=None,r=.04),2.).state,"TRACKING")
+
+    def test_below_raw_floor_never_arms(self):
+        e=EntrySync()
+        for t in (1.,1.1,1.2):
+            out=e.feed(echo(t,l=.015,r=.04),t)
+        self.assertEqual(out.state,"START_READY")
 
     def test_fake_straight_probe_never_registers(self):
         hw=open_fake(dry=True,sensors=("left","front","right"),camera=False,motor=False,max_range_m=1.)
@@ -175,3 +196,24 @@ class RuntimeTests(unittest.TestCase):
         out,reason=guard.check(echo(1.,f=.25),1.,cmd,True,previous_duty=100.)
         self.assertEqual(out.motor_pwm,0.)
         self.assertEqual(reason,"front_clearance")
+
+    def test_narrow_runtime_can_move_without_normal_9cm_floor(self):
+        x=EntryRacelineShadow(self.model,self.ref,FusionParams(),self.params())
+        x.step(echo(1.,l=.035,r=.042),1.)
+        out=x.step(echo(1.1,l=.035,r=.042),1.1)
+        self.assertEqual(out.state,"ENTRY_PAIR")
+        self.assertGreater(out.guarded.motor_pwm,0.)
+        self.assertAlmostEqual(out.guarded.steering_rad,0.,delta=.02)
+        out=x.step(echo(1.2,l=.015,r=.042),1.2,previous_duty=30.)
+        self.assertEqual(out.guarded.motor_pwm,0.)
+
+    def test_narrow_pace_is_bounded_by_balance_and_clearance(self):
+        pace=EntryPace(80,FastPacePlan(straight_pct=80,corner_pct=50))
+        base=ControlCommand(.30,0.)
+        cmd=pace.command(base,echo(1.,l=.035,r=.042,f=.9),1.,30.,False,narrow=True)
+        self.assertEqual(cmd.motor_pwm,.30)
+        cmd=pace.command(base,echo(1.1,l=.07,r=.077,f=.9),1.1,30.,False,narrow=True)
+        self.assertGreater(cmd.motor_pwm,.30)
+        self.assertLessEqual(cmd.motor_pwm,.50)
+        cmd=pace.command(base,echo(1.2,l=.07,r=.077,f=.9),1.2,30.,False,narrow=False)
+        self.assertEqual(cmd.motor_pwm,.30)
