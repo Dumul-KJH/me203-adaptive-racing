@@ -109,6 +109,8 @@ class TestAngledRace(unittest.TestCase):
         self.step(10.,left=.73,front=.616,right=.166)
         self.step(10.0962,left=.364,front=.587,right=.163)
         self.step(10.1924)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.step(10.2886)
         self.assertFalse(self.inner._front_left_assist)
         self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
 
@@ -148,13 +150,31 @@ class TestAngledRace(unittest.TestCase):
         self.assertEqual(self.inner.debug.turn_dir,0)
         self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
 
-    def test_open_side_exit_releases_on_two_centered_outer_samples(self):
+    def test_normal_corner_cannot_exit_on_centered_outer_echo_alone(self):
         self.step(10.,left=.70,right=.12)
         self.step(10.0962,left=.70,right=.115)
-        cmd=self.step(10.1924,left=.70,right=.17)
-        self.assertGreaterEqual(cmd.steering_rad,0.)
+        # C1: a perpendicular wall reflection can resemble straight distance
+        # for several pings while the opposite wall is still open.
+        for i in range(1,7):
+            cmd=self.step(10.0962+i*.0962,left=.695,front=.737,right=.160)
+            self.assertAlmostEqual(cmd.steering_rad,.92*.3844)
+            self.assertEqual(self.inner.debug.turn_dir,1)
+            self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.step(10.7696,left=.196,front=.884,right=.139)
         self.assertEqual(self.inner.debug.turn_dir,1)
-        self.step(10.2886,left=.70,right=.17)
+        self.step(10.8658,left=.186,front=.807,right=.165)
+        self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
+
+    def test_front_assisted_open_finish_requires_four_centered_samples(self):
+        self.step(10.,left=.73,front=.616,right=.166)
+        self.step(10.0962,left=.364,front=.587,right=.163)
+        for i in range(1,14):
+            self.step(10.0962+i*.0962,left=.70,front=.85,right=.24)
+        for i in range(14,17):
+            cmd=self.step(10.0962+i*.0962,left=.70,front=.85,right=.17)
+            self.assertEqual(self.inner.debug.turn_dir,1)
+            self.assertGreater(cmd.steering_rad,.7*.3844)
+        self.step(10.0962+17*.0962,left=.70,front=.85,right=.17)
         self.assertEqual(self.inner.debug.turn_dir,0)
         self.assertEqual(self.inner.debug.mode,"ANGLED_RIGHT_WALL")
 
@@ -318,6 +338,8 @@ class TestAngledRace(unittest.TestCase):
         self.step(10.,left=.60,right=.115,front=.48)
         self.step(10.0962,left=.60,right=.115,front=.45)
         self.step(10.1924)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.step(10.2886)
         self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
         self.assertEqual(self.inner.debug.turn_dir,0)
 
@@ -360,6 +382,22 @@ class TestAngledRace(unittest.TestCase):
         sup.step(state(10.0962,front=None),TrackState(10.0962),10.0962)
         with self.assertRaises(SupervisorStop):
             sup.step(state(10.1924,front=None),TrackState(10.1924),10.1924)
+
+    def test_low_speed_front_margin_c2_snapshot_and_close_stop(self):
+        self.p.speed=replace(self.p.speed,front_stop_m=.17)
+        sup=AngledSupervisor(self.inner,SupervisorParams(front_stop_m=.17,
+                             v_max_mps=.60,front_reliable_range_m=1.,side_contact_m=.035))
+        sup.step(state(10.,left=.70,right=.115),TrackState(10.),10.)
+        sup.step(state(10.0962,left=.70,right=.101),TrackState(10.0962),10.0962)
+        now=10.1924
+        s=SensorData(sample(now-.0073,.83308),sample(now-.07147,.231878),
+                     sample(now-.0394,.094964))
+        cmd=sup.step(s,TrackState(now),now)
+        self.assertAlmostEqual(cmd.motor_pwm,.25)
+        self.assertAlmostEqual(sup.debug.front_bound_m,.188996,places=5)
+        with self.assertRaises(SupervisorStop):
+            sup.step(state(10.2886,left=.70,front=.15,right=.095),
+                     TrackState(10.2886),10.2886)
 
     def test_supervisor_close_stop_latched_for_trial(self):
         sup=AngledSupervisor(self.inner,SupervisorParams(front_stop_m=.20,
