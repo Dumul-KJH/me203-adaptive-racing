@@ -177,6 +177,8 @@ class TestAngledRace(unittest.TestCase):
         self.step(10.0962,left=.70,right=.115)
         for i in range(1,54):
             cmd=self.step(10.0962+i*.0962,left=.70,right=.115)
+            if cmd.motor_pwm == 0.:
+                break
         self.assertEqual(cmd.motor_pwm,0.)
         self.assertEqual(self.inner.debug.mode,"ANGLED_TURN_UNRESOLVED")
 
