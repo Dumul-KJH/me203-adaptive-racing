@@ -412,9 +412,28 @@ class TestFastPace(unittest.TestCase):
         self.sup.pace=self.pace
         t=self.accelerate()
         self.step(t+.0962,left=.70,right=.12)
-        cmd=self.step(t+.1924,left=.70,right=.20)
+        # Two distinct openings plus a close outer echo are required
+        # to establish the turn. A wide echo alone cannot arm it.
+        cmd=self.step(t+.1924,left=.70,right=.12)
+        self.assertEqual(self.inner.debug.turn_dir,1)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        cmd=self.step(t+.2886,left=.70,right=.20)
+        self.assertEqual(self.inner.debug.turn_dir,1)
         self.assertLessEqual(cmd.motor_pwm,.30)
         self.assertEqual(self.sup.debug.corner_phase,"corner_entry")
+        self.assertEqual(self.sup.debug.corner_clear_samples,0)
+        self.assertAlmostEqual(self.sup.sp.front_stop_m,self.pace.budget(80)[1])
+
+    def test_phased_corner_unconfirmed_opening_keeps_uncertain_low(self):
+        self.pace=replace(self.pace,corner_pct=60)
+        self.sup.pace=self.pace
+        t=self.accelerate()
+        self.step(t+.0962,left=.70,right=.12)
+        cmd=self.step(t+.1924,left=.70,right=.20)
+        self.assertEqual(self.inner.debug.turn_dir,0)
+        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertEqual(self.sup.debug.corner_phase,"corner_uncertain")
+        self.assertEqual(self.sup.debug.corner_clear_samples,0)
         self.assertAlmostEqual(self.sup.sp.front_stop_m,self.pace.budget(80)[1])
 
     def test_phased_corner_front_timeout_or_near_side_cuts_boost(self):
