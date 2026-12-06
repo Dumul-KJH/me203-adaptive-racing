@@ -501,6 +501,50 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(alignment.state, "CENTER_CHECK")
         self.assertEqual(alignment.reason, "")
 
+    def test_center_back_settle_handles_flicker_short_edge_and_green_departure_after_abort(self):
+        # 1) Single-frame dropout at timeout uses the reliable pose observed earlier in settle.
+        flicker = line_tracing.TapeAlignment()
+        flicker.start(0.0, 0.35)
+        flicker.tries = 2
+        flicker.forward_budget = 0.35
+        flicker.s_turn_done = True
+        flicker.enter("CENTER_BACK_SETTLE", 1.0)
+        pose = line_tracing.AlignmentEdge(math.radians(-5.8), (60, 0), (70, 119), 2.9)
+        self.assertEqual(flicker.step(1.30, pose, False, -1.0), (0.0, 0.0, None))
+        steer, speed, pulse = flicker.step(1.44, None, False, -1.0)
+        self.assertEqual(flicker.state, "CENTER_FORWARD")
+        self.assertEqual(speed, line_tracing.ALIGN_FORWARD_PWM)
+        self.assertEqual(pulse, 0.35)
+        self.assertNotEqual(steer, 0.0)
+
+        # 2) Short lower edge at tape end retries reverse instead of aborting, while true loss aborts.
+        short_after_rev = line_tracing.TapeAlignment()
+        short_after_rev.start(0.0, 0.35)
+        short_after_rev.tries = 2
+        short_after_rev.enter("CENTER_BACK_SETTLE", 1.0)
+        short_edge = line_tracing.AlignmentEdge(math.radians(-6.1), (60, 70), (65, 119), None)
+        _, speed, pulse = short_after_rev.step(1.44, short_edge, False, -1.0)
+        self.assertEqual(short_after_rev.state, "CENTER_BACK")
+        self.assertEqual(speed, -line_tracing.ALIGN_REVERSE_PWM)
+        self.assertEqual(pulse, line_tracing.ALIGN_INITIAL_REVERSE_S)
+
+        lost_after_rev = line_tracing.TapeAlignment()
+        lost_after_rev.start(0.0, 0.35)
+        lost_after_rev.tries = 2
+        lost_after_rev.enter("CENTER_BACK_SETTLE", 1.0)
+        self.assertEqual(lost_after_rev.step(1.44, None, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(lost_after_rev.state, "ALIGN_ABORT")
+
+        # 3) Even after ALIGN_ABORT, confirming green must transition to GO instead of staying stopped forever.
+        red_only = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
+        red_only[:40, 20:100] = (0, 0, 255)
+        blank = np.full_like(red_only, 30)
+        green_only = np.full_like(red_only, 30)
+        green_only[:40, 20:100] = (0, 255, 0)
+        rows = self.run_tracing([red_only] * 18 + [blank] * 36 + [green_only] * 6, "--center")
+        self.assertTrue(any(r["state"] == "ALIGN_ABORT" for r in rows))
+        self.assertTrue(any(r["state"] == "GO" and float(r["speed"]) > 0 for r in rows))
+
     def test_vertical_edge_outside_body_centre_needs_lateral_correction(self):
         for direction in (-1, 1):
             alignment = line_tracing.TapeAlignment()

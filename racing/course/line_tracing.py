@@ -425,11 +425,12 @@ class TapeAlignment:
         self.stop_row = -1.0
         self.reverse_steer = 0.0
         self.last_edge = None
+        self.settled_edge = None
         self.s_turn_done = False
         self.reason = ""
 
     def enter(self, state, now):
-        self.state, self.since, self.streak = state, now, 0
+        self.state, self.since, self.streak, self.settled_edge = state, now, 0, None
 
     def start(self, now, stop_row):
         self.stop_row = min(stop_row, ALIGN_STOP_ROW_MAX)
@@ -488,6 +489,8 @@ class TapeAlignment:
         if self.state in ("CENTER_CHECK", "CENTER_BACK_SETTLE", "CENTER_FINAL_CHECK"):
             if elapsed < ALIGN_SETTLE_S:
                 return 0.0, 0.0, None
+            if reliable:
+                self.settled_edge = edge
 
             self.streak = self.streak + 1 if aligned else 0
             timed_out = elapsed >= ALIGN_SETTLE_S + ALIGN_CHECK_S
@@ -499,6 +502,10 @@ class TapeAlignment:
 
             if not timed_out or aligned:
                 return 0.0, 0.0, None
+            if not reliable and self.state == "CENTER_BACK_SETTLE" and self.settled_edge is not None:
+                # Avoid aborting on a single-frame dropout at timeout when a reliable pose was seen at rest.
+                edge = self.settled_edge
+                reliable = True
             if not reliable:
                 if self.state == "CENTER_FINAL_CHECK":
                     # The aligned pose was checked at rest before this return with straight steering.
@@ -506,6 +513,9 @@ class TapeAlignment:
                         return self.finish("ALIGN_DONE", now, "retained pre-return alignment at tape end")
                     return self.finish("ALIGN_ABORT", now, "heading changed on the straight return")
                 if self.state == "CENTER_CHECK":
+                    return self.begin_reverse(now, searching=True)
+                if edge is not None or not before_red_stop:
+                    # Only a short lower edge or the red light is visible after reverse; back up further onto tape.
                     return self.begin_reverse(now, searching=True)
                 return self.finish("ALIGN_ABORT", now, "no reliable left tape edge after reverse")
             if green:
@@ -1167,7 +1177,7 @@ def main():
                 elif state == "FOLLOW" and green_cnt >= LIGHT_CONFIRM and light["green_bot"] >= STOP_ROW:
                     state, go_t = "GO", now
                     print(f"[{now:5.2f}s] green light (already green on arrival) -> GO")
-            elif state == "STOP" and green_cnt >= LIGHT_CONFIRM:
+            elif state in ("STOP", "ALIGN_ABORT") and green_cnt >= LIGHT_CONFIRM:
                 state, go_t = "GO", now
                 print(f"[{now:5.2f}s] green light -> GO")
 
