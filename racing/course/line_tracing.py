@@ -127,6 +127,7 @@ ALIGN_REVERSE_MIN_S = 0.20
 ALIGN_REVERSE_MAX_S = 0.35
 ALIGN_INITIAL_PULLBACK_S = 0.08  # Leave ~1.5 cm more margin before the red light after the first retreat.
 ALIGN_STOP_ROW_MAX = 0.28        # Stop forward return as soon as red re-enters the upper frame.
+ALIGN_RED_FRAC = 0.015           # Early red threshold during alignment return to limit coast overshoot.
 ALIGN_MAX_TRIES = 3
 ALIGN_REVERSE_PWM = 26
 ALIGN_FORWARD_PWM = 26
@@ -413,6 +414,8 @@ class TapeAlignment:
         self.forward_budget = 0.0
         self.searching = False
         self.stop_row = -1.0
+        self.reverse_steer = 0.0
+        self.last_edge = None
         self.reason = ""
 
     def enter(self, state, now):
@@ -420,6 +423,8 @@ class TapeAlignment:
 
     def start(self, now, stop_row):
         self.stop_row = min(stop_row, ALIGN_STOP_ROW_MAX)
+        self.reverse_steer = 0.0
+        self.last_edge = None
         self.enter("CENTER_CHECK", now)
 
     def finish(self, state, now, reason=""):
@@ -427,14 +432,25 @@ class TapeAlignment:
         self.enter(state, now)
         return 0.0, 0.0, None
 
-    def begin_reverse(self, now, searching):
+    def begin_reverse(self, now, searching, edge=None):
         if self.tries >= ALIGN_MAX_TRIES:
             return self.finish("ALIGN_ABORT", now, "alignment attempt limit reached")
         self.tries += 1
         self.searching = searching
         self.forward_budget = 0.0
-        self.enter("CENTER_BACK", now)
-        return 0.0, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
+        pose = edge if (edge is not None and edge.center_offset_cm is not None) else self.last_edge
+        # Keep the initial retreat near the traffic light straight; allow steered reverse on retries.
+        if self.tries == 1 or pose is None:
+            self.reverse_steer = 0.0
+            self.enter("CENTER_BACK", now)
+            return 0.0, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
+        self.reverse_steer = self.reverse_correction_steer(pose)
+        if abs(self.reverse_steer) < 1e-3:
+            self.reverse_steer = 0.0
+            self.enter("CENTER_BACK", now)
+            return 0.0, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
+        self.enter("CENTER_PRESTEER", now)
+        return self.reverse_steer, 0.0, None
 
     @staticmethod
     def aligned(edge):
@@ -446,6 +462,8 @@ class TapeAlignment:
         """Return steering, signed duty and an optional motor pulse duration."""
         elapsed = now - self.since
         reliable = edge is not None and edge.center_offset_cm is not None
+        if reliable:
+            self.last_edge = edge
         aligned = self.aligned(edge)
         # With the downward camera, retreating onto the tape moves the red light above the frame (red_row < 0).
         before_red_stop = red_row < self.stop_row
@@ -481,7 +499,13 @@ class TapeAlignment:
                 steer = self.correction_steer(edge)
                 self.enter("CENTER_FORWARD", now)
                 return steer, ALIGN_FORWARD_PWM, self.forward_budget
-            return self.begin_reverse(now, searching=False)
+            return self.begin_reverse(now, searching=False, edge=edge)
+
+        if self.state == "CENTER_PRESTEER":
+            if elapsed >= ALIGN_PRESTEER_S:
+                self.enter("CENTER_BACK", now)
+                return self.reverse_steer, -ALIGN_REVERSE_PWM, ALIGN_REVERSE_MAX_S
+            return self.reverse_steer, 0.0, None
 
         if self.state == "CENTER_BACK":
             self.streak = self.streak + 1 if reliable else 0
@@ -492,7 +516,7 @@ class TapeAlignment:
                 self.forward_budget = max(0.0, reverse_s - pullback)
                 self.enter("CENTER_BACK_SETTLE", now)
                 return 0.0, 0.0, None
-            return 0.0, -ALIGN_REVERSE_PWM, None
+            return self.reverse_steer, -ALIGN_REVERSE_PWM, None
 
         if self.state == "CENTER_FORWARD":
             if aligned or elapsed >= self.forward_budget or not before_red_stop:
@@ -517,11 +541,28 @@ class TapeAlignment:
         raise RuntimeError(f"Unexpected alignment state: {self.state}")
 
     @staticmethod
-    def correction_steer(edge):
-        # Keep the effective lookahead (4.2 / 0.21 = 20 cm) ahead of the lens (12.5 cm from body centre)
-        # so forward correction straightens heading instead of amplifying it.
-        return float(np.clip(0.21 * edge.center_offset_cm + 4.2 * edge.heading_rad,
-                             -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
+    def _opposing_lateral_weight(heading_rad):
+        heading_deg = abs(math.degrees(heading_rad))
+        half = ALIGN_HEADING_DEG / 2
+        return max(0.0, min(1.0, (ALIGN_HEADING_DEG - heading_deg) / half))
+
+    @classmethod
+    def correction_steer(cls, edge):
+        # Prioritize heading alignment: prevent lateral offset from cancelling heading correction when |heading| > 5 deg.
+        heading = 3.0 * edge.heading_rad
+        lateral = 0.18 * edge.center_offset_cm
+        if heading * lateral < 0:
+            lateral *= cls._opposing_lateral_weight(edge.heading_rad)
+        return float(np.clip(heading + lateral, -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
+
+    @classmethod
+    def reverse_correction_steer(cls, edge):
+        # In reverse, positive (right) steering swings the nose left (reducing negative heading) and tail right.
+        heading = -3.0 * edge.heading_rad
+        lateral = 0.15 * edge.center_offset_cm
+        if heading * lateral < 0:
+            lateral *= cls._opposing_lateral_weight(edge.heading_rad)
+        return float(np.clip(heading + lateral, -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
 
 
 # =====================================================================
@@ -1079,7 +1120,7 @@ def main():
                     now = time.monotonic() - t_start
                 steer, speed, pulse_s = alignment.step(
                     now, alignment_edge, green_cnt >= LIGHT_CONFIRM and red_cnt == 0,
-                    light["red_bot"] if red_cnt else -1.0)
+                    light["red_bot"] if light["red"] >= ALIGN_RED_FRAC else -1.0)
                 state = alignment.state
                 if state == "ALIGN_DONE":
                     print(f"[{now:5.2f}s] {alignment.reason} -> STOP")

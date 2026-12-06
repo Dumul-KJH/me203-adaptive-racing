@@ -342,49 +342,70 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(pulse, line_tracing.ALIGN_REVERSE_MAX_S)
 
     def test_alignment_correction_steer_straightens_converging_heading(self):
-        # Pose from real run 20261206_221611 (front already converging toward tape at -11.73 deg).
-        converging = line_tracing.AlignmentEdge(math.radians(-11.73), (60, 0), (85, 119), 3.56)
-        self.assertLess(line_tracing.TapeAlignment.correction_steer(converging), 0.0)
+        # Poses from real runs 20261206_221611 and 20261206_223753: lateral offset must not cancel heading correction.
+        for offset_cm, heading_deg in ((3.56, -11.73), (2.84, -9.12), (3.33, -9.38)):
+            converging = line_tracing.AlignmentEdge(math.radians(heading_deg), (60, 0), (85, 119), offset_cm)
+            self.assertLessEqual(line_tracing.TapeAlignment.correction_steer(converging), -0.40)
+            self.assertGreaterEqual(line_tracing.TapeAlignment.reverse_correction_steer(converging), 0.40)
         # Pure lateral offset at zero heading steers toward the tape.
         for sign in (-1, 1):
             lateral_only = line_tracing.AlignmentEdge(0.0, (60, 0), (60, 119), 1.5 * sign)
             self.assertGreater(sign * line_tracing.TapeAlignment.correction_steer(lateral_only), 0.0)
+            self.assertGreater(sign * line_tracing.TapeAlignment.reverse_correction_steer(lateral_only), 0.0)
 
     def test_center_forward_stops_at_red_without_aborting_when_tape_ends(self):
         alignment = line_tracing.TapeAlignment()
         alignment.start(0.0, 0.33)
         alignment.tries = 1
         alignment.forward_budget = 0.27
+        alignment.last_edge = line_tracing.AlignmentEdge(math.radians(-9.12), (60, 0), (80, 119), 2.84)
         alignment.enter("CENTER_FORWARD", 1.0)
         short_edge = line_tracing.AlignmentEdge(math.radians(-8.36), (60, 70), (70, 119), None)
         # Red reaching stop_row with only a short lower edge must pause in CENTER_CHECK, not abort.
         self.assertEqual(alignment.step(1.20, short_edge, False, 0.32), (0.0, 0.0, None))
         self.assertEqual(alignment.state, "CENTER_CHECK")
         self.assertEqual(alignment.reason, "")
-        # Settling at red without a full tape edge should start attempt 2 reverse instead of aborting.
+        # Settling at red without a full tape edge should start attempt 2 steered reverse via CENTER_PRESTEER.
         steer, speed, pulse = alignment.step(1.65, None, False, 0.70)
-        self.assertEqual(alignment.state, "CENTER_BACK")
+        self.assertEqual(alignment.state, "CENTER_PRESTEER")
         self.assertEqual(alignment.tries, 2)
+        self.assertGreater(steer, 0.0)
+        self.assertEqual(speed, 0.0)
+        self.assertIsNone(pulse)
+        steer, speed, pulse = alignment.step(1.78, None, False, 0.70)
+        self.assertEqual(alignment.state, "CENTER_BACK")
+        self.assertGreater(steer, 0.0)
         self.assertEqual(speed, -line_tracing.ALIGN_REVERSE_PWM)
         self.assertEqual(pulse, line_tracing.ALIGN_REVERSE_MAX_S)
 
-    def test_initial_retreat_applies_pullback_once_for_earlier_red_stop(self):
+    def test_initial_retreat_is_straight_with_pullback_and_retry_allows_steered_reverse(self):
         alignment = line_tracing.TapeAlignment()
         alignment.start(0.0, 0.45)
         self.assertEqual(alignment.stop_row, line_tracing.ALIGN_STOP_ROW_MAX)
         edge = line_tracing.AlignmentEdge(math.radians(-10.0), (60, 0), (80, 119), 2.5)
-        # Attempt 1 subtracts ALIGN_INITIAL_PULLBACK_S so the waiting position sits farther back.
-        alignment.step(0.44, edge, False, 0.45)
+        # Attempt 1 near the traffic light stays straight and subtracts ALIGN_INITIAL_PULLBACK_S.
+        steer, speed, pulse = alignment.step(0.44, edge, False, 0.45)
         self.assertEqual(alignment.state, "CENTER_BACK")
+        self.assertEqual(steer, 0.0)
+        self.assertEqual(speed, -line_tracing.ALIGN_REVERSE_PWM)
+        self.assertEqual(pulse, line_tracing.ALIGN_REVERSE_MAX_S)
         alignment.step(0.80, edge, False, -1.0)
         self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
         self.assertAlmostEqual(
             alignment.forward_budget,
             line_tracing.ALIGN_REVERSE_MAX_S - line_tracing.ALIGN_INITIAL_PULLBACK_S,
         )
-        # Attempt 2 keeps the full reverse budget so repeated corrections do not drift backward.
-        alignment.begin_reverse(1.5, searching=False)
-        alignment.step(1.86, edge, False, -1.0)
+        # Attempt 2 pre-steers for reverse correction and keeps the full reverse budget.
+        steer, speed, pulse = alignment.begin_reverse(1.5, searching=False, edge=edge)
+        self.assertEqual(alignment.state, "CENTER_PRESTEER")
+        self.assertGreater(steer, 0.0)
+        self.assertEqual(speed, 0.0)
+        self.assertIsNone(pulse)
+        steer, speed, pulse = alignment.step(1.63, edge, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_BACK")
+        self.assertGreater(steer, 0.0)
+        self.assertEqual(speed, -line_tracing.ALIGN_REVERSE_PWM)
+        alignment.step(1.99, edge, False, -1.0)
         self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
         self.assertAlmostEqual(alignment.forward_budget, line_tracing.ALIGN_REVERSE_MAX_S)
 
