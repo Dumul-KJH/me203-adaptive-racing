@@ -250,7 +250,8 @@ CENTER_BACK_END_CM = 15.0         # [CALIB] 13 -> 15, 12/04
 CENTER_BACK_MAX_S = 0.45          # safety limit per reverse (0.35 -> 0.45, 12/04; the car coasts after it)
 # Test mode: hold full right before moving and allow a slightly longer reverse.
 CENTER_RIGHT_BACK_STEER_S = 0.12
-CENTER_RIGHT_BACK_MAX_S = 0.50
+CENTER_RIGHT_BACK_MAX_S = 1.00
+CENTER_RIGHT_BACK_LINE_CONFIRM = 3  # consecutive usable frames needed to end the reverse
 CENTER_HEADING_FIRST_DEG = 5.0    # reverse corrects only the heading while it is off by more than this
 CENTER_FWD_K_Y = 0.3              # forward move: lateral gain (line following uses K_Y 0.85)
 CENTER_PWM = 34                   # [CALIB] motor % forward in a centring move (34 starts the car from rest at the start line)
@@ -812,6 +813,7 @@ class FinishAlignment:
         self.rear_error = self.clearance = None
         self.tries = self.no_wall = 0
         self.back_s = 0.0
+        self.back_line_ready = 0
         self.seen_fwd = False
         self.last_end = None             # line end (cm) when the line was last seen in CENTER_FWD
         self.creep_s = None              # blind creep time left after losing the line sideways
@@ -853,7 +855,7 @@ class FinishAlignment:
 
     def _arrive(self, now):
         """At the line end: centre with another move, or stop for good."""
-        self.end_ready = 0
+        self.end_ready = self.back_line_ready = 0
         if self.args.center and self.has_sonar and self.args.reapproach:
             if not self._good_enough() and self.tries < REAPPROACH_TRIES:
                 self.tries += 1
@@ -970,13 +972,21 @@ class FinishAlignment:
             self.no_wall = 0 if wall is not None else self.no_wall + 1
             too_close = sides is not None and any(
                 d is not None and d < CENTER_SIDE_MIN_CM for d in sides.values())
-            end = line.get("end_cm")
-            far_enough = line["found"] and (end is None or end >= args.center_back_end_cm)
-            done = far_enough or (line["found"] and self._centred() and elapsed > 0.1)
+            if args.center_right_back:
+                # Require a usable line for several frames before driving forward again.
+                line_visible = line["found"] and (end is None or end >= CENTER_PSI_MIN_END_CM)
+                self.back_line_ready = self.back_line_ready + 1 if line_visible else 0
+                done = self.back_line_ready >= CENTER_RIGHT_BACK_LINE_CONFIRM
+                reason = "line reacquired"
+            else:
+                far_enough = line["found"] and (end is None or end >= args.center_back_end_cm)
+                done = far_enough or (line["found"] and self._centred() and elapsed > 0.1)
+                reason = "back far enough" if far_enough else "centred"
             if done or too_close or elapsed >= back_max_s:
-                # Back far enough (or the walls are out of reach): drive to the line end again.
-                reason = ("back far enough" if far_enough else "centred" if done
-                          else "wall too close" if too_close else "time limit")
+                if too_close:
+                    reason = "wall too close"
+                elif not done:
+                    reason = "time limit"
                 print(f"[{now:5.2f}s] reverse done after {elapsed:.2f} s ({reason}), "
                       f"line {'seen' if line['found'] else 'NOT seen'}")
                 self.back_s = elapsed
@@ -1222,7 +1232,8 @@ def main(argv=None, on_green=None):
                       help="centring: the older short back-and-forth moves")
     ap.set_defaults(reapproach=REAPPROACH)
     ap.add_argument("--center-right-back", action="store_true",
-                    help="test full-right, longer reverse with --center --no-reapproach")
+                    help="test full-right reverse until the line is visible, up to 1 s "
+                         "(requires --center --no-reapproach)")
     ap.add_argument("--reapproach-back-s", type=float, default=REAPPROACH_BACK_S,
                     help="straight reverse (s) after the heading-first reverse")
     ap.add_argument("--center-back-end-cm", type=float, default=CENTER_BACK_END_CM,
