@@ -1034,7 +1034,10 @@ class PriorityRace(FusionController):
                         predicted=raw.distance_m-.12*min(guard.closing_mps,.5)
                         amount=_clamp((near+.04-predicted)/.04,0.,1.)
                         self.turn_feedback+=away*maximum*.25*amount
-                steer=_clamp(self.turn_feedforward+self.turn_feedback,-maximum,maximum)
+                if self.unified_plan is not None:
+                    steer=self._unified_turn_safety(self.turn_feedforward,self.turn_feedback,maximum)
+                else:
+                    steer=_clamp(self.turn_feedforward+self.turn_feedback,-maximum,maximum)
                 # Never steer toward a side inside its soft clearance band.
                 if raw_l.distance_m<=near+.02:
                     steer=min(0.,steer)
@@ -1388,6 +1391,11 @@ class PriorityRace(FusionController):
                         and not opening and not observed_opening):
                     steer=self._approach_preview_steer(
                         steer,track,now,raw_l,raw_r,f,l,r,front,stop,near,maximum)
+            if plan is not None:
+                # Safety arbitration only: no straight/preview controller
+                # competes with the selected path during normal motion.
+                steer=self._unified_straight_safety(steer,raw_l,raw_r,near,
+                                                     maximum,aligning)
             # Bias is advisory: release toward-wall steering in the
             # soft 2 cm band, without a speed penalty for offset error.
             if raw_r.fresh(now,.15) and raw_r.distance_m<=near+.02:
@@ -1750,7 +1758,10 @@ class PriorityRace(FusionController):
                 predicted=raw.distance_m-.12*min(guard.closing_mps,.5)
                 amount=_clamp((near+.04-predicted)/.04,0.,1.)
                 self.turn_feedback+=away*maximum*.25*amount
-        steer=_clamp(steer+self.turn_feedback,-maximum,maximum)
+        if self.unified_plan is not None:
+            steer=self._unified_turn_safety(steer,self.turn_feedback,maximum)
+        else:
+            steer=_clamp(steer+self.turn_feedback,-maximum,maximum)
         if raw_l.distance_m<=near+.02:
             steer=min(0.,steer)
             self._steer=min(0.,self._steer)
@@ -1806,6 +1817,34 @@ class PriorityRace(FusionController):
             return False
         ys=[y for _,y in points]
         return median(ys)>=.08 and median(ys[-2:])-median(ys[:2])>=.065
+
+    @staticmethod
+    def _unified_turn_safety(steer,trim,maximum):
+        # A threatened wall is an override, not another tracking goal.
+        # Do not let opposite nominal steering cancel its away command.
+        if trim:
+            away=1 if trim>0. else -1
+            steer=away*max(away*steer,abs(trim))
+        return _clamp(steer,-maximum,maximum)
+
+    def _unified_straight_safety(self,steer,raw_l,raw_r,near,maximum,aligning):
+        # Retain the proven proactive clearance authority of the previous
+        # straight and post-turn overlay, but only as a risk override.
+        if aligning:
+            predicted_l=raw_l.distance_m-.12*min(self.guard_left.closing_mps,.5)
+            predicted_r=raw_r.distance_m-.12*min(self.guard_right.closing_mps,.5)
+            risk=_clamp((.12-min(predicted_l,predicted_r))/.04,0.,1.)
+            if risk>0.:
+                away=1 if predicted_r<predicted_l else -1
+                steer=away*max(away*steer,maximum*.65*risk)
+        else:
+            for away,raw,guard in ((-1,raw_l,self.guard_left),(1,raw_r,self.guard_right)):
+                if raw.distance_m<=near+.04:
+                    predicted=raw.distance_m-.12*min(guard.closing_mps,.5)
+                    risk=_clamp((near+.02-predicted)/.02,0.,1.)
+                    if risk>0.:
+                        steer=away*max(away*steer,maximum*.20*risk)
+        return _clamp(steer,-maximum,maximum)
 
     def _unified_fit(self,track,now,dt,raw_l,raw_r,f,front,stop,near,maximum,
                      direction,*,active=False,aligning=False):
