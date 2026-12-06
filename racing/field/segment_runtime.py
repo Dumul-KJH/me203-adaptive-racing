@@ -608,7 +608,14 @@ class EntryRacelineShadow:
             if self.field_pace is not None and s.status==RangeStatus.TIMEOUT:
                 self.filter.observe_timeout(j)
             else:
-                self.filter.observe(j,s.distance_m if s.status==RangeStatus.OK else None)
+                transition=False
+                if self.field_pace is not None and state.state=="TRACKING" and not self.filter.lost:
+                    # A bounded sample of the posterior determines whether
+                    # a common curve is imminent; no fixed corner reset.
+                    cdf=np.cumsum(self.filter.w);cdf[-1]=1.
+                    ids=np.searchsorted(cdf,(np.arange(16)+.5)/16)
+                    transition=bool(upcoming_turn_consensus(self.model,self.filter.p[ids]))
+                self.filter.observe(j,s.distance_m if s.status==RangeStatus.OK else None,transition=transition)
             if self.filter.stats["accepted"]>before:
                 self.accepted_echo[j]=stamp
                 self.accepted_history[j]=stamp
