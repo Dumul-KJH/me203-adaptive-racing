@@ -1,6 +1,6 @@
 """Integrated, non-actuating entry -> local registration -> raceline proposal.
 
-The traffic-light stage supplies green; exam gate closes after passage.
+Called after the existing traffic-light stage releases racing. No light detection.
 No controller is allowed to send its proposal to GPIO here. Initial entry
 uses the existing low-speed angled controller/supervisor; the raceline
 candidate is independently checked against actual sensor evidence.
@@ -56,10 +56,8 @@ def straight_prior(model,sensors,now):
         return None,"map_mismatch"
     states=states[valid]; score=score[valid]
     w=np.exp(score-score.max());w/=w.sum()
-    mean=w@states; spread=np.sqrt(w@((states-mean)**2))
-    if spread[0]>.13 or spread[1]>.045 or spread[2]>.16:
-        return None,"pose_ambiguous"
-    return (states,w),"candidate"
+    # Preserve ambiguity; no handoff until a moving filter converges.
+    return (states,w),"provisional_candidate"
 
 
 class ProposalSafety:
@@ -156,20 +154,21 @@ class EntryRacelineShadow:
         self.accepted_echo={}
         self.last_registration=None
         self.registration_count=0
+        self.registration_travel=0.
         self.compute_ms=[]
         self.speed_nominal=0.
         self.terminal=None
 
-    def step(self,sensors,now,green=False,
+    def step(self,sensors,now,
              previous_duty=0.,previous_wheel=0.):
         begin=time.perf_counter()
         try:
-            return self._step(sensors,now,green,
+            return self._step(sensors,now,
                               previous_duty,previous_wheel)
         finally:
             self.compute_ms.append((time.perf_counter()-begin)*1000.)
 
-    def _step(self,sensors,now,green,previous_duty,previous_wheel):
+    def _step(self,sensors,now,previous_duty,previous_wheel):
         def stopped(reason):
             self.terminal=reason
             return ShadowStep("STOP",reason,STOP_REQUEST,STOP_REQUEST)
@@ -183,44 +182,43 @@ class EntryRacelineShadow:
         if not math.isfinite(now) or (old is not None and not 0<now-old<=.15):
             return stopped("clock_or_loop_gap")
         self.clock=now
-        state=self.entry.feed(sensors,now,green)
+        state=self.entry.feed(sensors,now)
         if state.state=="FAILED":
             return stopped(state.reason)
-        if state.state=="WAIT_GREEN":
+        if state.state=="START_READY":
             return ShadowStep(state.state,state.reason,STOP_REQUEST,STOP_REQUEST)
-        if self.filter is None:
+        base=None
+        if state.state!="TRACKING":
             try:
                 base=self.baseline.step(sensors,TrackState(now),now)
             except SupervisorStop as exc:
                 return stopped("entry_supervisor:"+exc.reason)
-            # An ambiguous early turn must not be mistaken for C1 or the gate.
-            if self.baseline.debug.turn_dir and not state.anchor_candidate:
-                return stopped("unexpected_entry_turn")
-            # Entry uses the existing supervisor, never a raceline override.
-            if state.anchor_candidate:
-                stamps=tuple(getattr(sensors,n).captured_at_s for n in NAMES)
-                if self.last_registration is None or all(a>b for a,b in zip(stamps,self.last_registration)):
-                    self.last_registration=stamps
-                    prior,reason=straight_prior(self.model,sensors,now)
-                    self.registration_count=self.registration_count+1 if prior is not None else 0
-                    if prior is not None and self.registration_count>=2:
-                        states,w=prior
-                        pf=RollingFilter(self.model,self.reference,self.seed)
-                        pf.p=states[pf.rng.choice(len(states),size=pf.n,p=w)].copy()
-                        pf.p[:,3]=pf.rng.uniform(.70,1.30,pf.n)
-                        pf.w.fill(1/pf.n)
-                        if self.entry.accept_registration(True):
-                            self.filter=pf
-                            self.last=dict(zip(NAMES,stamps))
-                            self.accepted_echo=dict(zip(range(3),stamps))
-                            self.speed_nominal=speed(previous_duty)
-                            # Stop on the handoff tick if baseline stopped.
-                            if base.motor_pwm<=0:
-                                return stopped("baseline_stop_at_handoff")
-                            return ShadowStep("TRACKING","registration_candidate",base,base)
-                return ShadowStep("SYNC_CANDIDATE","waiting_for_consistent_pose",base,base)
-            self.registration_count=0
-            return ShadowStep(state.state,state.reason,base,base)
+            if self.baseline.debug.turn_dir:
+                return stopped("unexpected_entry_turn_before_registration")
+            if not state.anchor_candidate:
+                self.filter=None
+                self.registration_count=0
+                self.registration_travel=0.
+                self.accepted_echo={}
+                return ShadowStep(state.state,state.reason,base,base)
+            if base.motor_pwm<=0:
+                return stopped("baseline_stop_at_sync")
+            if self.filter is None:
+                prior,reason=straight_prior(self.model,sensors,now)
+                if prior is None:
+                    return ShadowStep(state.state,reason,base,base)
+                states,w=prior
+                pf=RollingFilter(self.model,self.reference,self.seed)
+                pf.p=states[pf.rng.choice(len(states),size=pf.n,p=w)].copy()
+                pf.p[:,3]=pf.rng.uniform(.70,1.30,pf.n)
+                pf.w.fill(1/pf.n)
+                self.filter=pf
+                self.last={n:getattr(sensors,n).captured_at_s for n in NAMES}
+                self.accepted_echo={}
+                self.registration_travel=0.
+                self.registration_count=0
+                self.speed_nominal=speed(previous_duty)
+                return ShadowStep(state.state,"provisional_pose_initialized",base,base)
         dt=now-old
         target=speed(previous_duty)
         v0=self.speed_nominal
@@ -252,6 +250,17 @@ class EntryRacelineShadow:
         mean,spread,xy,yaw=report
         recent=sum(0<=now-t<=.20 for t in self.accepted_echo.values())
         localized=(recent>=2 and spread[0]<=.16 and spread[1]<=.045 and spread[2]<=.20)
+        if state.state!="TRACKING":
+            self.registration_travel+=(v0+v1)*dt/2
+            self.registration_count=self.registration_count+1 if localized else 0
+            # Require movement and consecutive confident filter reports,
+            # not multiple independent resets from static snapshots.
+            if not (self.registration_travel>=.06 and self.registration_count>=3
+                    and spread[0]<=.13 and spread[2]<=.16):
+                return ShadowStep(state.state,"provisional_pose_updating",base,base)
+            if not self.entry.accept_registration(True):
+                return stopped("registration_state_invalid")
+            return ShadowStep("TRACKING","moving_registration_candidate",base,base)
         angle,v=self.reference.command(xy,yaw,mean[0],v1,self.plan)
         # Invert the provisional low-speed interpolation and use measured
         # symmetric steering cap. Motion commands remain proposals.
