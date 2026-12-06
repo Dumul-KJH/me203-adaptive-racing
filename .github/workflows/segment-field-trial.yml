@@ -15,3 +15,5 @@ jobs:
           python-version: '3.9'
       - run: python -m unittest discover -s tests -p 'test_segment_trial.py' -v
       - run: python -m racing.field.segment_trial --help
+      - run: python -m pip install numpy==1.26.4 scipy==1.13.1
+      - run: python -m unittest discover -s tests -p 'test_segment_entry_runtime.py' -v
