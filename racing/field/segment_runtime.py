@@ -14,6 +14,7 @@ from racing.interfaces import ControlCommand, RangeStatus, STOP_REQUEST, TrackSt
 from racing.field.segment_entry import EntrySync
 from racing.field.angled_race import AngledController, AngledSupervisor
 from racing.field.supervisor import SupervisorStop
+from racing.field.angled_pace import FastPacePlan
 from racing.simulation.segment_closed_loop import RollingFilter
 from racing.simulation.segment_raceline import speed, NAMES
 
@@ -60,22 +61,79 @@ def straight_prior(model,sensors,now):
     return (states,w),"provisional_candidate"
 
 
+def duty_for_speed(v):
+    return float(np.interp(v,[0.,.2387,.317,1.10,1.45],[0.,25.,30.,80.,100.]))
+
+
+class EntryPace:
+    """Simulation-only acceleration with real echoes and recent-duty budget.
+
+    Never replace a baseline stop or steering. Opening is a topology cue,
+    not free-space evidence. A plausible side echo alone cannot authorize
+    fast travel. No hardware activation is provided.
+    """
+    def __init__(self,cap,pace):
+        if cap not in (30,50,60,80):
+            raise ValueError("entry cap must be 30/50/60/80")
+        self.cap=cap
+        self.pace=pace
+        self.history=[]
+        self.last=None
+
+    def command(self,base,sensors,now,previous_duty,uncertain):
+        dt=.032 if self.last is None else now-self.last
+        self.last=now
+        self.history=[(t,v) for t,v in self.history if now-t<=.50]
+        self.history.append((now,previous_duty))
+        recent=max(30.,max(v for _,v in self.history))
+        if base.motor_pwm<=0:
+            return base
+        f=sensors.front
+        side=sensors.right
+        side_ok=side.fresh(now,.12) and .105<=side.distance_m<=.30
+        l=sensors.left
+        left_ok=(not l.fresh(now,.18) or l.distance_m>=.105)
+        real_front=f.fresh(now,.12) and f.distance_m<=1.
+        # While braking retain the previous high-duty stopping envelope.
+        def enough(duty,margin):
+            vmax,stop,credit=self.pace.budget(max(recent,duty))
+            return real_front and f.distance_m>stop+vmax*max(0.,now-f.captured_at_s-credit)+margin
+        if recent>30 and not enough(recent,.02):
+            return STOP_REQUEST
+        if self.cap==30:
+            return base
+        target=100*base.motor_pwm
+        if side_ok and left_ok and abs(base.steering_rad)<=.12 and real_front:
+            maximum=min(self.cap,50 if uncertain else self.cap)
+            for candidate in range(maximum,30,-5):
+                # Reserve approach clearance before registration. This is
+                # deliberately conservative until front geometry is known.
+                if enough(candidate,.30):
+                    target=max(target,float(candidate))
+                    break
+        target=min(target,max(100*base.motor_pwm,previous_duty+150*max(0.,dt)))
+        return ControlCommand(target/100.,base.steering_rad)
+
+
 class ProposalSafety:
     """Independent stop gate. No synthetic front clearance from TIMEOUT.
 
     Low-speed shadow only: 30% cap and the existing measured 30% front
     stopping budget. No high-speed or physical supervisor certification.
     """
-    def __init__(self,params,max_steer):
+    def __init__(self,params,max_steer,cap=30,pace=None):
         self.sp=params
         self.max_steer=max_steer
+        self.cap=cap
+        self.pace=pace
+        self.history=[]
         self.last_now=None
         self.latched=""
         self.last_front=None
         self.stamps={}
         self.faults=dict.fromkeys(NAMES,0)
 
-    def check(self,sensors,now,cmd,localized):
+    def check(self,sensors,now,cmd,localized,previous_duty=0.):
         if self.latched:
             return STOP_REQUEST,self.latched
         def stop(reason):
@@ -99,7 +157,7 @@ class ProposalSafety:
                 return stop("side_contact_"+name)
         if not localized:
             return stop("localization_uncertain")
-        if not 0<=cmd.motor_pwm<=.30 or abs(cmd.steering_rad)>self.max_steer:
+        if not 0<=cmd.motor_pwm<=self.cap/100. or abs(cmd.steering_rad)>self.max_steer:
             return stop("command_outside_low_speed_envelope")
         f=sensors.front
         if f.status==RangeStatus.OK and f.fresh(now,.18) and f.distance_m<=1.:
@@ -108,9 +166,18 @@ class ProposalSafety:
             return stop("front_fault")
         if self.last_front is None or not self.last_front.fresh(now,.18):
             return stop("front_unknown")
-        credit=getattr(self.sp,"front_age_credit_s",0.)
-        bound=self.last_front.distance_m-self.sp.v_max_mps*max(0.,now-self.last_front.captured_at_s-credit)
-        if bound<=self.sp.front_stop_m+.02:
+        self.history=[(t,v) for t,v in self.history if now-t<=.50]
+        self.history.append((now,previous_duty))
+        recent=max(30.,100*cmd.motor_pwm,max(v for _,v in self.history))
+        vmax,stop,credit=(self.sp.v_max_mps,self.sp.front_stop_m,getattr(self.sp,"front_age_credit_s",0.))
+        if recent>30:
+            if self.pace is None:
+                return stop("high_speed_budget_missing")
+            if not f.fresh(now,.18) or f.distance_m>1.:
+                return stop("high_speed_front_unknown")
+            vmax,stop,credit=self.pace.budget(recent)
+        bound=self.last_front.distance_m-vmax*max(0.,now-self.last_front.captured_at_s-credit)
+        if bound<=stop+.02:
             return stop("front_clearance")
         for name in ("left","right"):
             s=getattr(sensors,name)
@@ -140,13 +207,20 @@ class EntryRacelineShadow:
     Filter time is maintained at the most recent control tick; newly received
     samples older than that tick are not reapplied to the current pose.
     """
-    def __init__(self,model,reference,p,sp,seed=42):
+    def __init__(self,model,reference,p,sp,seed=42,entry_cap=30,straight_cap=30,corner_cap=25):
         self.model=model;self.reference=reference
-        self.plan=reference.plan(30,25)
+        if not 30<=straight_cap<=100 or not 25<=corner_cap<=straight_cap:
+            raise ValueError("invalid simulation profile")
+        self.cap=max(entry_cap,straight_cap)
+        self.plan=reference.plan(straight_cap,corner_cap)
+        pace=FastPacePlan(straight_pct=max(30,self.cap),corner_pct=min(60,corner_cap))
+        self.entry_pace=EntryPace(entry_cap,pace)
+        self.straight_cap=straight_cap
+        self.corner_cap=corner_cap
         self.p=p
         self.entry=EntrySync()
         self.baseline=AngledSupervisor(AngledController(p),sp)
-        self.guard=ProposalSafety(sp,p.vehicle.max_steering_rad)
+        self.guard=ProposalSafety(sp,p.vehicle.max_steering_rad,straight_cap,pace)
         self.seed=seed
         self.filter=None
         self.clock=None
@@ -176,8 +250,8 @@ class EntryRacelineShadow:
             return stopped(self.terminal)
         if not math.isfinite(previous_wheel) or abs(previous_wheel)>.42:
             return stopped("invalid_mapped_wheel")
-        if not math.isfinite(previous_duty) or not 0<=previous_duty<=30.:
-            return stopped("mapped_duty_outside_low_speed")
+        if not math.isfinite(previous_duty) or not 0<=previous_duty<=self.cap:
+            return stopped("mapped_duty_outside_profile")
         old=self.clock
         if not math.isfinite(now) or (old is not None and not 0<now-old<=.15):
             return stopped("clock_or_loop_gap")
@@ -195,6 +269,7 @@ class EntryRacelineShadow:
                 return stopped("entry_supervisor:"+exc.reason)
             if self.baseline.debug.turn_dir:
                 return stopped("unexpected_entry_turn_before_registration")
+            base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate)
             if not state.anchor_candidate:
                 self.filter=None
                 self.registration_count=0
@@ -264,10 +339,10 @@ class EntryRacelineShadow:
         angle,v=self.reference.command(xy,yaw,mean[0],v1,self.plan)
         # Invert the provisional low-speed interpolation and use measured
         # symmetric steering cap. Motion commands remain proposals.
-        duty=max(25.,min(30.,25.+5.*(v-.2387)/(.317-.2387)))
+        duty=max(25.,min(self.straight_cap,duty_for_speed(v),max(30.,previous_duty+150*dt)))
         angle=max(-self.p.vehicle.max_steering_rad,min(self.p.vehicle.max_steering_rad,angle))
         cmd=ControlCommand(duty/100.,angle)
-        guarded,reason=self.guard.check(sensors,now,cmd,localized)
+        guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty)
         if guarded.motor_pwm<=0:
             self.terminal=reason
         return ShadowStep("TRACKING" if not self.terminal else "STOP",reason,cmd,guarded)
