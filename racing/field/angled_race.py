@@ -48,6 +48,11 @@ class AngledCalibration:
     turn_loss_hold_s: float = .18
     # Allow several pings to recover, but do not drive blindly beyond hold.
     turn_reacquire_s: float = .45
+    # Both side echoes can be valid but beyond the straight-wall cutoff.
+    # Briefly continue an already confirmed turn at low duty, never start
+    # a turn from this ambiguous geometry and never extend this window on
+    # repeated wide echoes alone.
+    turn_wide_bridge_s: float = .80
     turn_max_s: float = 5.
     turn_exit_band_m: float = .025
     turn_exit_samples: int = 2
@@ -246,6 +251,8 @@ class AngledController:
         if dt <= 0 or dt > .25:
             return self._stop("ANGLED_LOOP")
         if front is None and not front_far:
+            if self._turn_dir:
+                return self._pause_turn(now_s)
             return self._stop("ANGLED_FRONT_UNKNOWN")
         if front is not None and front <= self.p.speed.front_stop_m:
             return self._stop("ANGLED_FRONT_STOP")
@@ -259,6 +266,28 @@ class AngledController:
             return self._stop("ANGLED_SIDE_STOP")
         if l is None and r is None:
             if self._turn_dir:
+                # Wide valid echoes are different from missing/invalid
+                # readings. C6 can have both walls outside the 30 cm
+                # straight-PD gate. Preserve the known direction only while
+                # all three actual echoes are fresh and clearance is checked.
+                both_wide = all(
+                    sample.fresh(now_s,c.max_age_s) and
+                    c.wall_max_m < sample.distance_m <= c.range_m
+                    for sample in (sensors.left,sensors.right))
+                if (both_wide and f.fresh(now_s,c.max_age_s)
+                        and front is not None and self._turn_seen is not None
+                        and now_s-self._turn_seen <= c.turn_wide_bridge_s
+                        and now_s-self._turn_started <= c.turn_max_s):
+                    # Do NOT update _turn_seen: wide echoes do not establish
+                    # a new turn or justify an unbounded blind continuation.
+                    goal = self._turn_dir*self._turn_fraction*limit
+                    self._steer = clamp(goal,self._steer-t.rate_rad_s*dt,
+                                        self._steer+t.rate_rad_s*dt)
+                    self._evidence = self._turn_dir
+                    d.mode = "ANGLED_CORNER_WIDE"
+                    d.turn_dir,d.turn_source = self._turn_dir,"ultrasonic"
+                    d.ultrasonic_steer,d.target_pwm = self._steer,t.floor_pct/100.
+                    return ControlCommand(t.floor_pct/100.,self._steer)
                 return self._pause_turn(now_s)
             return self._stop("ANGLED_NO_WALL")
 
@@ -320,6 +349,7 @@ class AngledController:
             self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
         active = self._turn_dir
         exit_pending = False
+        exit_single_pending = False
         if active and turn != active:
             opening = lo if active == 1 else ro
             outer = r if active == 1 else l
@@ -350,6 +380,7 @@ class AngledController:
                         active = 0
                     else:
                         exit_pending = True
+                        exit_single_pending = True
                 else:
                     self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
             elif ((l is not None or r is not None) and self._turn_seen is not None and
@@ -371,8 +402,14 @@ class AngledController:
                 return self._stop("ANGLED_TURN_UNRESOLVED")
             self._evidence = turn
             if exit_pending:
-                # Taper toward zero without an opposite kick during handoff.
-                goal = turn*clamp(turn*goal,0.,.50*limit)
+                # A single centered outer-wall sample is only an exit
+                # candidate. Keep the existing bend direction and avoid
+                # dropping almost to zero until the second fresh sample.
+                if exit_single_pending:
+                    goal = turn*.80*self._turn_fraction*limit
+                else:
+                    # Uncertain or paired handoff may taper, never reverse.
+                    goal = turn*clamp(turn*goal,0.,.50*limit)
             else:
                 # Straight-wall PD is not a curvature estimator. Use the
                 # retained bend steering; nominal arc clearance can increase
