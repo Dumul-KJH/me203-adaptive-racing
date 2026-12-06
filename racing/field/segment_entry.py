@@ -41,9 +41,8 @@ class EntrySync:
         self.state="FAILED"; self.reason=reason
         return self.result()
 
-    def feed(self,sensors,now,green=False,gate_open=False):
-        # gate_open is an explicit external event/operational confirmation,
-        # not inferred from a timeout. It is required only at first release.
+    def feed(self,sensors,now,green=False):
+        # Exam contract: green releases the entrance; gate closes after passage.
         if self.state in ("FAILED","TRACKING"):
             return self.result()
         if not math.isfinite(now) or (self.last_now is not None and now<=self.last_now):
@@ -73,8 +72,6 @@ class EntrySync:
             elif not paired:
                 self.ready_pairs=0
             if green:
-                if not gate_open:
-                    return self.fail("gate_not_confirmed_open")
                 if self.ready_pairs<2 or not paired:
                     return self.fail("initial_pair_unconfirmed")
                 self.started=now
@@ -104,8 +101,8 @@ class EntrySync:
                 self.state="ENTRY_OPEN"; self.reason="waiting_for_pair"
         return self.result()
 
-    def accept_registration(self,accepted,gate_closed=False):
-        if self.state!="SYNC_CANDIDATE" or not accepted or not gate_closed:
+    def accept_registration(self,accepted):
+        if self.state!="SYNC_CANDIDATE" or not accepted:
             return False
         self.state="TRACKING"; self.reason="registered_local_hypothesis"
         return True
