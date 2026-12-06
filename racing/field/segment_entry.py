@@ -104,8 +104,8 @@ class EntrySync:
                 self.state="ENTRY_OPEN"; self.reason="waiting_for_pair"
         return self.result()
 
-    def accept_registration(self,accepted):
-        if self.state!="SYNC_CANDIDATE" or not accepted:
+    def accept_registration(self,accepted,gate_closed=False):
+        if self.state!="SYNC_CANDIDATE" or not accepted or not gate_closed:
             return False
         self.state="TRACKING"; self.reason="registered_local_hypothesis"
         return True
