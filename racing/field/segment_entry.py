@@ -21,10 +21,11 @@ class EntryResult:
 
 
 class EntrySync:
-    def __init__(self, max_entry_s=8.0):
+    def __init__(self, max_entry_s=8.0, retain_candidate=False):
         if not math.isfinite(max_entry_s) or max_entry_s<=0:
             raise ValueError("invalid entry limit")
         self.max_entry_s=max_entry_s
+        self.retain_candidate=retain_candidate
         self.state="START_READY"
         self.last_now=None
         self.started=None
@@ -81,6 +82,13 @@ class EntrySync:
                 self.state="ENTRY_PAIR"; self.reason="sonar_ready"
             elif now-self.invoked_at>2.:
                 return self.fail("initial_pair_unconfirmed")
+            return self.result()
+        # In the physical raceline trial, the initial entrance topology is
+        # a one-shot event. Losing a pair while approaching a bend must
+        # not revert the vehicle to the straight-only entrance controller.
+        # The localization filter and independent safety gate still check
+        # every new observation; this is NOT a pose confirmation.
+        if self.retain_candidate and self.state=="SYNC_CANDIDATE":
             return self.result()
         if not right:
             self.open_count=self.pair_count=0
