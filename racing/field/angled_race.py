@@ -1,0 +1,418 @@
+"""M1: low-speed angled-sonar field candidate; no racing camera.
+
+Uses the existing race loop, GPIO drivers, measured steering map, recorder and
+supervisor. The old measurement file is read-only: the new mount calibration
+below is separate because the legacy FusionParams assumes lateral sensors
+behind the body front. Only 30% PWM is authorized by this candidate.
+"""
+import argparse
+import csv
+import json
+import math
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+from racing.interfaces import ControlCommand, RangeStatus
+from racing.fusion.controller import StepDebug
+from racing.fusion.params import FusionParams, HardwareParams
+from racing.field.supervisor import SupervisorParams, SupervisedController, SupervisorStop
+
+
+@dataclass(frozen=True)
+class AngledCalibration:
+    # 2026-12-06 second measurement ONLY (first had a connector fault).
+    left_x_m: float = .240
+    right_x_m: float = .240
+    left_y_m: float = .065
+    right_y_m: float = -.065
+    left_yaw_deg: float = 60.
+    right_yaw_deg: float = -60.
+    front_x_m: float = .261
+    left_ref_m: float = .1655
+    right_ref_m: float = .1726
+    offset_gain: float = .539
+    max_age_s: float = .18
+    range_m: float = 1.
+    wall_max_m: float = .30
+    near_m: float = .09
+    contact_m: float = .055
+    front_turn_m: float = .52
+    outer_near_m: float = .125
+    corner_diff_m: float = .085
+
+
+@dataclass(frozen=True)
+class AngledTuning:
+    kp: float = 3.
+    kd: float = .15
+    derivative_tau_s: float = .08
+    rate_rad_s: float = 6.
+    cap_pct: float = 30.
+    floor_pct: float = 25.
+
+    def __post_init__(self):
+        if not all(math.isfinite(v) for v in asdict(self).values()):
+            raise ValueError("nonfinite tuning")
+        if not (0 < self.kp <= 8 and 0 <= self.kd <= .6
+                and self.derivative_tau_s > 0 and self.rate_rad_s > 0
+                and 0 < self.floor_pct <= self.cap_pct <= 30):
+            raise ValueError("M1 tuning/cap outside limits")
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+class AngledController:
+    """Pure controller. Positive radians steer LEFT (Car.steer sign is opposite)."""
+
+    def __init__(self, p, calibration=None, tuning=None):
+        self.p = p
+        self.c = calibration or AngledCalibration()
+        self.t = tuning or AngledTuning()
+        self.reset()
+
+    def reset(self):
+        self.debug = StepDebug()
+        self._stamps = {"left": None, "right": None}
+        self._open_count = {"left": 0, "right": 0}
+        self._front_stamp = None
+        self._front_timeouts = 0
+        self._pd_mode = None
+        self._pd_stamps = None
+        self._pd_error = 0.
+        self._pd_time = None
+        self._d = 0.
+        self._last_now = None
+        self._steer = 0.
+        self._evidence = 0
+
+    def _side(self, name, sample, now):
+        c = self.c
+        age_ok = 0 <= now - sample.captured_at_s <= c.max_age_s
+        stamp = sample.captured_at_s
+        previous = self._stamps[name]
+        if previous is None or stamp > previous:
+            self._stamps[name] = stamp
+            wide = age_ok and (sample.status == RangeStatus.TIMEOUT or
+                   (sample.status == RangeStatus.OK and
+                    c.wall_max_m < sample.distance_m <= c.range_m))
+            self._open_count[name] = self._open_count[name] + 1 if wide else 0
+        elif stamp < previous:
+            self._open_count[name] = 0
+            return None, False
+        if not age_ok:
+            return None, False
+        if sample.status == RangeStatus.OK and sample.distance_m <= c.wall_max_m:
+            return sample.distance_m, False
+        return None, self._open_count[name] >= 2 and (
+            sample.status == RangeStatus.TIMEOUT or
+            (sample.status == RangeStatus.OK and
+             c.wall_max_m < sample.distance_m <= c.range_m))
+
+    def _pd(self, mode, error, stamps):
+        # Recalculate P on new readings, D only after all active samples
+        # have advanced. Do not manufacture dt for a repeated/stale sample.
+        if self._pd_mode != mode:
+            self._pd_mode = mode
+            self._pd_stamps = None
+            self._pd_time = None
+            self._d = 0.
+        if self._pd_stamps is None or all(a > b for a,b in zip(stamps, self._pd_stamps)):
+            at = max(stamps)
+            if self._pd_time is not None:
+                dt = at - self._pd_time
+                if 0 < dt <= .25:
+                    rate = clamp((error-self._pd_error)/dt, -1.5, 1.5)
+                    self._d += dt/(self.t.derivative_tau_s+dt)*(rate-self._d)
+                else:
+                    self._d = 0.
+            self._pd_error, self._pd_time, self._pd_stamps = error, at, stamps
+        return self.t.kp*error + self.t.kd*self._d
+
+    def _stop(self, mode):
+        self.debug.mode = mode
+        self._pd_mode = None
+        self._steer = 0.
+        self._evidence = 0
+        return ControlCommand(0., 0.)
+
+    def step(self, sensors, track, now_s):
+        c, t = self.c, self.t
+        limit = self.p.vehicle.max_steering_rad
+        dt = .032 if self._last_now is None else now_s-self._last_now
+        self._last_now = now_s
+        self.debug = StepDebug()
+        self._evidence = 0
+        l, lo = self._side("left", sensors.left, now_s)
+        r, ro = self._side("right", sensors.right, now_s)
+        f = sensors.front
+        if self._front_stamp is None or f.captured_at_s > self._front_stamp:
+            self._front_stamp = f.captured_at_s
+            self._front_timeouts = self._front_timeouts+1 if f.status == RangeStatus.TIMEOUT else 0
+        front = f.distance_m if f.fresh(now_s,c.max_age_s) and f.distance_m <= c.range_m else None
+        front_far = (f.status == RangeStatus.TIMEOUT and self._front_timeouts >= 2
+                     and 0 <= now_s-f.captured_at_s <= c.max_age_s)
+        d = self.debug
+        d.left_ok, d.right_ok, d.front_ok = l is not None, r is not None, front is not None
+        d.opening_side = 1 if lo and not ro else -1 if ro and not lo else 0
+        if dt <= 0 or dt > .25:
+            return self._stop("ANGLED_LOOP")
+        if front is None and not front_far:
+            return self._stop("ANGLED_FRONT_UNKNOWN")
+        if front is not None and front <= self.p.speed.front_stop_m:
+            return self._stop("ANGLED_FRONT_STOP")
+        if ((l is not None and l <= c.contact_m) or
+                (r is not None and r <= c.contact_m)):
+            return self._stop("ANGLED_SIDE_STOP")
+        if l is None and r is None:
+            return self._stop("ANGLED_NO_WALL")
+
+        if l is not None and r is not None:
+            mode = "ANGLED_PAIR"
+            error = c.offset_gain*(l-r-c.left_ref_m+c.right_ref_m)
+            stamps = (sensors.left.captured_at_s, sensors.right.captured_at_s)
+        elif r is not None:
+            mode = "ANGLED_RIGHT_WALL"
+            error = 2*c.offset_gain*(c.right_ref_m-r)
+            stamps = (sensors.right.captured_at_s,)
+        else:
+            mode = "ANGLED_LEFT_WALL"
+            error = 2*c.offset_gain*(l-c.left_ref_m)
+            stamps = (sensors.left.captured_at_s,)
+        goal = self._pd(mode,error,stamps)
+        d.offset_m = error
+        front_near = front is not None and front <= c.front_turn_m
+
+        # An open side at the start is not a turn cue by itself.
+        # Corner assistance requires an outer wall plus front/near-wall evidence.
+        turn = 0
+        if lo and r is not None and (front_near or r <= c.outer_near_m):
+            turn = 1
+        elif ro and l is not None and (front_near or l <= c.outer_near_m):
+            turn = -1
+        elif front_near and l is not None and r is not None:
+            if l-r >= c.corner_diff_m and r <= .145 and l >= .19:
+                turn = 1
+            elif r-l >= c.corner_diff_m and l <= .145 and r >= .19:
+                turn = -1
+        if turn:
+            self._evidence = turn
+            # No time-based lock: release as soon as local evidence disappears.
+            goal = turn*max(turn*goal, .92*limit)
+            mode = "ANGLED_CORNER"
+            d.turn_dir, d.turn_source = turn, "ultrasonic"
+        if l is not None and l < c.near_m:
+            if r is not None and r < c.near_m:
+                return self._stop("ANGLED_BOTH_NEAR")
+            goal = min(goal, -.7*limit)
+            d.near_wall = 1
+        if r is not None and r < c.near_m:
+            goal = max(goal, .7*limit)
+            d.near_wall = -1
+        if turn and turn*goal <= 0:
+            d.turn_dir, d.turn_source, self._evidence = 0, "", 0
+        goal = clamp(goal,-limit,limit)
+        self._steer = clamp(goal,self._steer-t.rate_rad_s*dt,self._steer+t.rate_rad_s*dt)
+        self._steer = clamp(self._steer,-limit,limit)
+        risk = clamp(abs(self._steer)/limit,0.,1.)
+        if turn or d.near_wall or front_near:
+            risk = 1.
+        if mode != "ANGLED_PAIR":
+            risk = max(.5,risk)
+        duty = t.cap_pct - (t.cap_pct-t.floor_pct)*risk
+        d.mode = mode
+        d.ultrasonic_steer = self._steer
+        d.target_pwm = duty/100.
+        return ControlCommand(duty/100.,self._steer)
+
+
+class AngledSupervisor(SupervisedController):
+    """Reuse the existing fault/loop/contact/clearance gate with angled evidence."""
+
+    def _filtered(self, sensors):
+        # The new controller confirms opening on distinct raw samples.
+        return sensors, ""
+
+    def _update_bound(self, s):
+        if s.status == RangeStatus.OK:
+            if s.distance_m <= self.sp.front_reliable_range_m:
+                super()._update_bound(s)
+        elif s.status == RangeStatus.TIMEOUT:
+            last = self._last_ok["front"]
+            # Never clear a previously close obstacle merely because it stopped
+            # echoing. Two long-echo timeouts are a provisional far observation
+            # at low speed only, not proof of an empty corridor.
+            if self._timeouts["front"] >= 2 and (
+                    last is None or last.distance_m > self.inner.c.front_turn_m):
+                super()._update_bound(s)
+
+    def _open_evidence(self, side):
+        return self.inner._evidence == (1 if side == "left" else -1)
+
+    def step(self, sensors, track, now_s):
+        cmd = super().step(sensors, track, now_s)
+        # No automatic restart after a hard close-wall stop. Initial unknown
+        # samples may recover, but a real close obstacle must end the trial.
+        reason = self.debug.stop_reason or self.debug.b_mode
+        if reason in ("FRONT_CLEARANCE","ANGLED_FRONT_STOP","ANGLED_SIDE_STOP",
+                      "SIDE_CONTACT_LEFT","SIDE_CONTACT_RIGHT","ANGLED_BOTH_NEAR"):
+            raise SupervisorStop(reason)
+        return cmd
+
+
+def resolve_m1(data, tuning):
+    """Reuse measured motion and pin contracts, not legacy sensor extrinsics."""
+    from racing.field import measurements as m
+    if data.get("target_pilot"):
+        raise ValueError("pilot/estimated measurements are not accepted")
+    report = m.check(data,1.)
+    blockers = list(report["blocking"]) + ["unchecked: "+k for k in report["open_checks"]]
+    steering_map = m.steering_map(data,1.)
+    maximum = steering_map.max_steering_rad()
+    if maximum is None:
+        blockers.append("measured steering at +/-1 required")
+    rows = data["motor"]["speed_table"]
+    row = next((r for r in rows if r["duty_pct"] == 30),None)
+    if not row or not row.get("speed_mps") or not row.get("coast_stop_m"):
+        blockers.append("measured 30% speed and coast required")
+    if data["motor"]["min_moving_duty_pct"] > tuning.floor_pct:
+        blockers.append("tuning below measured moving duty")
+    if float(data["motor"]["max_duty_pct"]) < tuning.cap_pct:
+        blockers.append("configured duty cap too low")
+    if data["ultrasonic"]["max_range_m"] != 1.:
+        blockers.append("expected measured 1 m front reliable range")
+    hw = HardwareParams(min_moving_duty=tuning.floor_pct,max_duty=tuning.cap_pct,steer_at_max=1.)
+    wiring = data["ultrasonic"]["wiring"]
+    for name,pins in hw.ultrasonic_pins(True).items():
+        if tuple(wiring[name]) != pins:
+            blockers.append("pin mismatch "+name)
+    blockers += hw.problems(require_front=True)
+    if blockers:
+        raise ValueError("; ".join(blockers))
+    p = FusionParams()
+    p.vehicle = replace(p.vehicle,wheelbase_m=data["vehicle"]["wheelbase_m"],
+                        max_steering_rad=maximum)
+    # Only these vehicle/speed fields are used by AngledController. Do not
+    # export these compatibility params as the actual new sensor geometry.
+    # 30% speed was measured as an average at 11.2 V, not as peak at 11.9 V.
+    # Use a deliberately conservative provisional bound; higher caps are forbidden.
+    vmax = max(.60,1.5*row["speed_mps"])
+    delay = max(.14,float(data["ultrasonic"]["cycle_period_s"])
+                +float(data["ultrasonic"]["read_ms_p95"])/1000.)
+    stop = max(.20,1.5*row["coast_stop_m"]+vmax*delay+.05+.009)
+    p.speed = replace(p.speed,front_stop_m=stop)
+    sp = SupervisorParams(front_stop_m=stop,v_max_mps=vmax,front_reliable_range_m=1.,
+                          side_contact_m=AngledCalibration().contact_m)
+    if sp.problems():
+        raise ValueError("; ".join(sp.problems()))
+    return p,hw,sp,steering_map
+
+
+def run_once(data,tuning,battery,seconds,dry,label):
+    from racing.field.hardware import open_hardware
+    from racing.field.hooks import RecordingCarProxy,RecordingSonar,patched,recording_controller_class,servo_duty_fn
+    from racing.field.race_session import CommandAdapter
+    from racing.field.recorder import RunRecorder,new_run_dir
+    from racing.fusion import run_course as rc
+
+    p,hwparams,sp,smap = resolve_m1(data,tuning)
+    folder = new_run_dir(Path("logs/field"),"angled-"+label)
+    end = "exception"
+    rec = hw = None
+    print("log:",folder,flush=True)
+    try:
+        hw = open_hardware(False,dry=dry,sensors=("left","front","right"),
+                           camera=False,max_range_m=1.,motor=True,hw=hwparams)
+        rec = RunRecorder(folder,metadata={
+            "tool":"angled_race","dry":dry,"battery_v":battery,"camera":False,
+            "calibration":asdict(AngledCalibration()),"tuning":asdict(tuning),
+            "supervisor":asdict(sp),"steering_map":smap.describe(),
+            "legacy_measurements_read_only":data,
+            "speed_bound_provisional":True},clock=hw.clock,video=False)
+        rec.set_phase("RACE")
+        rec.event("race_start",{"dry":dry,"max_run_s":seconds})
+        car = RecordingCarProxy(hw.car,rec,servo_duty_fn(False))
+        sonar = RecordingSonar(hw.sonar,rec)
+        inner = AngledController(p,tuning=tuning)
+        cls = recording_controller_class(AngledSupervisor,rec,"angled",hw.clock)
+        controller = cls(inner,sp)
+        adapter = CommandAdapter(smap,hwparams,rec,True)
+        with patched(rc,to_car_command=adapter):
+            rc.race(car,dry,sonar,controller,hwparams,seconds,clock=hw.clock,
+                    camera=None,log_path=folder/"race.csv",recorder=None)
+        end = "max_run_s"
+    except SupervisorStop as exc:
+        end = "supervisor: "+exc.reason
+    except KeyboardInterrupt:
+        end = "ctrl-c"
+    finally:
+        try:
+            if hw is not None:
+                hw.close()
+        finally:
+            if rec is not None:
+                rec.close({"end_reason":end,"dry":dry})
+    print("end:",end,"log:",folder,flush=True)
+    return folder,end
+
+
+def dry_gate(folder,end):
+    if end != "max_run_s":
+        return False,"ended: "+end
+    with (folder/"control.csv").open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    if len(rows) < 30:
+        return False,"too few control rows"
+    start = float(rows[0]["now_s"])
+    active = [r for r in rows if float(r["now_s"])-start >= .5]
+    if not active:
+        return False,"no steady rows"
+    pairs = [r for r in active if r["mode"] == "ANGLED_PAIR"]
+    positive = [r for r in active if float(r["motor_pwm"]) > 0]
+    summary = json.loads((folder/"summary.json").read_text())
+    if (len(pairs)/len(active)<.8 or len(positive)/len(active)<.95
+            or max(abs(float(r["steering_rad"])) for r in pairs or active)>.15
+            or any(summary["rows_dropped"].values()) or not summary["threads_finished"]):
+        return False,"centered dry gate: pair/motion/steering/log check failed"
+    return True,"centered dry gate passed"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--dry",action="store_true",help="stationary dry run (default)")
+    group.add_argument("--drive",action="store_true",help="dry gate, then explicit operator GO")
+    parser.add_argument("--measurements",type=Path,default=Path("config/field_measurements.json"))
+    parser.add_argument("--battery",type=float,default=11.9)
+    parser.add_argument("--seconds",type=float,default=8.)
+    parser.add_argument("--kp",type=float,default=3.)
+    parser.add_argument("--kd",type=float,default=.15)
+    parser.add_argument("--label",default="m1")
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.seconds) or not 1 <= args.seconds <= 120:
+        parser.error("seconds must be 1..120")
+    if not math.isfinite(args.battery) or args.battery <= 0:
+        parser.error("battery must be positive finite")
+    data = json.loads(args.measurements.read_text())
+    tuning = AngledTuning(kp=args.kp,kd=args.kd)
+    resolve_m1(data,tuning)
+    print("M1: 30% MAX; camera OFF; original measurements read-only.")
+    print("Place stationary car in the CENTER of a straight, both walls visible.")
+    folder,end = run_once(data,tuning,args.battery,5.,True,args.label+"-dry")
+    passed,why = dry_gate(folder,end)
+    print("DRY","PASS" if passed else "FAIL",why,flush=True)
+    if not passed:
+        return 2
+    if not args.drive:
+        return 0
+    print("30% trial only. Clear track, check connectors, operator at Ctrl+C.")
+    print("Measured speed is old average, NOT verified peak at this battery.")
+    if input("Reposition at chosen start; type GO to move: ").strip() != "GO":
+        return 1
+    folder,end = run_once(data,tuning,args.battery,args.seconds,False,args.label+"-drive")
+    return 0 if end == "max_run_s" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
