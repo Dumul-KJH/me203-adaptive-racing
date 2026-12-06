@@ -544,15 +544,17 @@ class LineRecovery:
             return self.steer, 0.0, None
 
         if self.state == "RECOVERY_BACK":
-            if confirmed or elapsed >= ALIGN_REVERSE_MAX_S:
+            # Stop on the first reliable sighting so the car can settle before it passes the tape.
+            if full_line or elapsed >= ALIGN_REVERSE_MAX_S:
+                self.reason = "line seen during reverse" if full_line else "reverse pulse expired"
                 self.enter("RECOVERY_SETTLE", now)
-                return self.steer, 0.0, None
+                return 0.0, 0.0, None
             return self.steer, -ALIGN_REVERSE_PWM, None
 
         if self.state == "RECOVERY_SETTLE":
             if elapsed < ALIGN_SETTLE_S:
                 self.streak = 0
-                return self.steer, 0.0, None
+                return 0.0, 0.0, None
             if confirmed:
                 self.reason = "line confirmed after reverse"
                 self.enter("FOLLOW", now)
