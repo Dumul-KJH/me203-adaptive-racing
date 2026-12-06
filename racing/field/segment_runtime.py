@@ -153,6 +153,7 @@ class EntryRacelineShadow:
         self.filter=None
         self.clock=None
         self.last={}
+        self.accepted_echo={}
         self.last_registration=None
         self.registration_count=0
         self.compute_ms=[]
@@ -192,6 +193,9 @@ class EntryRacelineShadow:
                 base=self.baseline.step(sensors,TrackState(now),now)
             except SupervisorStop as exc:
                 return stopped("entry_supervisor:"+exc.reason)
+            # An ambiguous early turn must not be mistaken for C1 or the gate.
+            if self.baseline.debug.turn_dir and not state.anchor_candidate:
+                return stopped("unexpected_entry_turn")
             # Entry uses the existing supervisor, never a raceline override.
             if state.anchor_candidate and gate_closed:
                 stamps=tuple(getattr(sensors,n).captured_at_s for n in NAMES)
@@ -208,6 +212,7 @@ class EntryRacelineShadow:
                         if self.entry.accept_registration(True,gate_closed):
                             self.filter=pf
                             self.last=dict(zip(NAMES,stamps))
+                            self.accepted_echo=dict(zip(range(3),stamps))
                             self.speed_nominal=speed(previous_duty)
                             # Stop on the handoff tick if baseline stopped.
                             if base.motor_pwm<=0:
@@ -216,6 +221,8 @@ class EntryRacelineShadow:
                 return ShadowStep("SYNC_CANDIDATE","waiting_for_consistent_pose",base,base)
             self.registration_count=0
             return ShadowStep(state.state,state.reason,base,base)
+        if not gate_closed:
+            return stopped("closed_map_confirmation_lost")
         dt=now-old
         target=speed(previous_duty)
         v0=self.speed_nominal
@@ -230,18 +237,23 @@ class EntryRacelineShadow:
             s=getattr(sensors,name)
             if s.captured_at_s>self.last.get(name,-math.inf):
                 self.last[name]=s.captured_at_s
+                self.accepted_echo.pop(j,None)
                 if old<=s.captured_at_s<=now:
                     updates.append((s.captured_at_s,j,s))
         for stamp,j,s in sorted(updates,key=lambda x:(x[0],x[1])):
             advance_to(cursor,stamp);cursor=stamp
+            before=self.filter.stats["accepted"]
             self.filter.observe(j,s.distance_m if s.status==RangeStatus.OK else None)
+            if self.filter.stats["accepted"]>before:
+                self.accepted_echo[j]=stamp
         advance_to(cursor,now)
         self.speed_nominal=v1
         report=self.filter.report([])
         if report is None:
             return stopped("localization_lost")
         mean,spread,xy,yaw=report
-        localized=(spread[0]<=.16 and spread[1]<=.045 and spread[2]<=.20)
+        recent=sum(0<=now-t<=.20 for t in self.accepted_echo.values())
+        localized=(recent>=2 and spread[0]<=.16 and spread[1]<=.045 and spread[2]<=.20)
         angle,v=self.reference.command(xy,yaw,mean[0],v1,self.plan)
         # Invert the provisional low-speed interpolation and use measured
         # symmetric steering cap. Motion commands remain proposals.
