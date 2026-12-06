@@ -117,6 +117,8 @@ FRAME_US = 33333                 # lock frame time (30 fps) so auto exposure can
 # ---- Optional tape alignment ----
 LENS_TO_BODY_CENTER_CM = 12.5    # Horizontal distance behind the lens
 ALIGN_OFFSET_CM = 0.8            # Lateral tolerance at the body centre
+ALIGN_FALLBACK_OFFSET_CM = 3.5   # Accept straight heading within this lateral bound after retries.
+ALIGN_FALLBACK_AFTER_TRIES = 2   # Keep strict 0.8 cm target until at least 2 alignment cycles have run.
 ALIGN_HEADING_DEG = 5.0
 ALIGN_FRAMES = 3
 ALIGN_SETTLE_S = 0.25
@@ -425,6 +427,7 @@ class TapeAlignment:
         self.stop_row = -1.0
         self.reverse_steer = 0.0
         self.last_edge = None
+        self.last_forward_edge = None
         self.settled_edge = None
         self.s_turn_done = False
         self.reason = ""
@@ -436,6 +439,7 @@ class TapeAlignment:
         self.stop_row = min(stop_row, ALIGN_STOP_ROW_MAX)
         self.reverse_steer = 0.0
         self.last_edge = None
+        self.last_forward_edge = None
         self.s_turn_done = False
         self.enter("CENTER_CHECK", now)
 
@@ -453,6 +457,7 @@ class TapeAlignment:
         self.tries += 1
         self.searching = searching
         self.forward_budget = 0.0
+        self.last_forward_edge = None
         pose = edge if (edge is not None and edge.center_offset_cm is not None) else self.last_edge
         reverse_max = self.reverse_limit_s()
         # Keep the initial retreat near the traffic light straight; allow steered reverse on retries.
@@ -474,12 +479,20 @@ class TapeAlignment:
                 and abs(edge.center_offset_cm) <= ALIGN_OFFSET_CM
                 and abs(edge.heading_rad) <= math.radians(ALIGN_HEADING_DEG))
 
+    @staticmethod
+    def fallback_aligned(edge):
+        return (edge is not None and edge.center_offset_cm is not None
+                and abs(edge.center_offset_cm) <= ALIGN_FALLBACK_OFFSET_CM
+                and abs(edge.heading_rad) <= math.radians(ALIGN_HEADING_DEG))
+
     def step(self, now, edge, green, red_row):
         """Return steering, signed duty and an optional motor pulse duration."""
         elapsed = now - self.since
         reliable = edge is not None and edge.center_offset_cm is not None
         if reliable:
             self.last_edge = edge
+            if self.state in ("CENTER_FORWARD", "CENTER_S_FORWARD", "CENTER_CHECK"):
+                self.last_forward_edge = edge
         aligned = self.aligned(edge)
         # With the downward camera, retreating onto the tape moves the red light above the frame (red_row < 0).
         before_red_stop = red_row < self.stop_row
@@ -502,6 +515,14 @@ class TapeAlignment:
 
             if not timed_out or aligned:
                 return 0.0, 0.0, None
+            if self.state == "CENTER_CHECK":
+                check_pose = edge if reliable else (self.last_forward_edge if not before_red_stop else None)
+                heading_ok = edge is None or abs(edge.heading_rad) <= math.radians(ALIGN_HEADING_DEG)
+                if check_pose is not None and heading_ok:
+                    if self.aligned(check_pose):
+                        return self.finish("ALIGN_DONE", now, "heading and body centre confirmed before red stop")
+                    if self.tries >= ALIGN_FALLBACK_AFTER_TRIES and self.fallback_aligned(check_pose):
+                        return self.finish("ALIGN_DONE", now, "heading confirmed within fallback lateral bound")
             if not reliable and self.state == "CENTER_BACK_SETTLE" and self.settled_edge is not None:
                 # Avoid aborting on a single-frame dropout at timeout when a reliable pose was seen at rest.
                 edge = self.settled_edge
@@ -624,10 +645,10 @@ class TapeAlignment:
 
     @classmethod
     def reverse_correction_steer(cls, edge):
-        # In reverse, positive (right) steering swings the nose left (reducing negative heading),
-        # while negative (left) steering for positive c_off aims the nose right toward the tape for the forward pass.
+        # In reverse, positive (right) steering swings the nose left (reducing negative heading);
+        # keep reverse lateral steering gentle so an already-straight heading is not twisted past +/-5 deg.
         heading = -3.0 * edge.heading_rad
-        lateral = -0.15 * edge.center_offset_cm
+        lateral = float(np.clip(-0.06 * edge.center_offset_cm, -0.15, 0.15))
         if heading * lateral < 0:
             lateral *= cls._opposing_lateral_weight(edge.heading_rad)
         return float(np.clip(heading + lateral, -ALIGN_REVERSE_STEER_LIMIT, ALIGN_REVERSE_STEER_LIMIT))
@@ -1089,7 +1110,7 @@ def main():
 
     run_dir = Path(__file__).resolve().parent / "logs" / time.strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
-    log_f = open(run_dir / "log.csv", "w", newline="")
+    log_f = open(run_dir / "log.csv", "w", newline="", buffering=1)
     log = csv.writer(log_f)
     log.writerow(["t", "frame", "state", "found", "e_y", "e_psi_deg", "steer", "angle",
                   "speed", "red", "red_bot", "green", "green_bot", "proc_ms", "loop_ms", "edge", "front_offset_mm", "center_offset_cm", "center_heading_deg",

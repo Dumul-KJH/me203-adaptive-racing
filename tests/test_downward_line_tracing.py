@@ -356,10 +356,10 @@ class DownwardLineTracingTest(unittest.TestCase):
             self.assertGreater(sign * line_tracing.TapeAlignment.correction_steer(lateral_only), 0.0)
             self.assertLess(sign * line_tracing.TapeAlignment.reverse_correction_steer(lateral_only), 0.0)
         # Once heading is already within +/-5 deg (e.g. -4.3 deg, +3.4 cm from run 20261206_233247),
-        # lateral centering must pull the car right instead of being suppressed by opposing heading.
+        # forward correction pulls right toward centre while reverse steer stays gentle so heading is not ruined.
         nearly_straight_left = line_tracing.AlignmentEdge(math.radians(-4.3), (60, 0), (68, 119), 3.4)
         self.assertGreater(line_tracing.TapeAlignment.correction_steer(nearly_straight_left), 0.20)
-        self.assertLess(line_tracing.TapeAlignment.reverse_correction_steer(nearly_straight_left), -0.15)
+        self.assertLessEqual(abs(line_tracing.TapeAlignment.reverse_correction_steer(nearly_straight_left)), 0.15)
 
     def test_center_forward_stops_at_red_without_aborting_when_tape_ends(self):
         alignment = line_tracing.TapeAlignment()
@@ -544,6 +544,36 @@ class DownwardLineTracingTest(unittest.TestCase):
         rows = self.run_tracing([red_only] * 18 + [blank] * 36 + [green_only] * 6, "--center")
         self.assertTrue(any(r["state"] == "ALIGN_ABORT" for r in rows))
         self.assertTrue(any(r["state"] == "GO" and float(r["speed"]) > 0 for r in rows))
+
+    def test_heading_confirmed_within_fallback_lateral_bound_finishes_instead_of_ruining_heading(self):
+        # Replicate run 20261206_235619 attempt 3: forward pass reaches -4.1 deg, +3.1 cm then coasts onto red.
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, 0.35)
+        alignment.tries = line_tracing.ALIGN_FALLBACK_AFTER_TRIES
+        alignment.forward_budget = 0.35
+        alignment.enter("CENTER_FORWARD", 1.0)
+        good_heading = line_tracing.AlignmentEdge(math.radians(-4.1), (60, 0), (68, 119), 3.1)
+        alignment.step(1.10, good_heading, False, -1.0)
+        # Coast onto red where the tape ends (edge=None).
+        self.assertEqual(alignment.step(1.20, None, False, 0.35), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "CENTER_CHECK")
+        self.assertEqual(alignment.step(1.64, None, False, 0.85), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "ALIGN_DONE")
+        self.assertEqual(alignment.reason, "heading confirmed within fallback lateral bound")
+
+        # Heading still outside +/-5 deg must NOT trigger fallback acceptance.
+        tilted = line_tracing.TapeAlignment()
+        tilted.start(0.0, 0.35)
+        tilted.tries = line_tracing.ALIGN_FALLBACK_AFTER_TRIES
+        tilted.forward_budget = 0.35
+        tilted.enter("CENTER_FORWARD", 1.0)
+        bad_heading = line_tracing.AlignmentEdge(math.radians(-7.5), (60, 0), (75, 119), 2.8)
+        tilted.step(1.10, bad_heading, False, -1.0)
+        tilted.step(1.20, None, False, 0.35)
+        steer, speed, _ = tilted.step(1.64, None, False, 0.85)
+        self.assertEqual(tilted.state, "CENTER_PRESTEER")
+        self.assertGreater(steer, 0.0)
+        self.assertEqual(speed, 0.0)
 
     def test_vertical_edge_outside_body_centre_needs_lateral_correction(self):
         for direction in (-1, 1):
