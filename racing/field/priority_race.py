@@ -843,7 +843,12 @@ class PriorityRace(FusionController):
             # sets the entry point. Expected course direction is a gate,
             # not a substitute for visual path evidence.
             direction=self.expected
-            candidate=near_candidate
+            candidate=(entry_geometry and self.path_steer_rad is not None and path_kind=="BEND"
+                       and direction*self.path_steer_rad>=t.path_entry_rad
+                       and track.curvature_inv_m is not None
+                       and direction*track.curvature_inv_m>=.6
+                       and self.cue_direction in (0,direction)
+                       and track.captured_at_s>self.cue_stamp)
             if not candidate:
                 self.path_entry_count=0
             elif track.captured_at_s>self.path_entry_stamp:
