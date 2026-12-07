@@ -1,6 +1,6 @@
 import unittest,math
 from dataclasses import replace
-from racing.field.v3_pid_control import PIDTune,Feedback,CoursePID,FRONT_TERMINAL_CAP_M,race_front_terminal_m
+from racing.field.v3_pid_control import PIDTune,Feedback,CoursePID,FRONT_TERMINAL_CAP_M,STRAIGHT_FRONT_TERMINAL_CAP_M,race_front_terminal_m
 from racing.field.v2_trial import run
 from racing.field.supervisor import SupervisorStop
 from racing.field.angled_pace import V23PacePlan
@@ -30,12 +30,16 @@ class PIDTests(unittest.TestCase):
         self.assertGreater(cmd.motor_pwm,.8);self.assertLessEqual(cmd.motor_pwm,1.)
         c=self.controller();cmd=c.step(z(1,l=.15,r=.20),1,80,0.)
         self.assertLess(cmd.steering_rad,0)
-    def test_front_timeout_no_high_target(self):
+    def test_front_timeout_uses_recent_real_only(self):
         c=self.controller();c.step(z(1),1,80,0.);cmd=c.step(z(1.1,f=None),1.1,80,0.)
-        self.assertLessEqual(cmd.motor_pwm,.30)
+        self.assertGreater(cmd.motor_pwm,.80)
+        self.assertEqual(c.debug['front_limiter_reason'],'timeout_last_real')
+        self.assertLessEqual(c._front_cap(z(1.3,f=None).front,1.3,100),30.)
+        c=self.controller()
+        self.assertLessEqual(c._front_cap(z(1,f=None).front,1,100),30.)
     def test_near_override_and_hard_front_stop(self):
         c=self.controller();cmd=c.step(z(1,l=.055,r=.20),1,60,0.)
-        self.assertLess(cmd.steering_rad,0);self.assertLessEqual(cmd.motor_pwm,.25)
+        self.assertLess(cmd.steering_rad,0);self.assertLessEqual(cmd.motor_pwm,.70)
         c=self.controller()
         with self.assertRaisesRegex(SupervisorStop,'SIDE_CONTACT_LEFT|ANGLED_SIDE_STOP'):c.step(z(1,l=.029),1,60,0.)
         c=self.controller()
@@ -52,7 +56,7 @@ class PIDTests(unittest.TestCase):
                 if gap<.06:
                     self.assertEqual(c.debug['state'],'NEAR')
                     self.assertGreater(sign*cmd.steering_rad,0.)
-                    self.assertLessEqual(cmd.motor_pwm,.25)
+                    self.assertLessEqual(cmd.motor_pwm,.70)
                 else:
                     self.assertNotEqual(c.debug['state'],'NEAR')
             c=self.controller()
@@ -91,6 +95,48 @@ class PIDTests(unittest.TestCase):
             c=self.controller()
             with self.assertRaisesRegex(SupervisorStop,"FRONT_CLEARANCE"):
                 c.guard.apply(ControlCommand(.25,0),z(1,f=threshold-.001),1,duty)
+    def test_straight_only_terminal_curve_and_phase_switch(self):
+        c=self.controller()
+        c.step(z(1,f=.90),1,80,0.)
+        self.assertEqual(c.debug['state'],'STRAIGHT')
+        self.assertTrue(c.guard.straight_phase)
+        self.assertTrue(c.debug['straight_terminal'])
+        for duty in range(25,101):
+            c.guard._pace_budget(duty)
+            self.assertAlmostEqual(c.guard.sp.front_stop_m,.6*race_front_terminal_m(self.pace,duty))
+            self.assertAlmostEqual(c.guard.sp.v_max_mps,self.pace.budget(max(30,duty))[0])
+        self.assertEqual(c.guard.sp.front_stop_m,STRAIGHT_FRONT_TERMINAL_CAP_M)
+        for duty in (30,50,80,100):
+            threshold=race_front_terminal_m(self.pace,duty,straight=True)
+            probe=self.controller();probe.guard.straight_phase=True
+            probe.guard.apply(ControlCommand(.25,0),z(1,f=threshold+.001),1,duty)
+            probe=self.controller();probe.guard.straight_phase=True
+            with self.assertRaisesRegex(SupervisorStop,'FRONT_CLEARANCE'):
+                probe.guard.apply(ControlCommand(.25,0),z(1,f=threshold-.001),1,duty)
+        c.step(z(1.1,f=.60),1.1,80,0.)
+        self.assertEqual(c.debug['state'],'APPROACH')
+        self.assertFalse(c.guard.straight_phase)
+        c.guard._pace_budget(100)
+        self.assertEqual(c.guard.sp.front_stop_m,FRONT_TERMINAL_CAP_M)
+        c=self.controller();c.step(z(1,f=.90),1,80,0.)
+        c.step(z(1.1,f=None),1.1,80,0.)
+        self.assertEqual(c.debug['front_limiter_reason'],'timeout_last_real')
+        self.assertGreater(c.debug['front_cap_pct'],30.)
+        c=self.controller();c.step(z(1,f=.90),1,80,0.)
+        c.step(z(1.1,l=.055),1.1,80,0.)
+        self.assertFalse(c.guard.straight_phase)
+        self.assertEqual(c.debug['state'],'NEAR')
+    def test_nominal_caps_and_rapid_side_closing(self):
+        c=self.controller();c.step(z(1,l=.35,r=.18),1,80,0.)
+        self.assertEqual(c.debug['state'],'WALL_UNCERTAIN')
+        self.assertEqual(c.debug['target_pwm'],80.)
+        for side in ('l','r'):
+            c=self.controller();c.step(z(1,**{side:.055}),1,80,0.)
+            self.assertEqual(c.debug['target_pwm'],70.)
+            c=self.controller();c.step(z(1,**{side:.10}),1,80,0.)
+            c.step(z(1.1,**{side:.04}),1.1,70,0.)
+            self.assertTrue(c.debug['side_closing_limited'])
+            self.assertLessEqual(c.debug['target_pwm'],25.)
     def test_clock_and_entry(self):
         c=self.controller()
         with self.assertRaisesRegex(SupervisorStop,'ECHO_CLOCK'):c.step(z(2),1)

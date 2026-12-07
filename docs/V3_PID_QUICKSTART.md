@@ -15,8 +15,8 @@ returning inner echoes taper FF. Memory hints C1–C4 left, C5 right, C6 left;
 observed right turn resynchronizes C5. A memory hint alone never starts a turn.
 An optional lead horizon projects genuine widening inner range with fresh
 outer/front evidence. Index is advisory, not a verified lap or position.
-Unknown outer geometry is capped at low pace; front timeout cannot authorize
-high speed. This is not a certified collision-free path tracker.
+Unknown outer geometry is capped at 80% only when the detector permits motion; a
+fresh timeout may reuse a still-fresh real front echo without an arbitrary 30% cap. This is not a certified collision-free path tracker.
 
 Authoritative correction: [COAST_CALIBRATION.md](COAST_CALIBRATION.md).
 30% coast 0.37 mm (0.00037 m), 100% reported 3.7 mm (0.0037 m),
@@ -66,7 +66,9 @@ physical completion or stability.
 
 ### Experimental proportional race terminal threshold (operator request)
 
-Normal V3 PID race uses `0.15 m * budget(recent PWM) / budget(100)`
+Normal V3 PID race uses `cap * budget(recent PWM) / budget(100)`
+where cap is 0.09 m on positively classified STRAIGHT, and 0.15 m for
+all other phases (including approach, arc, exit, near and uncertain),
 for the terminal raw clearance gate, with the existing 30% PWM budget
 floor. The normal detector uses the scaled 30% floor; the entry detector
 keeps its original parameters. At 30/40/50/60/70/80/90/100% the nominal
@@ -76,13 +78,29 @@ is unchanged. Narrow-entry and motor-off preflight checks are unchanged;
 `profile_reserve_m` is still the full planning reserve, not the terminal cap.
 `race_front_terminal_cap_m` reports the 100% reference, and
 `race_front_terminal_by_pwm_m` reports the proportional table.
-Normal race side avoidance is 6 cm (25% PWM and away-steer), and the
+Normal race side avoidance is 6 cm (70% PWM ceiling and away-steer), and the
 raw side terminal threshold is 3 cm, symmetric left/right. Both fresh
 side echoes below 6 cm cause a terminal stop. The detector uses the
 same 6/3 cm normal-race thresholds after entrance handoff; paired/exit
 geometry evidence is unchanged. `race_side_avoid_m` and
 `race_side_terminal_m` report these values. Entry protection is unchanged.
 These are experimental ray-distance thresholds, not verified body clearance.
-15 cm is not a validated stopping distance at high speed: latency alone
+Neither 9 cm nor 15 cm is a validated stopping distance at high speed: latency alone
 can exceed it. This is an experimental change; verify lower-cap behavior
 and measured high-duty stopping in a clear area before high-cap use.
+
+Preflight/config `race_straight_front_terminal_cap_m` and
+`race_straight_front_terminal_by_pwm_m` report the separate straight curve
+(3.01/3.54/4.42/5.29/6.16/7.05/8.02/9.00 cm at 30..100%). The existing
+`race_front_terminal_cap_m` and table remain the non-straight curve.
+Control logs report `straight_terminal`, `front_limiter_reason`,
+`side_closing_limited` and `accel_limited`. Nominal caps: wall uncertainty
+80%, approach min(corner target, 80%), side avoidance 70%. A rapid measured
+side closing trend predicting contact within the sensing-delay budget retains
+a 25% override. A fresh front TIMEOUT may use the last real return only if
+still fresh (<= 180 ms), with its original timestamp and full predictive
+braking budget. No fabricated clearance; unverified/old front remains capped
+at 30% or stops through the independent gate. Sensor faults, stale stop,
+no-wall stops, both-near stop, entry protection and watchdog remain unchanged.
+Preflight/config `race_pwm_caps` reports these policies. These are experimental
+changes, not demonstrated safe physical speeds.

@@ -3,7 +3,7 @@ Nominal target is the configured cap; raw safety and recent-duty budget are inde
 """
 from dataclasses import dataclass, replace
 import math
-from racing.interfaces import ControlCommand, TrackState
+from racing.interfaces import ControlCommand, TrackState, RangeStatus
 from racing.field.angled_race import clamp
 from racing.field.segment_hybrid_trial import FieldController
 from racing.field.segment_runtime import EntryRacelineShadow
@@ -13,24 +13,31 @@ from racing.field.supervisor import SupervisorStop
 
 DIRECTIONS=(1,1,1,1,-1,1)
 FRONT_TERMINAL_CAP_M=.15
+STRAIGHT_FRONT_TERMINAL_CAP_M=.09
 SIDE_AVOID_M=.06
 SIDE_TERMINAL_M=.03
+WALL_UNCERTAIN_CAP_PCT=80.
+SIDE_AVOID_CAP_PCT=70.
+APPROACH_CAP_PCT=80.
 
 
-def race_front_terminal_m(pace,duty):
+def race_front_terminal_m(pace,duty,*,straight=False):
     """Scale the entire normal-race stop curve against its 100% budget."""
-    return FRONT_TERMINAL_CAP_M*(pace.budget(max(30.,duty))[1]/pace.budget(100.)[1])
+    cap=STRAIGHT_FRONT_TERMINAL_CAP_M if straight else FRONT_TERMINAL_CAP_M
+    return cap*(pace.budget(max(30.,duty))[1]/pace.budget(100.)[1])
 
 
 class PIDFrontSafety(V2Safety):
     """Experimental race-only proportional terminal threshold, not a braking bound.
 
     Keep full velocity/age correction and conservative predictive pacing.
-    A 15 cm terminal threshold cannot guarantee stopping at high speed.
+    Neither a 9 cm straight nor a 15 cm bend threshold guarantees stopping.
     """
+    straight_phase=False
+
     def _pace_budget(self,duty):
         super()._pace_budget(duty)
-        self.sp.front_stop_m=race_front_terminal_m(self.pace,duty)
+        self.sp.front_stop_m=race_front_terminal_m(self.pace,duty,straight=self.straight_phase)
 
 @dataclass(frozen=True)
 class PIDTune:
@@ -90,17 +97,30 @@ class CoursePID:
         self.pid=Feedback();self.last=None;self.stamps={};self.history=[];self.corner=0;self.turn=0;self.turn_start=None;self.open_seen=False;self.last_front=None;self.front_slope=0.;self.side_samples={};self.side_slopes={};self.debug={}
 
     def _front_cap(self,f,now,target):
-        # No timeout-as-clearance acceleration. Real return only for a boost.
-        if not f.fresh(now,.18):return min(target,30.)
-        if self.last_front is None or f.captured_at_s>self.last_front.captured_at_s:
-            old=self.last_front;dt=0 if old is None else f.captured_at_s-old.captured_at_s
-            self.front_slope=clamp((f.distance_m-old.distance_m)/dt,-2.,0.) if .04<=dt<=.18 else 0.
-            self.last_front=f
+        # A fresh TIMEOUT does not by itself impose a 30% ceiling. Use the
+        # previous genuine, still-fresh return with its original timestamp;
+        # never manufacture a clear range or renew the sample age.
+        self.front_limiter_reason='clear'
+        if f.fresh(now,.18):
+            if self.last_front is None or f.captured_at_s>self.last_front.captured_at_s:
+                old=self.last_front;dt=0 if old is None else f.captured_at_s-old.captured_at_s
+                self.front_slope=clamp((f.distance_m-old.distance_m)/dt,-2.,0.) if .04<=dt<=.18 else 0.
+                self.last_front=f
+        elif (f.status==RangeStatus.TIMEOUT and 0<=now-f.captured_at_s<=.18
+                and self.last_front is not None and self.last_front.fresh(now,.18)):
+            f=self.last_front
+            self.front_limiter_reason='timeout_last_real'
+        else:
+            self.front_limiter_reason='front_unverified'
+            return min(target,30.)
         projected=f.distance_m+self.front_slope*.12
         for duty in [target,*range(int(target)//5*5,24,-5)]:
             vmax,stop,credit=self.pace.budget(max(30.,duty))
-            if projected>stop+vmax*max(0.,now-f.captured_at_s-credit)+self.tune.front_margin:return min(target,float(duty))
-        return min(target,25.) # raw gate below still stops on unsafe actual history
+            if projected>stop+vmax*max(0.,now-f.captured_at_s-credit)+self.tune.front_margin:
+                if duty<target:self.front_limiter_reason='predictive_budget'
+                return min(target,float(duty))
+        self.front_limiter_reason='predictive_budget'
+        return min(target,25.)
 
     def step(self,z,now,previous_duty=0.,previous_wheel=0.):
         dt=.032 if self.last is None else now-self.last
@@ -167,7 +187,7 @@ class CoursePID:
             phase='DETECTOR_STOP';target=0.;self.pid.reset()
             if d.mode in ('ANGLED_FRONT_STOP','ANGLED_SIDE_STOP','ANGLED_BOTH_NEAR','ANGLED_TURN_EVIDENCE_LOST','ANGLED_TURN_UNRESOLVED'):raise SupervisorStop(d.mode)
         elif near:
-            phase='NEAR';target=25.;self.pid.reset()
+            phase='NEAR';target=min(target,SIDE_AVOID_CAP_PCT,float(self.pace.corner_pct) if active or lead else target);self.pid.reset()
         elif active:
             t=self.tune.at(self.corner,active);outer=r if active==1 else l;inner=l if active==1 else r
             phase='ARC';target=float(self.pace.corner_pct)
@@ -182,9 +202,9 @@ class CoursePID:
                 angle=active*clamp(active*(ff+feedback),0.,self.limit)
             else:
                 # Both wide or unavailable outer: bounded detector steering at low duty.
-                angle=base.steering_rad;target=min(target,30.);self.pid.reset();phase='ARC_UNCERTAIN'
+                angle=base.steering_rad;target=min(target,WALL_UNCERTAIN_CAP_PCT);self.pid.reset();phase='ARC_UNCERTAIN'
         elif lead or (paired and f.fresh(now,.12) and f.distance_m<.70):
-            phase='APPROACH';target=float(self.pace.corner_pct)
+            phase='APPROACH';target=min(float(self.pace.corner_pct),APPROACH_CAP_PCT)
             direction=lead or DIRECTIONS[self.corner]
             t=self.tune.at(self.corner,direction)
             # Memory only biases a sensor-supported preview or detector lead.
@@ -198,14 +218,26 @@ class CoursePID:
             feedback=self.pid.step('pair',error,(l.captured_at_s,r.captured_at_s),scaled,self.limit)
             angle=feedback
         else:
-            phase='WALL_UNCERTAIN';target=min(float(self.pace.corner_pct),40.);self.pid.reset()
+            phase='WALL_UNCERTAIN';target=min(float(self.pace.straight_pct),WALL_UNCERTAIN_CAP_PCT);self.pid.reset()
         if all(a.fresh(now,.18) and a.distance_m<SIDE_AVOID_M for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
-        if l.fresh(now,.18) and l.distance_m<SIDE_AVOID_M:target=min(target,25.);angle=min(angle,-.7*self.limit)
-        if r.fresh(now,.18) and r.distance_m<SIDE_AVOID_M:target=min(target,25.);angle=max(angle,.7*self.limit)
+        if l.fresh(now,.18) and l.distance_m<SIDE_AVOID_M:target=min(target,SIDE_AVOID_CAP_PCT);angle=min(angle,-.7*self.limit)
+        if r.fresh(now,.18) and r.distance_m<SIDE_AVOID_M:target=min(target,SIDE_AVOID_CAP_PCT);angle=max(angle,.7*self.limit)
+        # A 70% ceiling is not a guarantee of clearance: preserve a low
+        # speed override when the observed closing trend predicts contact
+        # within the existing sensing-delay budget.
+        side_closing=False
+        for name,sample in (('left',l),('right',r)):
+            if sample.fresh(now,.18) and sample.distance_m<SIDE_AVOID_M:
+                closing=min(0.,self.side_slopes.get(name,0.))
+                if sample.distance_m+closing*(.14+now-sample.captured_at_s)<=SIDE_TERMINAL_M:
+                    target=min(target,25.);side_closing=True
         allowed=self._front_cap(f,now,target) if target>0 else 0.
         duty=min(allowed,previous_duty+self.tune.accel*min(dt,.10)) if allowed>0 else 0.
         angle=clamp(clamp(angle,previous_wheel-self.tune.steer_rate*dt,previous_wheel+self.tune.steer_rate*dt),-self.limit,self.limit)
         recent=max(30.,duty,previous_duty,*[d for _,d in self.history])
+        # Only a positively classified straight uses the reduced terminal cap.
+        # Approach, turn, exit, near-wall and uncertain phases keep 15 cm.
+        self.guard.straight_phase=(phase=='STRAIGHT' and paired and not near and not active and not lead)
         cmd=self.guard.apply(ControlCommand(duty/100.,angle),z,now,recent)
-        self.debug=dict(state=phase,corner_hint=self.corner+1,expected_direction=DIRECTIONS[self.corner],observed_direction=active,detector_mode=d.mode,lead=lead,preview=preview,ff_rad=ff,pid_rad=feedback,error_m=error,target_pwm=target,front_cap_pct=allowed,applied_request_pct=duty,front_bound_m=self.guard.debug.front_bound_m,stop_threshold_m=self.guard.sp.front_stop_m,safety_reason=self.guard.debug.stop_reason)
+        self.debug=dict(state=phase,corner_hint=self.corner+1,expected_direction=DIRECTIONS[self.corner],observed_direction=active,detector_mode=d.mode,lead=lead,preview=preview,ff_rad=ff,pid_rad=feedback,error_m=error,target_pwm=target,front_cap_pct=allowed,front_limiter_reason=('detector_stop' if target<=0 else self.front_limiter_reason),side_closing_limited=side_closing,accel_limited=duty<allowed,straight_terminal=self.guard.straight_phase,applied_request_pct=duty,front_bound_m=self.guard.debug.front_bound_m,stop_threshold_m=self.guard.sp.front_stop_m,safety_reason=self.guard.debug.stop_reason)
         return cmd
