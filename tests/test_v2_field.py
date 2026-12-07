@@ -1,0 +1,148 @@
+"""Selected V2 regressions only; no real GPIO or vehicle output."""
+import json,math,tempfile,time,unittest
+from pathlib import Path
+from types import SimpleNamespace as S
+from dataclasses import replace
+from unittest.mock import patch
+from racing.interfaces import RangeSample,RangeStatus,SensorData,ControlCommand
+from racing.field.v2_control import V2Control,V2Safety,Nominal,PROFILES
+from racing.field.v2_trial import preflight,run,resolve,record_completion,make_on_green,OutputWatchdog
+from racing.field.angled_race import resolve_m1,AngledTuning
+from racing.field.angled_pace import corrected_copy,SegmentFastPacePlan
+from racing.field.hardware import open_hardware
+from racing.field.supervisor import SupervisorStop
+
+MEAS=Path('tests/fixtures/v2_synthetic.json')
+def settings():
+    data=corrected_copy(json.loads(MEAS.read_text()));p,hw,sp,smap=resolve_m1(data,AngledTuning());pace=SegmentFastPacePlan(straight_pct=60,corner_pct=50,early_turn_enabled=1,age_prediction=1)
+    return p,replace(hw,max_duty=60),sp,smap,pace
+
+def sample(t,d):return RangeSample(t,RangeStatus.OK,d) if d is not None else RangeSample(t,RangeStatus.TIMEOUT)
+def z(t,l=.1655,f=.9,r=.1726):return SensorData(sample(t,l),sample(t,f),sample(t,r))
+class Recorder:
+    def __init__(self,clock):self.clock=clock;self.events=[]
+    def log(self,*a,**k):pass
+    def event(self,*a,**k):self.events.append((a,k))
+    def set_phase(self,*a):pass
+
+class V2Tests(unittest.TestCase):
+    def setUp(self):self.p,self.hw,self.sp,self.smap,self.pace=settings()
+    def test_profiles_and_high_upgrade_block(self):
+        self.assertEqual(PROFILES['V2-FIRST'],(30,60,50));self.assertEqual(PROFILES['V2-MAX'],(50,100,80))
+        a=S(profile='V2-FAST',entry=None,straight=None,corner=None,measurements=MEAS,drive=True,pc_fake=True,accept_estimated=True,evidence=None)
+        with self.assertRaisesRegex(ValueError,'evidence'):resolve(a)
+    def test_guard_preserves_contact_front_and_recent_timeout_budget(self):
+        for data,expected in ((z(1,l=.04),'SIDE_CONTACT_LEFT'),(z(1,f=.05),'FRONT_CLEARANCE')):
+            g=V2Safety(Nominal(self.p),replace(self.sp,side_contact_m=.05),self.pace)
+            with self.assertRaisesRegex(SupervisorStop,expected):g.apply(ControlCommand(.5,.2),data,1.,60.)
+        g=V2Safety(Nominal(self.p),replace(self.sp,side_contact_m=.05),self.pace)
+        g.apply(ControlCommand(.3,0),z(1),1,60)
+        old=g._bound
+        for i in range(1,4):g.apply(ControlCommand(.3,0),z(1+i*.032,f=None),1+i*.032,60)
+        self.assertEqual(g._bound,old)
+    def test_seed_uses_actual_pwm_and_mapped_wheel_soft_prior(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c._seed(100.,50.,.12)
+        self.assertEqual(c.est.window,.5);self.assertEqual(c.est.prior,'prior')
+        self.assertGreater(c.est.cells[:,8].mean(),.317)
+        self.assertAlmostEqual(c.est.cells[:,7].mean(),.12)
+        self.assertLessEqual(c.est.snapshots[0][0],99.9)
+    def test_timestamp_regression_and_future_rejected(self):
+        c=V2Control(self.p,self.sp,self.pace,30)
+        with self.assertRaisesRegex(SupervisorStop,'ECHO_CLOCK'):c.step(z(2),1)
+    def test_local_c6_wide_echo_does_not_require_sonar_turn_latch(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True
+        e=S(observed=10,latest_valid=1.,veto='',weights=__import__('numpy').array([.8,.2]),cells=__import__('numpy').array([[0,0,0,0,0,0,0,0,0,1],[0,0,0,0,0,0,0,0,0,-1]]),active=__import__('numpy').array([True,False]),propagate=lambda *a:None,update=lambda *a:None,representative=lambda:__import__('numpy').array([.1,.2,.8,.38,.45]))
+        c.est=e;c.corner_started=.5
+        with patch.object(c,'_fallback',side_effect=SupervisorStop('ANGLED_TURN_EVIDENCE_LOST')):
+            cmd=c.step(z(1,l=.576,f=.948,r=.302),1,30,.25)
+        self.assertGreater(cmd.motor_pwm,0);self.assertTrue(c.debug['local_active'])
+    def test_no_fit_preserves_logical_c6_stop_and_raw_near_override(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True
+        with patch.object(c,'_fallback',side_effect=SupervisorStop('ANGLED_TURN_EVIDENCE_LOST')):
+            with self.assertRaisesRegex(SupervisorStop,'TURN_EVIDENCE'):c.step(z(1,l=.576,f=None,r=.302),1,30,.3)
+    def test_real_entry_gate_reused_without_map(self):
+        c=V2Control(self.p,self.sp,self.pace,30)
+        self.assertIsNone(c.shadow.model);self.assertIsNone(c.shadow.reference)
+        for i in range(5):c.step(z(10+i*.096),10+i*.096)
+        self.assertEqual(c.shadow.entry.state,'ENTRY_PAIR');self.assertFalse(c.entry.normal_started)
+    def test_motor_off_preflight_and_mapping_roundtrip(self):
+        hw=open_hardware(True,dry=True,motor=False,sensors=('left','front','right'),camera=False,hw=self.hw,max_range_m=1.)
+        hw.world.front_m=.95
+        try:r=preflight(hw,self.p,self.sp,self.smap,self.pace,30,.4)
+        finally:hw.close()
+        self.assertTrue(r['passed']);self.assertFalse(r['motor_opened'])
+    def test_exception_ctrl_c_and_compute_overrun_zero_output(self):
+        for exc in (KeyboardInterrupt(),RuntimeError('test'),SupervisorStop('test')):
+            hw=open_hardware(True,dry=False,motor=True,sensors=('left','front','right'),camera=False,hw=self.hw,max_range_m=1.);rec=Recorder(hw.clock)
+            with patch('racing.field.v2_trial.V2Control') as cls:
+                cls.return_value.step.side_effect=exc
+                if isinstance(exc,RuntimeError):
+                    with self.assertRaises(RuntimeError):run(hw,rec,self.p,self.hw,self.sp,self.smap,self.pace,30,1)
+                else:run(hw,rec,self.p,self.hw,self.sp,self.smap,self.pace,30,1)
+            self.assertEqual(hw.world.duty,0);hw.close()
+    def test_compute_budget_cuts_motor_before_apply(self):
+        hw=open_hardware(True,dry=False,motor=True,sensors=('left','front','right'),camera=False,hw=self.hw,max_range_m=1.);rec=Recorder(hw.clock)
+        def slow(*a):hw.clock.sleep(.06);return ControlCommand(.5,0.)
+        with patch('racing.field.v2_trial.V2Control') as cls:
+            cls.return_value.step.side_effect=slow
+            result=run(hw,rec,self.p,self.hw,self.sp,self.smap,self.pace,30,1)
+        self.assertEqual(result['end_reason'],'V2_COMPUTE_OVERRUN');self.assertEqual(hw.world.duty,0);hw.close()
+    def test_green_callback_reuses_car_without_second_go(self):
+        a=S(drive=True);car=S(drive=lambda *a:None)
+        with patch('racing.field.v2_trial.session',return_value={'end_reason':'time_limit'}) as run_session:
+            make_on_green(a,'settings')(car,False)
+            run_session.assert_called_once_with(a,'settings',car=car)
+    def test_watchdog_latches_zero(self):
+        calls=[];car=S(drive=lambda d:calls.append(d),steer=lambda s:None);w=OutputWatchdog(car,.02);w.start()
+        self.assertTrue(w.thread.is_alive());w.thread.join(.2)
+        self.assertTrue(w.tripped)
+        with self.assertRaises(SupervisorStop):w.apply(0,50)
+        w.close();self.assertEqual(calls[-1],0)
+
+    def test_completion_record_is_operator_report_and_failure_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            d=Path(root);(d/'config.json').write_text(json.dumps(dict(tool='v2_trial',dry=False,profile='V2-FIRST',measurements_sha256='abc')))
+            (d/'summary.json').write_text(json.dumps(dict(end_reason='FRONT_CLEARANCE')))
+            with self.assertRaises(ValueError):record_completion(d,3)
+            (d/'summary.json').write_text(json.dumps(dict(end_reason='ctrl-c')))
+            out=record_completion(d,3);data=json.loads(out.read_text())
+            self.assertTrue(data['operator_reported']);self.assertFalse(data['automatically_verified'])
+    def test_raw_near_and_stale_cannot_be_hidden_by_local_path(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True
+        with patch.object(c,'_fallback',return_value=ControlCommand(.5,.3)):
+            with self.assertRaisesRegex(SupervisorStop,'BOTH_NEAR'):c.step(z(1,l=.08,r=.08),1,30,.2)
+        g=V2Safety(Nominal(self.p),replace(self.sp,side_contact_m=.05),self.pace)
+        g.apply(ControlCommand(.3,0),z(1),1,30)
+        out=g.apply(ControlCommand(.3,0),z(1),1.5,30)
+        self.assertEqual(out.motor_pwm,0.)
+    def test_observed_right_turn_uses_sonar_and_clears_local(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True
+        with patch.object(c,'_fallback',return_value=ControlCommand(.25,-.2)):
+            c.step(z(1,l=.18,r=.60),1,30,0.)
+            c.step(z(1.096,l=.18,r=.62),1.096,30,-.1)
+        self.assertTrue(c.special);self.assertIsNone(c.est);self.assertFalse(c.debug['local_active'])
+
+    def test_local_exit_reset_preserves_right_turn_availability(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.completed_local=True;c.local_last=True
+        c.fallback.inner._last_right_completed_at=.4
+        c._fallback(z(1),1.,30.,.1)
+        self.assertTrue(c.fallback.inner._first_left_complete)
+        self.assertEqual(c.fallback.inner._last_right_completed_at,.4)
+    def test_line_preflight_does_not_require_racing_wall_pose(self):
+        hw=open_hardware(True,dry=True,motor=False,sensors=('left','front','right'),camera=False,hw=self.hw,max_range_m=1.)
+        hw.world.front_m=3.
+        try:r=preflight(hw,self.p,self.sp,self.smap,self.pace,30,.4,require_start_pair=False)
+        finally:hw.close()
+        self.assertTrue(r['passed']);self.assertFalse(r['race_start_checked'])
+
+    def test_s_topology_hint_suppresses_unverified_local_s_path(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True;c.corner_index=3
+        with patch.object(c,'_fallback',return_value=ControlCommand(.25,.2)):
+            for i in range(4):c.step(z(1+i*.096,l=.6,f=.8-.05*i,r=.17),1+i*.096,30,.2)
+        self.assertIsNone(c.est);self.assertFalse(c.debug['local_active'])
+
+    def test_c6_opposite_opening_releases_s_fallback_on_distinct_evidence(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True;c.special=True;c.corner_index=4
+        with patch.object(c,'_fallback',return_value=ControlCommand(.25,.2)):
+            for i in range(5):c.step(z(1+i*.096,l=.6,f=.8-.05*i,r=.17),1+i*.096,30,.2)
+        self.assertFalse(c.special);self.assertEqual(c.corner_index,5)

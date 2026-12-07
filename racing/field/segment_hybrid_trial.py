@@ -129,6 +129,9 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
                               hybrid_sonar_turn_dir=getattr(hybrid.normal.debug,"turn_dir",0),
                               hybrid_sonar_pace_reason=getattr(hybrid.normal.debug,"pace_reason",None),
                               hybrid_base_duty=hybrid.last_base_duty,
+                              corner_limits=getattr(hybrid.normal.debug,"corner_limits",""),
+                              recenter_reason=getattr(hybrid.normal.debug,"recenter_reason",""),
+                              corner_flow_detail=getattr(hybrid.normal.debug,"corner_flow_detail",""),
                               hybrid_map_cap=hybrid.last_map_cap,
                               hybrid_map_ms=hybrid.last_map_ms,
                               hybrid_sonar_ms=hybrid.last_sonar_ms,
@@ -182,11 +185,13 @@ def main(argv=None):
     ap.add_argument("--accept-estimated",action="store_true")
     ap.add_argument("--measurements",type=Path,default=Path("config/field_measurements.json"))
     ap.add_argument("--label",default="entry-test")
+    ap.add_argument("--d2",action="store_true",help="experimental continuous corner flow")
     ap.add_argument("--d1",action="store_true",help="experimental age-aware approach and unified acceleration")
     ap.add_argument("--arc-relief",type=float,default=.12,help="ordinary bend relief .06..18, C6 unchanged")
     ap.add_argument("--approach-horizon",type=float,default=.18,help="front prediction horizon .12..30 seconds")
     ap.add_argument("--accel",type=float,default=150.,help="PWM percentage points per second, 1..150")
     args=ap.parse_args(argv)
+    if args.d2:args.d1=True
     if (not .06<=args.arc_relief<=.18 or not .12<=args.approach_horizon<=.30
             or not 1<=args.accel<=150):
         ap.error("invalid D1 tuning envelope")
@@ -218,7 +223,7 @@ def main(argv=None):
         early_turn_enabled=1,early_turn_v2_enabled=0,
         exit_flow_enabled=0,adaptive_exit_enabled=0)
     if high_segment:
-        pace=replace(pace,age_prediction=int(args.d1),arc_relief=args.arc_relief,
+        pace=replace(pace,age_prediction=int(args.d1),corner_flow=int(args.d2),arc_relief=args.arc_relief,
                      approach_horizon_s=args.approach_horizon,accel_pct_s=args.accel)
     elif args.arc_relief!=.12 or args.approach_horizon!=.18 or args.accel!=150:
         ap.error("tuning requires --d1 or high segment caps")

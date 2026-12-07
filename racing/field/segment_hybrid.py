@@ -114,6 +114,7 @@ class HybridControl:
             n.inner.c=replace(n.inner.c,first_left_only=True,segment_s_exit=self.segment_only,
                               segment_fast_approach=self.segment_only and isinstance(self.pace,SegmentFastPacePlan),
                               segment_arc_relief=getattr(self.pace,"arc_relief",.12),
+                              corner_flow=bool(getattr(self.pace,"corner_flow",0)),
                               straight_right_offset_m=.015 if self.segment_only and isinstance(self.pace,SegmentFastPacePlan) else 0.)
         entry=self.shadow.entry_pace
         old=entry.last_front

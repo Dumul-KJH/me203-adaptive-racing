@@ -78,6 +78,7 @@ class AngledCalibration:
     segment_s_exit: bool = False
     segment_fast_approach: bool = False
     segment_arc_relief: float = .12
+    corner_flow: bool = False
     # Positive physical offset to the right of the straight centreline.
     straight_right_offset_m: float = 0.
     outer_near_m: float = .125
@@ -152,6 +153,8 @@ class AngledController:
         self._front_left_assist = False
         self._first_left_complete = False
         self._last_right_completed_at = -math.inf
+        self._d2_inside_samples={}
+        self._d2_inside_previous={}
         self._segment_c6 = False
         self._segment_c6_clear_count = 0
         self._segment_c6_clear_stamp = None
@@ -854,6 +857,18 @@ class AngledController:
         if not turn and lead:
             # Preview never relaxes the normal safety/avoidance limits.
             goal=lead*max(lead*goal,lead_fraction*limit)
+        if c.corner_flow and turn and self._turn_started is not None:
+            from racing.field.corner_flow import steering_goal
+            inside=sensors.left if turn==1 else sensors.right
+            outside=sensors.right if turn==1 else sensors.left
+            old=self._d2_inside_samples.get(turn)
+            if old is None or inside.captured_at_s>old.captured_at_s:
+                self._d2_inside_previous[turn]=old
+                self._d2_inside_samples[turn]=inside
+            if f.fresh(now_s,.12) and front is not None and front>.70:
+                gap=nominal_outer_clearance(outside.distance_m,c) if outside.fresh(now_s,.12) else None
+                goal=steering_goal(goal,turn,inside,outside,self._d2_inside_previous.get(turn),
+                                   now_s,now_s-self._turn_started,gap)
         if l is not None and l < c.near_m:
             if r is not None and r < c.near_m:
                 return self._stop("ANGLED_BOTH_NEAR")

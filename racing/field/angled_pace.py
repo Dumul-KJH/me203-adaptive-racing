@@ -40,7 +40,7 @@ class PacePlan:
 
     def __post_init__(self):
         if not (all(math.isfinite(v) and v > 0 for k,v in vars(self).items()
-                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled','exit_flow_enabled','adaptive_exit_enabled','early_turn_v2_enabled','age_prediction'))
+                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled','exit_flow_enabled','adaptive_exit_enabled','early_turn_v2_enabled','age_prediction','corner_flow'))
                 and 30 <= self.straight_pct <= 100
                 and 25 <= self.corner_pct <= min(self._corner_limit(),self.straight_pct)
                 and self.speed30_mps < self.speed80_est_mps < self.speed100_est_mps):
@@ -115,12 +115,14 @@ class SegmentFastPacePlan(FastPacePlan):
     approach_horizon_s: float = .18
     arc_relief: float = .12
     age_prediction: int = 0
+    corner_flow: int = 0
 
     def __post_init__(self):
         super().__post_init__()
         if not (.12 <= self.approach_horizon_s <= .30
                 and .06 <= self.arc_relief <= .18
-                and type(self.age_prediction) is int and self.age_prediction in (0,1)):
+                and type(self.age_prediction) is int and self.age_prediction in (0,1)
+                and type(self.corner_flow) is int and self.corner_flow in (0,1)):
             raise ValueError("segment trial tuning outside envelope")
 
     def _corner_limit(self):
@@ -130,6 +132,9 @@ class SegmentFastPacePlan(FastPacePlan):
 @dataclass
 class PaceDebug(SupervisedDebug):
     pace_reason: str = ""
+    recenter_reason: str = ""
+    corner_limits: str = ""
+    corner_flow_detail: str = ""
     pace_straight_count: int = 0
     pace_target_pct: float = 0.
     pace_applied_pct: float = 0.
@@ -196,6 +201,10 @@ class PacedSupervisor(AngledSupervisor):
         self._front_recovery_until=-math.inf
         self._preview_until=-math.inf
         self._preview_side=""
+        from racing.field.corner_flow import CornerFlow
+        self._corner_flow=CornerFlow()
+        self._recenter_reason="not_evaluated"
+        self._corner_limits=""
         self._segment_front_sample=None
         self._segment_front_slope=0.
         self._clear_arc()
@@ -495,6 +504,34 @@ class PacedSupervisor(AngledSupervisor):
                 return
 
     def _phased_corner(self,base,sensors,now):
+        legacy=self._legacy_phased_corner(base,sensors,now)
+        b=self.inner.debug;c=self.inner.c;turn=b.turn_dir
+        outer=sensors.right if turn==1 else sensors.left
+        f=sensors.front
+        limits=[]
+        for condition,label in (
+            (base.motor_pwm<=0,"base_stop"),(bool(b.near_wall),"near_wall"),
+            (b.mode!="ANGLED_CORNER","not_corner"),(not turn,"no_turn"),
+            (b.opening_side!=turn,"opening_mismatch"),(bool(self.inner._exit_count),"exit_pending"),
+            (not self._front_turn_clear(sensors,now,turn),"opening_or_outer_unusable"),
+            (not f.fresh(now,c.max_age_s),"front_age_or_status"),
+            (f.fresh(now,c.max_age_s) and f.distance_m<=.55,"front_below_055"),
+            (turn*base.steering_rad<.7*self.inner.p.vehicle.max_steering_rad,"steering_below_70pct"),
+            (self._arc_key is None,"outer_prediction_unavailable"),
+            (self._arc_key is not None and self._arc_pred<.145,"outer_prediction_below_0145"),
+            (self._pace_recent_pct>60,"recent_above_60"),
+            (self._arc_count<2,"arc_evidence_below_2")):
+            if condition:limits.append(label)
+        self._corner_limits=legacy[1]+":"+",".join(limits)
+        if getattr(self.pace,'corner_flow',0):
+            candidate=self._corner_flow.target(self,base,sensors,now)
+            if candidate is not None:return candidate
+            if (turn==1 and getattr(self.inner,'_segment_c6',False)
+                    and getattr(self.inner,'_segment_c6_relaxed',False)):
+                return base.motor_pwm*100.,"segment_c6_exit_align",False
+        return legacy
+
+    def _legacy_phased_corner(self,base,sensors,now):
         """Experimental corner cap >40. No new steering commands.
         Distinct echoes, geometry heuristic and speed envelope are required
         for extra pace. A positive ray range is not a certified body gap.
@@ -785,12 +822,22 @@ class PacedSupervisor(AngledSupervisor):
                 or b.near_wall or self.inner._lead_active
                 or now<self._preview_until
                 or getattr(self.debug,"stop_reason","")):
+            self._recenter_reason="state_preview_or_safety"
             return None
         if not (all(q.fresh(now,.12) and .115<=q.distance_m<=.27 for q in (l,r))
                 and abs(l.captured_at_s-r.captured_at_s)<=.10
                 and .27<=l.distance_m+r.distance_m<=.43
                 and f.fresh(now,.12) and .65<f.distance_m<=c.range_m
                 and abs(base.steering_rad)<=.24):
+            issues=[]
+            if not all(q.fresh(now,.12) for q in (l,r)):issues.append("side_age_or_status")
+            elif not all(.115<=q.distance_m<=.27 for q in (l,r)):issues.append("side_range")
+            if abs(l.captured_at_s-r.captured_at_s)>.10:issues.append("side_skew")
+            if all(q.fresh(now,.12) for q in (l,r)) and not .27<=l.distance_m+r.distance_m<=.43:issues.append("corridor_width")
+            if not f.fresh(now,.12):issues.append("front_age_or_status")
+            elif not .65<f.distance_m<=c.range_m:issues.append("front_range")
+            if abs(base.steering_rad)>.24:issues.append("steering_over_024")
+            self._recenter_reason=",".join(issues)
             return None
         # Retain the side-history check for a shrinking wall even when
         # the current sample is still outside the near-wall band.
@@ -801,13 +848,16 @@ class PacedSupervisor(AngledSupervisor):
                 slope=min(0.,(sample.distance_m-prev.distance_m)/
                               (sample.captured_at_s-prev.captured_at_s))
                 if sample.distance_m+.14*slope<.105:
+                    self._recenter_reason="closing_side"
                     return None
         q_gap=max(0.,min(1.,(min(l.distance_m,r.distance_m)-.115)/.045))
         q_steer=max(0.,min(1.,(.24-abs(base.steering_rad))/.12))
         cap=min(p.straight_pct,50.+(p.straight_pct-50.)*min(q_gap,q_steer))
         for candidate in range(int(cap),49,-1):
             if self._eligible_front(f,now,max(float(candidate),self._pace_recent_pct),.15):
+                self._recenter_reason="accelerating"
                 return float(candidate),"segment_recenter_accel",False
+        self._recenter_reason="front_budget"
         return None
 
     def _segment_cruise_floor(self,base,target,reason,sensors,now,recent):
@@ -854,7 +904,8 @@ class PacedSupervisor(AngledSupervisor):
             return base_pct,"base_stop",False
         if (isinstance(p,SegmentFastPacePlan) and b.turn_dir==1
                 and getattr(self.inner,'_segment_c6',False)
-                and getattr(self.inner,'_segment_c6_relaxed',False)):
+                and getattr(self.inner,'_segment_c6_relaxed',False)
+                and not getattr(p,'corner_flow',0)):
             # A relaxed C6 exit is not an ordinary high-curvature arc.
             # Do not re-arm the arc boost if steering briefly increases.
             self._clear_arc()
@@ -972,6 +1023,9 @@ class PacedSupervisor(AngledSupervisor):
     def step(self,sensors,track,now_s):
         p=self.pace
         c=self.inner.c
+        self._recenter_reason="not_evaluated"
+        self._corner_limits=""
+        self._corner_flow.detail={}
         dt=0. if self._pace_at is None else max(0.,now_s-self._pace_at)
         self._pace_at=now_s
         self._history=[(at,d) for at,d in self._history if now_s-at<=p.history_s]
@@ -1047,7 +1101,8 @@ class PacedSupervisor(AngledSupervisor):
                         self._exit_flow_samples[name]=(old.captured_at_s,old.distance_m,0.)
             target,reason,held=self._fast_target(base,sensors,now_s)
             if isinstance(p,SegmentFastPacePlan):
-                target,reason=self._segment_cruise_floor(base,target,reason,sensors,now_s,recent)
+                if not (p.corner_flow and b.mode=="ANGLED_CORNER"):
+                    target,reason=self._segment_cruise_floor(base,target,reason,sensors,now_s,recent)
                 if approach_cap is not None and target>approach_cap:
                     target=approach_cap
                     reason='segment_front_approach'
@@ -1058,6 +1113,9 @@ class PacedSupervisor(AngledSupervisor):
             self._applied_pct=target
             self._history.append((now_s,target))
             self.debug=PaceDebug(**vars(self.debug),pace_reason=reason,
+                                 recenter_reason=self._recenter_reason,
+                                 corner_limits=self._corner_limits,
+                                 corner_flow_detail=json.dumps(self._corner_flow.detail),
                                  pace_straight_count=self._straight_count,
                                  pace_target_pct=requested,pace_applied_pct=target,
                                  pace_recent_pct=recent,pace_front_hold=held,
