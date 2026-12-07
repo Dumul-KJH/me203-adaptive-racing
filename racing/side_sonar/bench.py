@@ -8,6 +8,10 @@
     python3 -m racing.side_sonar.bench sonar --label straight
     python3 -m racing.side_sonar.bench sonar --label open_left
 
+    # E2: speed, acceleration and duty-0 stopping on the long straight (lane keeping only).
+    python3 -m racing.side_sonar.bench speed --duty 100 --run-s 1.0           # dry: sensors only
+    python3 -m racing.side_sonar.bench speed --duty 100 --run-s 1.0 --live    # drives
+
 The servo step schedule runs automatically with fixed holds so one slow-motion
 video covers all steps. The sonar test pings the left/right sensors with every
 interval x pattern combination and prints the status rates per combination.
@@ -15,6 +19,7 @@ Everything is written to logs/side_sonar_bench/<time>/ (git-ignored).
 """
 import argparse
 import csv
+import json
 import statistics
 import time
 from collections import defaultdict
@@ -185,6 +190,131 @@ def run_sonar(args) -> Path:
     return folder
 
 
+# E2 speed runs: duty for run_s, then duty 0 while the lane keeping continues.
+SPEED_FIELDS = ("t_s", "phase", "duty_pct", "sensor", "status", "distance_m", "left_m", "right_m",
+                "lateral_m", "steer", "servo_deg", "model_speed_mps")
+
+
+def speed_plan(cfg: SideSonarConfig, duty: float, run_s: float) -> dict:
+    """Rough distances from the CURRENT speed model (not measured) so the run fits the straight."""
+    v = cfg.speed.steady_speed(duty)
+    a, b = cfg.speed.acceleration_mps2, cfg.tuning.brake_decel_mps2
+    t_acc = min(run_s, v / a)
+    v_end = a * t_acc
+    run_m = 0.5 * a * t_acc ** 2 + v_end * (run_s - t_acc)
+    brake_m = v_end ** 2 / (2 * b)
+    return {"model_speed_mps": round(v, 3), "run_m": round(run_m, 2), "brake_m": round(brake_m, 2),
+            "total_m": round(run_m + brake_m, 2)}
+
+
+def _model_speed(cfg: SideSonarConfig, speed: float, duty: float, dt: float) -> float:
+    target = cfg.speed.steady_speed(duty) if duty > 0 else 0.0
+    rate = cfg.speed.acceleration_mps2 if target > speed else cfg.tuning.brake_decel_mps2
+    return speed + max(-rate * dt, min(rate * dt, target - speed))
+
+
+def run_speed(args) -> Path:
+    from dataclasses import asdict, replace
+    import RPi.GPIO as GPIO
+    from racing.course import line_tracing_low_mount as line
+    from racing.fusion.params import HardwareParams
+    from racing.fusion.sonar import UltrasonicReader
+    from racing.side_sonar.controller import SideSonarController
+    from racing.side_sonar.run import check_line_constants, git_sha
+    cfg = SideSonarConfig()
+    cfg = replace(cfg, tuning=replace(cfg.tuning, straight_offset_m=args.offset))
+    problems = check_line_constants(cfg, line)
+    if problems:
+        raise SystemExit("config does not match the Car code: " + "; ".join(problems))
+    plan = speed_plan(cfg, args.duty, args.run_s)
+    hw = replace(HardwareParams(), ping_interval_s=args.ping_interval)
+    folder = Path(args.log_dir) / (time.strftime("%Y%m%d-%H%M%S") + f"-speed-d{args.duty:g}-t{args.run_s:g}")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "meta.json").write_text(json.dumps({
+        "tool": "side_sonar.bench speed", "live": args.live, "args": vars(args), "git_sha": git_sha(),
+        "model_plan": plan, "config": asdict(cfg), "validated_on_car": False}, indent=1, default=str))
+    print(f"E2 speed: duty {args.duty:g} % for {args.run_s} s, then duty 0 for {args.coast_s} s, "
+          f"{'LIVE' if args.live else 'dry (no motor, no servo)'}; log {folder}", flush=True)
+    print(f"model guess (not measured): {plan['model_speed_mps']} m/s, ~{plan['run_m']} m driving "
+          f"+ ~{plan['brake_m']} m stopping = ~{plan['total_m']} m. Leave more room than this.", flush=True)
+    controller = SideSonarController(cfg)
+    rows = []
+    car = sonar = None
+    GPIO.setmode(GPIO.BCM)
+    duty_off_s = None
+    blind_since = None
+    run_s = args.run_s
+    try:
+        car = line.Car(not args.live, cfg.servo.center_deg, cfg.servo.range_deg)
+        sonar = UltrasonicReader(GPIO, {"left": hw.left_pins, "right": hw.right_pins}, hw, cfg.sensors.max_range_m)
+        car.steer(0.0)
+        car.drive(0)
+        print(f"start video now; motor starts in {args.start_delay:.0f} s", flush=True)
+        time.sleep(args.start_delay)
+        latest = {"left": None, "right": None}
+        names = ("left", "right")
+        speed = 0.0
+        start = last = time.monotonic()
+        k = 0
+        while True:
+            name = names[k % 2]
+            k += 1
+            sample = sonar.read(name)
+            latest[name] = sample
+            now = time.monotonic()
+            t = now - start
+            if t > run_s + args.coast_s:
+                break
+            steer, lateral = controller.lane_keep_step(now, latest["left"], latest["right"], speed)
+            if lateral is None:
+                blind_since = now if blind_since is None else blind_since
+            else:
+                blind_since = None
+            phase = "run" if t < run_s else "coast"
+            if phase == "run" and blind_since is not None and now - blind_since > args.blind_s:
+                phase = "blind"                   # no wall for too long: stop driving early
+            duty = args.duty if phase == "run" else 0
+            if duty == 0 and duty_off_s is None:
+                duty_off_s = t
+                print(f"{t:6.3f} s duty 0 ({phase})", flush=True)
+            if phase == "blind":
+                run_s = t                         # the coast phase starts now
+            servo = car.steer(steer)
+            car.drive(duty)
+            speed = _model_speed(cfg, speed, duty, now - last)
+            last = now
+            left, right = latest["left"], latest["right"]
+            rows.append({"t_s": round(t, 4), "phase": phase, "duty_pct": duty, "sensor": name,
+                         "status": sample.status.value, "distance_m": sample.distance_m,
+                         "left_m": left.distance_m if left else None, "right_m": right.distance_m if right else None,
+                         "lateral_m": None if lateral is None else round(lateral, 4), "steer": round(steer, 4),
+                         "servo_deg": servo, "model_speed_mps": round(speed, 3)})
+    except KeyboardInterrupt:
+        print("ctrl-c", flush=True)
+    finally:
+        try:
+            if car is not None:
+                car.drive(0)
+                car.steer(0.0)
+                time.sleep(0.2)
+        finally:
+            with (folder / "speed.csv").open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=SPEED_FIELDS)
+                writer.writeheader()
+                writer.writerows(rows)
+            if car is not None:
+                car.close()               # GPIO.cleanup() for a live car
+            if sonar is not None and not args.live:
+                sonar.close()
+    from racing.side_sonar.run import loop_period_message, loop_period_summary
+    lats = [r["lateral_m"] for r in rows if r["lateral_m"] is not None]
+    print(f"duty 0 at {duty_off_s} s; lateral range {min(lats, default=None)} .. {max(lats, default=None)} m",
+          flush=True)
+    print(loop_period_message(loop_period_summary([r["t_s"] for r in rows])), flush=True)
+    print("now measure the start-to-stop distance (rear axle) with a tape", flush=True)
+    return folder
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Side-sonar bench measurements.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -200,7 +330,20 @@ def parse_args(argv=None):
     u.add_argument("--intervals", type=float, nargs="+", default=list(SONAR_INTERVALS_S))
     u.add_argument("--patterns", nargs="+", default=list(SONAR_PATTERNS))
     u.add_argument("--log-dir", default="logs/side_sonar_bench")
+    e = sub.add_parser("speed", help="E2 duty -> speed / duty-0 stopping on a straight (lane keeping only)")
+    e.add_argument("--duty", type=float, required=True)
+    e.add_argument("--run-s", type=float, required=True, help="seconds at the duty before duty 0")
+    e.add_argument("--coast-s", type=float, default=2.5, help="seconds at duty 0 (lane keeping) afterwards")
+    e.add_argument("--offset", type=float, default=0.0, help="lane target (m, + = left)")
+    e.add_argument("--blind-s", type=float, default=0.3, help="duty 0 after this long without a wall")
+    e.add_argument("--ping-interval", type=float, default=0.010)
+    e.add_argument("--start-delay", type=float, default=3.0)
+    e.add_argument("--live", action="store_true", help="drive the motor and servo")
+    e.add_argument("--log-dir", default="logs/side_sonar_bench")
     args = ap.parse_args(argv)
+    if args.cmd == "speed" and (not 10 <= args.duty <= 100 or not 0.2 <= args.run_s <= 3.0
+                                or not 0.5 <= args.coast_s <= 5.0 or args.ping_interval < 0.005):
+        ap.error("duty 10..100, run-s 0.2..3, coast-s 0.5..5, ping-interval >= 0.005")
     if args.cmd == "sonar" and (not 10 <= args.pings <= 2000 or min(args.intervals) < 0.005
                                 or any(set(p) - {"L", "R"} or not p for p in args.patterns)):
         ap.error("pings 10..2000, intervals >= 0.005 s, patterns made of L and R")
@@ -215,6 +358,8 @@ def main(argv=None):
         run_servo(args)
     elif args.cmd == "sonar":
         run_sonar(args)
+    elif args.cmd == "speed":
+        run_speed(args)
 
 
 if __name__ == "__main__":

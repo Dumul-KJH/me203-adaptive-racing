@@ -369,6 +369,22 @@ class SideSonarController:
         curvature = -gain * (lateral - t.straight_offset_m + t.lateral_rate_s * rate)
         return max(-t.straight_curvature_limit, min(t.straight_curvature_limit, curvature)), rate
 
+    def lane_keep_step(self, now_s: float, left: Optional[RangeSample], right: Optional[RangeSample],
+                       speed_mps: float):
+        """Lane keeping only, no corner logic (bench E2 straight runs).
+
+        Returns (Car.steer value, look-ahead lateral or None). Wheels straight without a wall.
+        """
+        self.left.update(left)
+        self.right.update(right)
+        self.speed_est = max(0.0, speed_mps)
+        lateral = self.lateral_estimate(now_s)
+        if lateral is None:
+            self.lateral_history.clear()
+            return 0.0, None
+        curvature, _ = self._lane_curvature(now_s, lateral)
+        return self.map.curvature_to_steer(self.map.clamp_curvature(curvature)), lateral
+
     def _straight_step(self, now_s: float) -> Decision:
         t = self.t
         since = self.last_exit_s

@@ -73,9 +73,9 @@ class SteeringMapTest(unittest.TestCase):
         left = self.m.curvature_to_steer(10.0)
         right = self.m.curvature_to_steer(-10.0)
         self.assertAlmostEqual(left, -1.0)
-        self.assertAlmostEqual(self.m.steer_to_servo(left), 48.4)
+        self.assertAlmostEqual(self.m.steer_to_servo(left), 48.2)
         self.assertAlmostEqual(self.m.steer_to_servo(right), 135.0)
-        self.assertAlmostEqual(right, 41.6 / 45.0)
+        self.assertAlmostEqual(right, 41.8 / 45.0)       # 135 - 93.2
         self.assertAlmostEqual(1 / self.m.steer_to_curvature(left), 0.364, places=6)
         self.assertAlmostEqual(-1 / self.m.steer_to_curvature(right), 0.365, places=6)
 
@@ -141,6 +141,17 @@ class StraightTest(unittest.TestCase):
         c2 = SideSonarController(CFG)
         d2 = Driver(c2).run(4, *straight_ranges(-0.10))
         self.assertGreater(d2.curvature, 0)
+
+    def test_lane_keep_step_only_steers(self):
+        c = SideSonarController(CFG)
+        left, right = straight_ranges(0.06)
+        steer, lateral = c.lane_keep_step(0.0, ok(0.0, left), ok(0.0, right), 1.0)
+        self.assertAlmostEqual(lateral, 0.06, places=9)
+        self.assertGreater(steer, 0)                    # left of centre -> steer right
+        self.assertEqual(c.mode, STRAIGHT)
+        steer, lateral = c.lane_keep_step(0.5, timeout(0.5), timeout(0.5), 1.0)
+        self.assertEqual((steer, lateral), (0.0, None))
+        self.assertEqual(c.mode, STRAIGHT)              # no corner logic
 
     def test_unsettled_car_does_not_get_full_duty(self):
         d = Driver(SideSonarController(CFG)).run(6, *straight_ranges(0.08))
@@ -429,6 +440,21 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(s["median_m"], 0.172)
         self.assertEqual(s["outlier_pct"], 33.3)        # 0.30 is a spike
         self.assertEqual(s["period_ms"], 40.0)
+
+    def test_speed_plan_and_args(self):
+        from racing.side_sonar.bench import parse_args, speed_plan
+        p = speed_plan(CFG, 100, 1.0)
+        v, a, b = CFG.speed.steady_speed(100), CFG.speed.acceleration_mps2, CFG.tuning.brake_decel_mps2
+        t_acc = v / a
+        self.assertAlmostEqual(p["run_m"], round(0.5 * v * t_acc + v * (1.0 - t_acc), 2))
+        self.assertAlmostEqual(p["brake_m"], round(v * v / (2 * b), 2))
+        short = speed_plan(CFG, 100, 0.3)                # still accelerating at duty 0
+        self.assertLess(short["brake_m"], p["brake_m"])
+        args = parse_args(["speed", "--duty", "80", "--run-s", "1.2"])
+        self.assertFalse(args.live)
+        self.assertEqual((args.duty, args.run_s, args.offset), (80, 1.2, 0.0))
+        with self.assertRaises(SystemExit):
+            parse_args(["speed", "--duty", "120", "--run-s", "1"])
 
     def test_sonar_args_validated(self):
         from racing.side_sonar.bench import parse_args
