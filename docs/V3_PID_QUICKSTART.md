@@ -113,7 +113,9 @@ V3 entry 30/50/60 and V2 defaults remain unchanged. The fixed 30/50%
 entry ceiling is replaced by the selected 80% or 100% target with a 150 percentage-point/s
 ramp above the baseline moving duty. Boost requires a fresh real front
 echo, sufficient full stopping budget plus 30 cm approach reserve, and
-coherent balanced paired walls or verified open-side/right-wall geometry.
+fresh paired walls (each 6–30 cm, capture skew <= 100 ms) or verified
+open-side/right-wall geometry. No separate left/right distance-difference
+gate is applied to launch pacing; the existing steering-angle check remains.
 The existing entry contact/fault/zero-command and recent-duty stop gates
 remain; uncertain geometry, front timeout, and near approaches cannot
 authorize full launch. At a corner/approach the target falls to the corner
@@ -129,3 +131,13 @@ with fresh left/front clearance permits bounded right pre-steer, and a
 TIMEOUT can retain the real opening timestamp, not manufacture an opening.
 The original detector owns the actual turn latch; contact/fault/stop gates
 remain unchanged. This is a log-driven hypothesis, not a physical validation.
+
+### Approach continuity (field log 20261208_002958)
+A genuine lead cue latches a temporary approach speed state. If the cue
+drops before an observed turn, cap at min(corner target, 45%) rather than
+reaccelerating. Preserve mild directional steering only with current outer
+closure evidence and no close inner return; normal near/stop gates retain
+priority. Release on an observed turn or after 0.70 s and three distinct
+stable paired returns with clear front. Unresolved cues stop at 1.20 s.
+`approach_hold` and `approach_hold_dir` report the state. These timings are
+provisional and require lower-speed physical verification.

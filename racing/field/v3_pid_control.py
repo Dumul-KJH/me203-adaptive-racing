@@ -20,6 +20,9 @@ WALL_UNCERTAIN_CAP_PCT=80.
 SIDE_AVOID_CAP_PCT=70.
 APPROACH_CAP_PCT=80.
 C5_CAP_PCT=45.
+APPROACH_HOLD_S=.70
+APPROACH_MAX_UNCERTAIN_S=1.20
+APPROACH_LOST_CAP_PCT=45.
 
 
 def race_front_terminal_m(pace,duty,*,straight=False):
@@ -111,8 +114,7 @@ class V3EntryPace(EntryPace):
         if not (f.fresh(now,.12) and f.distance_m<=1. and abs(guarded.steering_rad)<=.12):
             self.reason='front_or_steering_unverified';return guarded
         paired=(all(s.fresh(now,.12) and .06<=s.distance_m<=.30 for s in (l,r))
-                and abs(l.captured_at_s-r.captured_at_s)<=.10
-                and abs(l.distance_m-r.distance_m+.0071)<=.02)
+                and abs(l.captured_at_s-r.captured_at_s)<=.10)
         # In the open section require a real right wall; left opening alone
         # is never evidence of front clearance or a reason to accelerate.
         open_right=(not narrow and r.fresh(now,.12) and .105<=r.distance_m<=.30
@@ -143,7 +145,7 @@ class CoursePID:
         self.entry=HybridControl(self.field,self.shadow,pace,self.limit,segment_only=True)
         self.detector=self.field.normal.inner
         self.guard=PIDFrontSafety(Nominal(p),replace(sp,side_contact_m=SIDE_TERMINAL_M),pace)
-        self.pid=Feedback();self.last=None;self.stamps={};self.history=[];self.corner=0;self.turn=0;self.turn_start=None;self.open_seen=False;self.last_front=None;self.front_slope=0.;self.side_samples={};self.side_slopes={};self.c5_pair_at=None;self.c5_open_at=None;self.debug={}
+        self.pid=Feedback();self.last=None;self.stamps={};self.history=[];self.corner=0;self.turn=0;self.turn_start=None;self.open_seen=False;self.last_front=None;self.front_slope=0.;self.side_samples={};self.side_slopes={};self.c5_pair_at=None;self.c5_open_at=None;self.approach_dir=0;self.approach_at=None;self.approach_pairs=[];self.debug={}
 
     def _front_cap(self,f,now,target):
         # A fresh TIMEOUT does not by itself impose a 30% ceiling. Use the
@@ -250,6 +252,31 @@ class CoursePID:
             if (opening and not near and lead in (0,-1) and l.fresh(now,.18)
                     and .09<=l.distance_m<=.30 and f.fresh(now,.18) and f.distance_m>.45):
                 lead=-1;preview=True;c5_preview=True
+        # A real pre-turn cue changes the speed state immediately. A missed
+        # return must not authorize acceleration back to straight speed.
+        # Only hold directional steering with current supporting side evidence;
+        # near-wall avoidance and a real detector turn always take precedence.
+        approach_hold=False
+        if active:
+            self.approach_dir=0;self.approach_at=None;self.approach_pairs=[]
+        elif lead:
+            self.approach_dir=lead;self.approach_at=now;self.approach_pairs=[]
+        elif self.approach_dir:
+            age=now-self.approach_at
+            balanced_pair=(paired and f.fresh(now,.12) and f.distance_m>.70
+                           and abs(l.distance_m-r.distance_m-c.left_ref_m+c.right_ref_m)<=.035
+                           and all(abs(self.side_slopes.get(n,0.))<=.35 for n in ('left','right')))
+            if balanced_pair:
+                stamps=(l.captured_at_s,r.captured_at_s)
+                if not self.approach_pairs or all(a>b for a,b in zip(stamps,self.approach_pairs[-1][1])):
+                    self.approach_pairs.append((now,stamps))
+                self.approach_pairs=[v for v in self.approach_pairs if now-v[0]<=.40]
+            else:self.approach_pairs=[]
+            if age>=APPROACH_HOLD_S and len(self.approach_pairs)>=3:
+                self.approach_dir=0;self.approach_at=None;self.approach_pairs=[]
+            elif age>=APPROACH_MAX_UNCERTAIN_S:
+                raise SupervisorStop('V3_APPROACH_UNRESOLVED')
+            else:approach_hold=True
         phase='STRAIGHT';angle=base.steering_rad;target=float(self.pace.straight_pct);ff=feedback=0.;error=None
         if base.motor_pwm<=0:
             phase='DETECTOR_STOP';target=0.;self.pid.reset()
@@ -287,6 +314,23 @@ class CoursePID:
             angle=feedback
         else:
             phase='WALL_UNCERTAIN';target=min(float(self.pace.straight_pct),WALL_UNCERTAIN_CAP_PCT);self.pid.reset()
+        if approach_hold and target>0 and not near:
+            phase='APPROACH_HOLD';target=min(target,float(self.pace.corner_pct),APPROACH_LOST_CAP_PCT)
+            direction=self.approach_dir
+            inner,outer=(l,r) if direction==1 else (r,l)
+            outer_name='right' if direction==1 else 'left'
+            # Do not blindly hold steering into an inner wall. If genuine
+            # outer closure supports the cue, preserve mild toward-turn FF;
+            # otherwise allow pair feedback or neutral steering, never a
+            # stale one-wall counter-turn at straight speed.
+            if (outer.fresh(now,.18) and .06<=outer.distance_m<=.16
+                    and self.side_slopes.get(outer_name,0.)<-.15
+                    and not (inner.fresh(now,.18) and inner.distance_m<.12)):
+                angle=direction*max(direction*angle,.35*self.limit)
+            elif not paired:
+                angle=0.
+            elif not (inner.fresh(now,.18) and inner.distance_m<.12):
+                angle=direction*max(0.,direction*angle)
         if c5_preview or active==-1:target=min(target,C5_CAP_PCT)
         if all(a.fresh(now,.18) and a.distance_m<SIDE_AVOID_M for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
         if l.fresh(now,.18) and l.distance_m<SIDE_AVOID_M:target=min(target,SIDE_AVOID_CAP_PCT);angle=min(angle,-.7*self.limit)
@@ -308,5 +352,5 @@ class CoursePID:
         # Approach, turn, exit, near-wall and uncertain phases keep 15 cm.
         self.guard.straight_phase=(phase=='STRAIGHT' and paired and not near and not active and not lead)
         cmd=self.guard.apply(ControlCommand(duty/100.,angle),z,now,recent)
-        self.debug=dict(state=phase,corner_hint=self.corner+1,expected_direction=DIRECTIONS[self.corner],observed_direction=active,detector_mode=d.mode,lead=lead,preview=preview,c5_preview=c5_preview,ff_rad=ff,pid_rad=feedback,error_m=error,target_pwm=target,front_cap_pct=allowed,front_limiter_reason=('detector_stop' if target<=0 else self.front_limiter_reason),side_closing_limited=side_closing,accel_limited=duty<allowed,straight_terminal=self.guard.straight_phase,applied_request_pct=duty,front_bound_m=self.guard.debug.front_bound_m,stop_threshold_m=self.guard.sp.front_stop_m,safety_reason=self.guard.debug.stop_reason)
+        self.debug=dict(state=phase,corner_hint=self.corner+1,expected_direction=DIRECTIONS[self.corner],observed_direction=active,detector_mode=d.mode,lead=lead,preview=preview,c5_preview=c5_preview,approach_hold=approach_hold,approach_hold_dir=self.approach_dir,ff_rad=ff,pid_rad=feedback,error_m=error,target_pwm=target,front_cap_pct=allowed,front_limiter_reason=('detector_stop' if target<=0 else self.front_limiter_reason),side_closing_limited=side_closing,accel_limited=duty<allowed,straight_terminal=self.guard.straight_phase,applied_request_pct=duty,front_bound_m=self.guard.debug.front_bound_m,stop_threshold_m=self.guard.sp.front_stop_m,safety_reason=self.guard.debug.stop_reason)
         return cmd

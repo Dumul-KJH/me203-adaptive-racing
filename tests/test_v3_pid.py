@@ -177,6 +177,39 @@ class PIDTests(unittest.TestCase):
         self.assertEqual(e.stop_reason,'entry_high_speed_clearance')
         e=V3EntryPace(self.pace)
         self.assertLessEqual(e.command(ControlCommand(.3,0.),z(1,f=None),1,30,False,narrow=True).motor_pwm,.30)
+    def test_launch_no_pair_distance_difference_gate(self):
+        pace=replace(self.pace,straight_pct=80,corner_pct=60)
+        for l,r in ((.094,.074),(.12,.07),(.07,.13)):
+            e=V3EntryPace(pace,80);duty=30.
+            for i in range(6):
+                now=1.+i*.1
+                cmd=e.command(ControlCommand(.30,0.),z(now,l=l,r=r,f=.95),now,duty,False,narrow=True)
+                duty=cmd.motor_pwm*100
+            self.assertAlmostEqual(duty,80.)
+        e=V3EntryPace(pace,80)
+        self.assertEqual(e.command(ControlCommand(.3,0.),z(1,l=.059,r=.12),1,30,False,narrow=True).motor_pwm,.30)
+        e=V3EntryPace(pace,80)
+        self.assertEqual(e.command(ControlCommand(.3,.13),z(1,l=.094,r=.074),1,30,False,narrow=True).motor_pwm,.30)
+    def test_approach_dropout_never_reaccelerates(self):
+        c=self.controller();c.approach_dir=1;c.approach_at=1.
+        cmd=c.step(z(1.1,l=.33,r=.19,f=.92),1.1,60,0.)
+        self.assertTrue(c.debug['approach_hold'])
+        self.assertEqual(c.debug['state'],'APPROACH_HOLD')
+        self.assertLessEqual(cmd.motor_pwm,.45)
+        self.assertGreaterEqual(cmd.steering_rad,0.)
+        self.assertFalse(c.guard.straight_phase)
+    def test_approach_hold_release_with_distinct_stable_pairs(self):
+        c=self.controller();c.approach_dir=1;c.approach_at=1.
+        for i in range(8):
+            now=1.1+i*.1
+            cmd=c.step(z(now),now,45,0.)
+            if now<1.7:self.assertTrue(c.debug['approach_hold'])
+        self.assertFalse(c.debug['approach_hold'])
+        self.assertEqual(c.debug['state'],'STRAIGHT')
+    def test_approach_hold_unresolved_stops(self):
+        c=self.controller();c.approach_dir=1;c.approach_at=1.
+        with self.assertRaisesRegex(SupervisorStop,'V3_APPROACH_UNRESOLVED'):
+            c.step(z(2.3,l=.33,r=.19,f=.92),2.3,45,0.)
     def test_entry100_integration_before_opening(self):
         c=CoursePID(self.p,self.sp,self.pace,100);duty=wheel=0.
         for i in range(15):
