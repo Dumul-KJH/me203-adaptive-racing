@@ -107,6 +107,10 @@ class SimParams:
     control_period_s: float = 1 / 30
     physics_dt_s: float = 0.01
     seed: int = 0
+    side_sensor_yaw_rad: float = math.pi / 2
+    initial_lateral_m: float = 0.0
+    initial_yaw_rad: float = 0.0
+    min_moving_pwm: float = 0.0
 
 
 def params_for_sim(sim: SimParams, base: Optional[FusionParams] = None) -> FusionParams:
@@ -325,9 +329,9 @@ class Simulator:
     # ---- Sensors -------------------------------------------------------
     def _ultrasonic(self, x, y, yaw, idx, which: int, now: float) -> RangeSample:
         s = self.sim
-        sx, sy, sa = [(s.side_sensor_x_m, s.side_sensor_offset_m, math.pi / 2),
+        sx, sy, sa = [(s.side_sensor_x_m, s.side_sensor_offset_m, s.side_sensor_yaw_rad),
                       (s.front_sensor_x_m, 0.0, 0.0),
-                      (s.side_sensor_x_m, -s.side_sensor_offset_m, -math.pi / 2)][which]
+                      (s.side_sensor_x_m, -s.side_sensor_offset_m, -s.side_sensor_yaw_rad)][which]
         c, si = math.cos(yaw), math.sin(yaw)
         ox, oy = x + sx * c - sy * si, y + sx * si + sy * c
         best = None
@@ -436,6 +440,9 @@ class Simulator:
     def run(self, laps: int = 3, max_time_s: float = 120.0, stop_on_collision: bool = True) -> SimResult:
         s, tr = self.sim, self.track
         x, y, yaw = tr.xs[0], tr.ys[0], tr.hs[0]
+        x -= math.sin(yaw) * s.initial_lateral_m
+        y += math.cos(yaw) * s.initial_lateral_m
+        yaw += s.initial_yaw_rad
         v = delta = 0.0
         idx = 0
         progress = 0
@@ -448,7 +455,10 @@ class Simulator:
         track_state = never
         command_pwm = command_steer = 0.0
         collisions, in_collision = 0, False
-        min_clear = float("inf")
+        min_clear = (self._clearance(x, y, yaw, idx)
+                     if s.initial_lateral_m or s.initial_yaw_rad else float("inf"))
+        if min_clear < 0 and stop_on_collision:
+            return SimResult(False, 0, [], 0.0, 1, min_clear, "collision")
         lap_times: List[float] = []
         last_lap_t = 0.0
         still_since = None
@@ -474,7 +484,8 @@ class Simulator:
                 next_control += s.control_period_s
 
             dt = s.physics_dt_s
-            target_v = s.max_speed_mps * command_pwm if command_pwm >= s.motor_deadband else 0.0
+            applied_pwm = max(command_pwm, s.min_moving_pwm) if command_pwm > 0 else 0.0
+            target_v = s.max_speed_mps * applied_pwm if applied_pwm >= s.motor_deadband else 0.0
             v += (target_v - v) * min(1.0, dt / s.speed_tau_s)
             target_delta = max(-s.max_steering_rad, min(s.max_steering_rad, command_steer))
             step = s.steering_rate_rad_s * dt
