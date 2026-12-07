@@ -688,9 +688,22 @@ class EntryRacelineShadow:
             self.guard.history=list(self.entry_pace.history)
             self.guard.last_front=self.entry_pace.last_front
             return ShadowStep("TRACKING","moving_registration_candidate",base,base)
-        # After the hybrid handoff the independent sonar supervisor owns
-        # actuation. Do not run expensive map-only motion-recovery searches
-        # to justify an advisory command when localization is uncertain.
+        # After hybrid handoff, skip expensive map-only motion recovery.
+        # Still run the cheap raw-sensor gate each tick, with its original
+        # timestamp, fault and recent-duty history. Only advisory-specific
+        # soft vetoes are cleared; physical hard vetoes remain terminal.
+        def advisory_result(cmd,usable):
+            guarded,reason=self.guard.check(sensors,now,cmd,usable,previous_duty,pause_uncertain=True)
+            soft=(reason in ('localization_pause','front_unknown','high_speed_front_unknown',
+                            'side_unknown','near_side_left','near_side_right'))
+            if soft:
+                self.guard.latched=''
+                return ShadowStep('TRACKING','advisory_'+reason,cmd,STOP_REQUEST)
+            if guarded.motor_pwm<=0 and not usable and not self.guard.latched:
+                return ShadowStep('TRACKING','advisory_unavailable',cmd,STOP_REQUEST)
+            if self.guard.latched:
+                return stopped(reason)
+            return ShadowStep('TRACKING','map_advisory' if reason=='shadow_guard_pass' else reason,cmd,guarded)
         if self.advisory_only:
             raw_front=sensors.front
             self.localization_debug['advisory_only']=True
@@ -698,7 +711,7 @@ class EntryRacelineShadow:
                 planned=posterior_speed_cap(self.model,self.reference,self.filter,self.plan,v1)
                 self.localization_debug['map_speed_cap_pct']=float(max(25.,min(self.straight_cap,duty_for_speed(planned))))
             if not localized or not (raw_front.fresh(now,.18) and raw_front.distance_m<=1.):
-                return ShadowStep('TRACKING','advisory_unavailable',STOP_REQUEST,STOP_REQUEST)
+                return advisory_result(STOP_REQUEST,False)
         angle,v=self.reference.command(xy,yaw,mean[0],v1,self.plan)
         degraded=False
         field_degraded=False
@@ -789,14 +802,7 @@ class EntryRacelineShadow:
                     return False,'map_or_side_mismatch'
                 return self.field_map_guard.check(self.filter,angle,previous_wheel,recent,v1,side_count)
         if self.advisory_only:
-            # Only a bounded suggestion, never actuator permission. The
-            # hybrid's independent live sonar supervisor runs on every tick.
-            # Avoid proposing map steering in near-wall or missing-side cases.
-            side_ok=any(q.fresh(now,.18) and .09<=q.distance_m<=.30 for q in (sensors.left,sensors.right))
-            near=any(q.fresh(now,.18) and q.distance_m<.09 for q in (sensors.left,sensors.right))
-            if near or not side_ok:
-                return ShadowStep('TRACKING','advisory_side_unavailable',STOP_REQUEST,STOP_REQUEST)
-            return ShadowStep('TRACKING','map_advisory',cmd,cmd)
+            return advisory_result(cmd,localized)
         if self.field_pace is not None and not localized:
             cmd=STOP_REQUEST
         guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery,field_bridge,
