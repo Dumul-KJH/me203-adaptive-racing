@@ -166,9 +166,7 @@ class Tuning:
     approach_margin_m: float = 0.35
     approach_margin_fraction: float = 0.25
     # Duty 0 right after a corner is detected, to shed straight-line speed. The
-    # duration is (estimated speed - corner speed) / brake_decel_mps2, capped.
-    # 30 % coast was measured at 3.7 mm (2026-12-07); high-speed braking is not measured.
-    brake_decel_mps2: float = 3.0
+    # duration is SpeedModel.coast_time(estimated speed, corner speed), capped.
     entry_brake_max_s: float = 0.35
 
     # ---- safety (kept minimal on purpose: stopping costs more time than it saves) ----
@@ -180,20 +178,41 @@ class Tuning:
 
 @dataclass(frozen=True)
 class SpeedModel:
-    """Duty -> steady speed, used only to time the entry braking.
+    """Duty -> speed, used to time the entry braking and to gate TIMEOUT openings.
 
-    30 % = 0.317 m/s is a measured setting; 100 % = 1.45 m/s is a code estimate
-    (docs/D1_TRIAL.md). Acceleration is assumed. Re-fit after PWM-speed tests.
+    E2 (2026-12-08, 12 V supply cable, straight runs with lane keeping, 240 fps video,
+    rear axle over 50 cm floor marks): steady speed 0.795 m/s at 60 %, 1.03 at 80 %,
+    1.27 at 100 % (linear). From standstill the speed approaches the steady value
+    with a time constant of about 0.24 s. At duty 0 it decays with about 0.15 s
+    (coast distance ~ speed x 0.15 s, ~19 cm from 1.27 m/s). Stop positions were read
+    from oblique photos (+/- 5 cm). Below 60 % the line is an extrapolation.
     """
-    duty_a: float = 30.0
-    speed_a_mps: float = 0.317
+    duty_a: float = 60.0
+    speed_a_mps: float = 0.795
     duty_b: float = 100.0
-    speed_b_mps: float = 1.45
-    acceleration_mps2: float = 2.0
+    speed_b_mps: float = 1.27
+    accel_tau_s: float = 0.24
+    coast_tau_s: float = 0.15             # duty 0, and assumed for any lower duty
+    stop_mps: float = 0.02                # at duty 0 the car is treated as stopped below this
 
     def steady_speed(self, duty_pct: float) -> float:
+        if duty_pct <= 0:
+            return 0.0
         slope = (self.speed_b_mps - self.speed_a_mps) / (self.duty_b - self.duty_a)
         return max(0.0, self.speed_a_mps + slope * (duty_pct - self.duty_a))
+
+    def step(self, speed: float, duty_pct: float, dt: float) -> float:
+        """First-order speed response over dt toward the steady speed of duty_pct."""
+        target = self.steady_speed(duty_pct)
+        tau = self.accel_tau_s if target > speed else self.coast_tau_s
+        speed += (target - speed) * (1.0 - math.exp(-max(0.0, dt) / tau))
+        return 0.0 if target == 0.0 and speed < self.stop_mps else speed
+
+    def coast_time(self, from_mps: float, to_mps: float) -> float:
+        """Time at duty 0 to slow from from_mps to to_mps."""
+        if from_mps <= to_mps or to_mps <= 0:
+            return 0.0
+        return self.coast_tau_s * math.log(from_mps / to_mps)
 
 
 @dataclass(frozen=True)

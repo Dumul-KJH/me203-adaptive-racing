@@ -27,15 +27,14 @@ from racing.side_sonar.track import CourseGeometry
 # (corner_radius_m, s_radius_m, width_m): nominal and 12/04 sketch radii x widths.
 GEOMETRIES = tuple((r, rs, w) for r in (0.345, 0.38) for rs in (0.345, 0.39) for w in (0.42, 0.45, 0.48))
 
-_SPEED_PER_PCT = SimOptions().speed_per_pct
-
 # Named SimOptions changes. "base" is the default model (E3 servo, E1 10 ms sonar).
 STRESS = {
     "base": {},
-    "fast20": {"speed_per_pct": _SPEED_PER_PCT * 1.2},     # real speed 20 % above the model
-    "slow20": {"speed_per_pct": _SPEED_PER_PCT * 0.8},
-    "dec1.5": {"deceleration_mps2": 1.5},                   # weak duty-0 braking
-    "dec6": {"deceleration_mps2": 6.0},
+    "fast20": {"speed_scale": 1.2},                         # real speed 20 % above the E2 model
+    "slow20": {"speed_scale": 0.8},
+    "coast2x": {"coast_tau_s": 0.30},                       # duty-0 slowing half as strong
+    "coast0.5x": {"coast_tau_s": 0.075},
+    "accel2x": {"accel_tau_s": 0.48},                       # slower take-off
     "to10": {"timeout_probability": 0.10},                  # 10 % dropped echoes
     "spike2": {"spike_probability": 0.02},
     "noise1cm": {"noise_std_m": 0.01},

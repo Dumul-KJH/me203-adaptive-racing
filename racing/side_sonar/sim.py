@@ -2,8 +2,9 @@
 
 Models (all assumptions, none measured unless stated):
     * Vehicle: racing.simulation.vehicle kinematic bicycle with body-footprint collision.
-    * Speed: linear duty -> speed through 30 % = 0.317 m/s (measured setting) and
-      100 % = 1.45 m/s (code estimate in docs/D1_TRIAL.md), first-order acceleration.
+    * Speed: the E2 measurements (2026-12-08) in SpeedModel: linear duty -> speed,
+      first-order rise (0.24 s) and duty-0 decay (0.15 s). speed_scale and the time
+      constants below are the simulated "real car"; the controller keeps its own model.
     * Steering: wheel angle from SteeringMap, servo rate limit and first-order lag.
     * Sonar: sensors pinged one at a time (left, right, ...). Each reading is the
       nearest wall within a cone (several rays); grazing rays return no echo; Gaussian
@@ -50,10 +51,9 @@ class SimOptions:
     # pure 400 deg/s rate limit. The lag stands in for the ~10 ms mean software-PWM delay.
     steer_lag_s: float = 0.015
     servo_rate_deg_s: float = 400.0
-    speed_per_pct: float = (1.45 - 0.317) / 70.0
-    deadzone_pct: float = 30.0 - 0.317 / ((1.45 - 0.317) / 70.0)
-    acceleration_mps2: float = 2.0
-    deceleration_mps2: float = 3.0      # duty-0 braking; only the 30 % coast was measured
+    speed_scale: float = 1.0            # real steady speed / E2 SpeedModel
+    accel_tau_s: float = 0.24           # E2 2026-12-08
+    coast_tau_s: float = 0.15           # E2 2026-12-08, duty 0 (also used for lower duties)
     lateral_grip_mps2: float = 4.0      # understeer above this lateral acceleration
     start_s_m: float = 0.10             # along the centreline from the start of 'top'
     start_lateral_m: float = 0.0
@@ -80,6 +80,9 @@ class SimResult:
         return d
 
 
+SIM_MAX_SPEED_MPS = 3.0      # command = speed / this (ControlCommand takes 0..1)
+
+
 def vehicle_config(cfg: SideSonarConfig, opts: SimOptions, smap: SteeringMap):
     v = cfg.vehicle
     return {
@@ -88,11 +91,12 @@ def vehicle_config(cfg: SideSonarConfig, opts: SimOptions, smap: SteeringMap):
         "width_m": v.width_m,
         "wheelbase_m": v.wheelbase_m,
         "max_steering_rad": max(smap.left_wheel_max, smap.right_wheel_max),
-        "pwm_deadzone": opts.deadzone_pct / 100.0,
-        "speed_per_pwm_mps": opts.speed_per_pct * 100.0,
-        "max_speed_mps": 3.0,
-        "acceleration_mps2": opts.acceleration_mps2,
-        "deceleration_mps2": opts.deceleration_mps2,
+        # The speed response is computed in simulate(); the vehicle just follows it.
+        "pwm_deadzone": 0.0,
+        "speed_per_pwm_mps": SIM_MAX_SPEED_MPS,
+        "max_speed_mps": SIM_MAX_SPEED_MPS,
+        "acceleration_mps2": 1e6,
+        "deceleration_mps2": 1e6,
         "max_substep_m": 0.01,
         "max_substep_yaw_rad": 0.05,
     }
@@ -154,6 +158,9 @@ def simulate(cfg: SideSonarConfig = SideSonarConfig(), geometry: CourseGeometry 
     local_walls = LocalWalls(track.walls)
     smap = SteeringMap(cfg.servo, cfg.vehicle.wheelbase_m)
     vcfg = vehicle_config(cfg, opts, smap)
+    real_speed = replace(cfg.speed, speed_a_mps=cfg.speed.speed_a_mps * opts.speed_scale,
+                         speed_b_mps=cfg.speed.speed_b_mps * opts.speed_scale,
+                         accel_tau_s=opts.accel_tau_s, coast_tau_s=opts.coast_tau_s)
     rng = random.Random(opts.seed)
     controller = SideSonarController(cfg, start_corner=opts.start_corner,
                                      finish_after_corners=len(cfg.course.order) * opts.laps,
@@ -215,7 +222,9 @@ def simulate(cfg: SideSonarConfig = SideSonarConfig(), geometry: CourseGeometry 
         else:
             applied = wheel
         body_walls = local_walls.near(car.x, car.y, 0.5 + car.speed * dt)
-        hit, clearance, _ = car.advance(ControlCommand(decision.duty_pct / 100.0, applied), dt, vcfg, body_walls)
+        speed = real_speed.step(car.speed, decision.duty_pct, dt)
+        command = ControlCommand(min(1.0, speed / SIM_MAX_SPEED_MPS), applied)
+        hit, clearance, _ = car.advance(command, dt, vcfg, body_walls)
         min_clear = min(min_clear, clearance)
         here = track.project((car.x, car.y))[0] / scale
         label = next((name for a, b, name in spans if a <= here < b), spans[-1][2])

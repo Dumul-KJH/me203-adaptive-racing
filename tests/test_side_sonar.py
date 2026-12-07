@@ -86,6 +86,21 @@ class SteeringMapTest(unittest.TestCase):
             self.assertEqual(math.copysign(1, u), -math.copysign(1, k))   # left = negative steer
 
 
+class SpeedModelTest(unittest.TestCase):
+    def test_e2_speeds_and_time_constants(self):
+        m = CFG.speed
+        self.assertAlmostEqual(m.steady_speed(60), 0.795)
+        self.assertAlmostEqual(m.steady_speed(80), 1.0325)     # E2: 1.03
+        self.assertAlmostEqual(m.steady_speed(100), 1.27)
+        self.assertEqual(m.steady_speed(0), 0.0)
+        v = m.step(0.0, 100, m.accel_tau_s)
+        self.assertAlmostEqual(v, 1.27 * (1 - math.exp(-1)))
+        self.assertAlmostEqual(m.step(1.0, 0, m.coast_tau_s), math.exp(-1))
+        self.assertEqual(m.step(0.03, 0, 0.1), 0.0)            # creeping to a stop
+        self.assertAlmostEqual(m.coast_time(1.27, 1.27 / math.e), m.coast_tau_s)
+        self.assertEqual(m.coast_time(0.8, 1.0), 0.0)
+
+
 class SideTrackerTest(unittest.TestCase):
     def tracker(self, values, period=0.02):
         tr = SideTracker()
@@ -444,10 +459,9 @@ class BenchTest(unittest.TestCase):
     def test_speed_plan_and_args(self):
         from racing.side_sonar.bench import parse_args, speed_plan
         p = speed_plan(CFG, 100, 1.0)
-        v, a, b = CFG.speed.steady_speed(100), CFG.speed.acceleration_mps2, CFG.tuning.brake_decel_mps2
-        t_acc = v / a
-        self.assertAlmostEqual(p["run_m"], round(0.5 * v * t_acc + v * (1.0 - t_acc), 2))
-        self.assertAlmostEqual(p["brake_m"], round(v * v / (2 * b), 2))
+        v, tau = CFG.speed.steady_speed(100), CFG.speed.accel_tau_s
+        self.assertAlmostEqual(p["run_m"], round(v * (1.0 - tau * (1 - math.exp(-1.0 / tau))), 2))
+        self.assertAlmostEqual(p["brake_m"], round(v * (1 - math.exp(-1.0 / tau)) * CFG.speed.coast_tau_s, 2))
         short = speed_plan(CFG, 100, 0.3)                # still accelerating at duty 0
         self.assertLess(short["brake_m"], p["brake_m"])
         args = parse_args(["speed", "--duty", "80", "--run-s", "1.2"])

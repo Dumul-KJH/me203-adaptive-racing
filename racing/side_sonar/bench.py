@@ -20,6 +20,7 @@ Everything is written to logs/side_sonar_bench/<time>/ (git-ignored).
 import argparse
 import csv
 import json
+import math
 import statistics
 import time
 from collections import defaultdict
@@ -197,20 +198,13 @@ SPEED_FIELDS = ("t_s", "phase", "duty_pct", "sensor", "status", "distance_m", "l
 
 def speed_plan(cfg: SideSonarConfig, duty: float, run_s: float) -> dict:
     """Rough distances from the CURRENT speed model (not measured) so the run fits the straight."""
-    v = cfg.speed.steady_speed(duty)
-    a, b = cfg.speed.acceleration_mps2, cfg.tuning.brake_decel_mps2
-    t_acc = min(run_s, v / a)
-    v_end = a * t_acc
-    run_m = 0.5 * a * t_acc ** 2 + v_end * (run_s - t_acc)
-    brake_m = v_end ** 2 / (2 * b)
+    v, tau = cfg.speed.steady_speed(duty), cfg.speed.accel_tau_s
+    decay = math.exp(-run_s / tau)
+    v_end = v * (1 - decay)
+    run_m = v * (run_s - tau * (1 - decay))
+    brake_m = v_end * cfg.speed.coast_tau_s
     return {"model_speed_mps": round(v, 3), "run_m": round(run_m, 2), "brake_m": round(brake_m, 2),
             "total_m": round(run_m + brake_m, 2)}
-
-
-def _model_speed(cfg: SideSonarConfig, speed: float, duty: float, dt: float) -> float:
-    target = cfg.speed.steady_speed(duty) if duty > 0 else 0.0
-    rate = cfg.speed.acceleration_mps2 if target > speed else cfg.tuning.brake_decel_mps2
-    return speed + max(-rate * dt, min(rate * dt, target - speed))
 
 
 def run_speed(args) -> Path:
@@ -281,7 +275,7 @@ def run_speed(args) -> Path:
                 run_s = t                         # the coast phase starts now
             servo = car.steer(steer)
             car.drive(duty)
-            speed = _model_speed(cfg, speed, duty, now - last)
+            speed = cfg.speed.step(speed, duty, now - last)
             last = now
             left, right = latest["left"], latest["right"]
             rows.append({"t_s": round(t, 4), "phase": phase, "duty_pct": duty, "sensor": name,

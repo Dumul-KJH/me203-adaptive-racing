@@ -311,9 +311,7 @@ class SideSonarController:
         """Open-loop speed estimate from the commanded duty (used for braking time only)."""
         if self.last_step_s is not None:
             dt = max(0.0, now_s - self.last_step_s)
-            target = self.cfg.speed.steady_speed(self.last_duty) if self.last_duty > 0 else 0.0
-            rate = self.cfg.speed.acceleration_mps2 if target > self.speed_est else self.t.brake_decel_mps2
-            self.speed_est += max(-rate * dt, min(rate * dt, target - self.speed_est))
+            self.speed_est = self.cfg.speed.step(self.speed_est, self.last_duty, dt)
             if self.mode == STRAIGHT:
                 self.straight_distance += self.speed_est * dt
         self.last_step_s = now_s
@@ -415,8 +413,8 @@ class SideSonarController:
                 if opened[direction] and not opened[-direction] and self._fresh_wall(other, now_s) is not None:
                     event = self._enter_corner(now_s, direction)
                     self.entered_from_straight = True
-                    excess = self.speed_est - self.cfg.speed.steady_speed(self._corner_duty())
-                    self.brake_s = max(0.0, min(t.entry_brake_max_s, excess / t.brake_decel_mps2))
+                    corner_speed = self.cfg.speed.steady_speed(self._corner_duty())
+                    self.brake_s = min(t.entry_brake_max_s, self.cfg.speed.coast_time(self.speed_est, corner_speed))
                     self.open_since_s = None
                     return self._corner_step(now_s, event)
             if opened[1] or opened[-1]:
