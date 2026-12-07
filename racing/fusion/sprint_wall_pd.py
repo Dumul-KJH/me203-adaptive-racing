@@ -50,7 +50,7 @@ class SprintWallPD(FusionController):
 
     def step(self, sensors, track, now_s):
         if self.terminal:
-            return self._stop(self.debug, "LAUNCH_ABORT")
+            return self._stop(self.debug, self.debug.mode)
         if self.launched:
             return super().step(sensors, TrackState(now_s), now_s)
 
@@ -67,10 +67,16 @@ class SprintWallPD(FusionController):
         near_side = any(self._range_ok(sample, now_s)
                         and sample.distance_m <= self.p.corner.side_near_m
                         for sample in (sensors.left, sensors.right))
-        if (not front_ok or front.distance_m <= self.p.speed.front_stop_m
-                or near_side):
+        if near_side or (front_ok and front.distance_m <= self.p.speed.front_stop_m):
             self.terminal = True
-            return self._stop(StepDebug(), "LAUNCH_ABORT")
+            reason = "SIDE_NEAR" if near_side else "FRONT_NEAR"
+            return self._stop(StepDebug(), f"LAUNCH_ABORT_{reason}")
+
+        if not front_ok:
+            # End the boost on lost front evidence. Skip this tick and let
+            # the normal wall controller handle the subsequent samples.
+            self.launched = True
+            return self._stop(StepDebug(), "LAUNCH_TO_PID_FRONT_LOST")
 
         if now_s - self.launch_at < LAUNCH_S:
             self.debug = StepDebug(mode="LAUNCH", target_pwm=LAUNCH_PWM)
