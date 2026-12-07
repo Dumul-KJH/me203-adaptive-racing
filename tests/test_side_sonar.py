@@ -67,15 +67,15 @@ class SteeringMapTest(unittest.TestCase):
 
     def test_centre_is_93_4(self):
         self.assertEqual(self.m.curvature_to_steer(0.0), 0.0)
-        self.assertAlmostEqual(self.m.steer_to_servo(0.0), 93.2)
+        self.assertAlmostEqual(self.m.steer_to_servo(0.0), 91.0)
 
     def test_full_lock_matches_measured_radii(self):
         left = self.m.curvature_to_steer(10.0)
         right = self.m.curvature_to_steer(-10.0)
         self.assertAlmostEqual(left, -1.0)
-        self.assertAlmostEqual(self.m.steer_to_servo(left), 48.2)
+        self.assertAlmostEqual(self.m.steer_to_servo(left), 46.0)
         self.assertAlmostEqual(self.m.steer_to_servo(right), 135.0)
-        self.assertAlmostEqual(right, 41.8 / 45.0)       # 135 - 93.2
+        self.assertAlmostEqual(right, 44.0 / 45.0)       # 135 - 91
         self.assertAlmostEqual(1 / self.m.steer_to_curvature(left), 0.364, places=6)
         self.assertAlmostEqual(-1 / self.m.steer_to_curvature(right), 0.365, places=6)
 
@@ -110,7 +110,7 @@ class PartialLockTest(unittest.TestCase):
         self.assertAlmostEqual(m.curvature_to_steer(1 / 0.80), u, places=9)
         for k in (-2.0, 0.5, 1.0, 2.0, 2.7):
             self.assertAlmostEqual(m.steer_to_curvature(m.curvature_to_steer(k)), k, places=9)
-        self.assertAlmostEqual(m.steer_to_servo(m.curvature_to_steer(10.0)), 48.2)   # full lock unchanged
+        self.assertAlmostEqual(m.steer_to_servo(m.curvature_to_steer(10.0)), 46.0)   # full lock unchanged
 
     def test_bad_partial_points_rejected(self):
         with self.assertRaises(ValueError):
@@ -460,7 +460,7 @@ class RunnerTest(unittest.TestCase):
         cfg = build_config(parse_args(["--corner-duty", "45", "--s-duty", "28", "--straight-duty", "80"]))
         self.assertEqual(cfg.tuning.corner_duty_by_corner, (45, 45, 45, 28, 28, 45))
         self.assertEqual(cfg.tuning.straight_duty, 80)
-        self.assertEqual(build_config(parse_args([])).servo.center_deg, 93.2)
+        self.assertEqual(build_config(parse_args([])).servo.center_deg, 91.0)
 
     def test_line_constant_check(self):
         good = types.SimpleNamespace(STEER_DIR=1, SERVO_LIMIT=(45, 135))
@@ -501,7 +501,7 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(len(sched), 2 * len(SERVO_STEPS))
         self.assertEqual([s[0] for s in sched[:3]], [0.0, 1.0, 2.0])
         servos = {round(s[3], 1) for s in sched}
-        self.assertEqual(servos, {93.2, 124.7, 61.7, 48.2, 134.6})
+        self.assertEqual(servos, {91.0, 122.5, 59.5, 46.0, 132.4})
         self.assertTrue(all(45 <= s[3] <= 135 for s in sched))
 
     def test_dry_servo_run_writes_log(self):

@@ -1,4 +1,4 @@
-"""Bench measurements for side-sonar racing (servo centre 93.2 deg).
+"""Bench measurements for side-sonar racing (servo centre 91 deg).
 
     # E3: servo response. Wheels OFF the floor. The motor is held at duty 0.
     python3 -m racing.side_sonar.bench servo            # dry: prints the schedule only
@@ -33,7 +33,7 @@ from pathlib import Path
 from racing.side_sonar.config import SideSonarConfig
 from racing.side_sonar.steering import SteeringMap
 
-# (label, Car.steer value). u < 0 = left. +0.92 is the right servo limit (135 deg).
+# (label, Car.steer value). u < 0 = left. +0.92 -> 132.4 deg (right limit 135 at u = 0.98).
 SERVO_STEPS = (
     ("centre", 0.0),
     ("centre -> right 0.7", 0.7),

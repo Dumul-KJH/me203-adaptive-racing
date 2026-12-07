@@ -4,7 +4,7 @@
     python3 -m racing.side_sonar.run --drive --laps 3
 
 Hardware comes from the existing team code (not redefined here):
-    motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 93.2 deg
+    motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 91 deg
     ultrasonics    racing.fusion.sonar.UltrasonicReader, left (5, 6) and right (17, 27) only
 Dry mode never drives the motor or the servo. --drive is required for motion.
 
@@ -202,7 +202,7 @@ def parse_args(argv=None):
     ap.add_argument("--corner-duty", type=float, default=None, help="C1, C2, C3, C6 duty")
     ap.add_argument("--s-duty", type=float, default=None, help="C4 and C5 (S bend) duty")
     ap.add_argument("--max-duty", type=float, default=None)
-    ap.add_argument("--servo-center", type=float, default=None, help="default 93.2 deg (config)")
+    ap.add_argument("--servo-center", type=float, default=None, help="default 91 deg (config)")
     ap.add_argument("--ping-interval", type=float, default=0.010,
                     help="minimum time between pings (s); E1 2026-12-07: 0.010 with L/R alternation is clean")
     ap.add_argument("--log-dir", default="logs/side_sonar")

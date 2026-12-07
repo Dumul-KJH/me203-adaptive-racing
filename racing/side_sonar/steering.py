@@ -1,4 +1,4 @@
-"""Curvature <-> Car.steer mapping for the 93.2 deg servo centre.
+"""Curvature <-> Car.steer mapping for the 91 deg servo centre.
 
 Physical convention: servo angles below the centre turn left, above turn right.
 Car.steer(u) requests servo = center + direction * range * u, clipped to the limits.

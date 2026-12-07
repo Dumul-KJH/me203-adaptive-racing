@@ -45,11 +45,14 @@ class ServoMap:
 
     u < 0 turns left, u > 0 turns right (12/03 circle tests). Full-lock radii were
     measured on 2026-12-07 at 30 % duty with the 93.4 deg centre (one run per side);
-    the centre is now 93.2 deg, which moves full lock by 0.2 deg (ignored).
+    the centre is now 91 deg, so u = -1 gives 46 deg (2.4 deg past the measured 48.4;
+    the radius is kept). The right lock stays at the 135 deg limit.
     Between centre and full lock the wheel angle is ASSUMED proportional to the
     servo deflection; this has not been measured.
     """
-    center_deg: float = 93.2              # operator 2026-12-07: 93.2 (94 drifted right, then 93.4)
+    # 94 drifted right (12/07) -> 93.4 -> 93.2. Field 2026-12-08 (60 % lap): the car held
+    # 1-2 cm right of the lane target with the servo at 88-92 deg on the straights -> 91.
+    center_deg: float = 91.0
     range_deg: float = 45.0               # code constant STEER_RANGE
     direction: int = 1                    # code constant STEER_DIR
     limit_deg: Tuple[float, float] = (45.0, 135.0)   # code constant SERVO_LIMIT
