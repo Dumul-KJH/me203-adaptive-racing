@@ -77,6 +77,8 @@ class AngledCalibration:
     first_left_only: bool = False
     segment_s_exit: bool = False
     segment_fast_approach: bool = False
+    # Positive physical offset to the right of the straight centreline.
+    straight_right_offset_m: float = 0.
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -823,6 +825,21 @@ class AngledController:
                         goal=min(goal,.66*limit)
             mode = "ANGLED_CORNER"
             d.turn_dir, d.turn_source = turn, "ultrasonic"
+        # Apply only a proportional target shift in a confirmed straight
+        # corridor. Keep the measured central references and PD derivative
+        # unchanged, and never bias a corner or single-wall approach.
+        if (c.straight_right_offset_m>0. and mode=="ANGLED_PAIR"
+                and not turn and not old and not lead and not lo and not ro
+                and l is not None and r is not None
+                and .12<=l<=.25 and .12<=r<=.25
+                and sensors.left.fresh(now_s,.12) and sensors.right.fresh(now_s,.12)
+                and abs(sensors.left.captured_at_s-sensors.right.captured_at_s)<=.10
+                and f.fresh(now_s,.12) and front is not None and front>.65):
+            # Fade the bias before the right wall becomes close.
+            fade=clamp((r-.12)/.025,0.,1.)
+            bias=c.straight_right_offset_m*fade
+            goal-=t.kp*bias
+            d.offset_m=error-bias
         if not turn and lead:
             # Preview never relaxes the normal safety/avoidance limits.
             goal=lead*max(lead*goal,lead_fraction*limit)
