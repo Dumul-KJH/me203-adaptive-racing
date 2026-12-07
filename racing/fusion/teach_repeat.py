@@ -14,7 +14,6 @@ LOW_DUTY = 30.0
 DEFAULT_BOOST_DUTY = 80.0
 WATCHDOG_S = 0.25
 POLL_S = 0.04
-FRONT_POLL_S = 0.06
 MAX_RUN_S = 300.0
 HEADER = ("elapsed_s", "steer", "duty")
 STOP = (0.0, 0.0)
@@ -81,14 +80,6 @@ def apply(car, state):
     car.steer(steer)
     if duty:
         car.drive(duty)
-
-
-def front_clear(sonar, minimum):
-    from racing.interfaces import RangeStatus
-
-    sample = sonar.read("front")
-    return (sample.status == RangeStatus.TIMEOUT
-            or (sample.status == RangeStatus.OK and sample.distance_m > minimum))
 
 
 def record(car, cap, path):
@@ -160,30 +151,16 @@ def load_recording(path, cap):
     return rows
 
 
-def replay(car, sonar, stop_distance, rows):
+def replay(car, rows):
     start = time.monotonic()
-    next_front = start
-    clear = False
-    index = 0
-    active = STOP
-    while index < len(rows):
-        now = time.monotonic()
-        if now >= next_front:
-            clear = front_clear(sonar, stop_distance)
-            next_front = now + FRONT_POLL_S
-            now = time.monotonic()
-        if active[1] and not clear:
-            print("Front stop. Replay aborted.", flush=True)
-            return
-        while index < len(rows) and rows[index][0] <= now - start:
-            _, steer, duty = rows[index]
-            index += 1
-            if duty and not clear:
-                print("Front stop. Replay aborted.", flush=True)
-                return
-            active = steer, duty
-            apply(car, active)
-        time.sleep(.005)
+    try:
+        for elapsed, steer, duty in rows:
+            remaining = start + elapsed - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            apply(car, (steer, duty))
+    finally:
+        car.drive(0)
 
 
 def main():
@@ -207,8 +184,6 @@ def main():
         keyboard(args.host, args.repo, args.output, args.boost_duty)
         return
 
-    from racing.fusion.params import FusionParams, HardwareParams
-    hw, fusion = HardwareParams(), FusionParams()
     if args.mode == "replay":
         rows = load_recording(args.path, args.boost_duty)
         print(f"{len(rows)} commands, {rows[-1][0]:.1f} seconds, peak duty {max(row[2] for row in rows):g}%")
@@ -217,24 +192,14 @@ def main():
         if input("Place car at recorded start. Type GO to replay: ").strip() != "GO":
             return
 
-    import RPi.GPIO as GPIO
     from racing.course.line_tracing_low_mount import Car
-    from racing.fusion.sonar import UltrasonicReader
 
-    problems = hw.problems(require_front=args.mode == "replay")
-    if problems:
-        parser.error("; ".join(problems))
     car = Car(False)
     try:
         if args.mode == "record":
             record(car, args.boost_duty, args.path)
-            return
-        sonar = UltrasonicReader(GPIO, {"front": hw.front_pins}, hw, fusion.ultrasonic.max_range_m)
-        try:
-            replay(car, sonar, fusion.speed.front_stop_m, rows)
-        finally:
-            car.drive(0)
-            sonar.close()
+        else:
+            replay(car, rows)
     finally:
         car.close()
 
