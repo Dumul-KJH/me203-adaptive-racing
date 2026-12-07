@@ -31,6 +31,7 @@ Current limits (read before driving):
 """
 import argparse
 import csv
+from dataclasses import replace
 import math
 import threading
 import time
@@ -323,6 +324,8 @@ def main(argv=None, fusion: Optional[FusionParams] = None, hw: Optional[Hardware
     ap.add_argument("--show", action="store_true", help="show the line-tracing debug window")
     ap.add_argument("--max-run-s", type=float, default=300.0, help="racing time limit in seconds")
     ap.add_argument("--no-camera", action="store_true", help="race with the ultrasonics only")
+    ap.add_argument("--straight-right-offset-cm", type=float,
+                    help="ultrasonic straight tracking target in estimated offset cm (0 to 5)")
     ap.add_argument("--record-every", type=int, default=3,
                     help="racing: save every N-th camera frame to the log folder (0 = off; "
                          "with --no-camera the camera is only recorded, not used)")
@@ -335,6 +338,11 @@ def main(argv=None, fusion: Optional[FusionParams] = None, hw: Optional[Hardware
         ap.error(f"unrecognized arguments: {' '.join(line_args)} "
                  "(line-stage options need --from-line)")
     fusion = fusion or FusionParams()
+    if args.straight_right_offset_cm is not None:
+        if not args.no_camera or not 0 <= args.straight_right_offset_cm <= 5:
+            ap.error("--straight-right-offset-cm requires --no-camera and a value from 0 to 5")
+        fusion = replace(fusion, steering=replace(
+            fusion.steering, straight_right_offset_m=args.straight_right_offset_cm / 100))
     hw = hw or HardwareParams()
     issues = fusion.problems() + hw.problems(require_front=not args.dry)
     if not 0 < args.max_run_s <= 600:

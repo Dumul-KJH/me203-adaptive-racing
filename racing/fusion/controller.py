@@ -194,6 +194,9 @@ class FusionController:
         cam_steer = self._camera_steer(track) if dbg.camera_ok else None
         if cam_steer is None:
             dbg.camera_ok = False
+        if (not dbg.camera_ok and not self._turn_dir and opening == 0
+                and us_steer is not None and (front is None or front > p.corner.front_turn_m)):
+            us_steer -= p.steering.k_center * p.steering.straight_right_offset_m
         dbg.camera_corner = dbg.camera_ok and self._camera_corner(track)
         dbg.ultrasonic_steer, dbg.camera_steer = us_steer, cam_steer
 

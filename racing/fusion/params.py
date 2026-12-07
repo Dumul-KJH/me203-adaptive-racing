@@ -99,6 +99,8 @@ class SteeringParams:
     camera_weight_corner: float = 0.85
     # [TUNE] Maximum steering change rate.
     max_rate_rad_s: float = 8.0
+    # Positive targets the right side in the ultrasonic offset estimate.
+    straight_right_offset_m: float = 0.0
 
 
 @dataclass
