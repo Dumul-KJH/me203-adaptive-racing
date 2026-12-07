@@ -46,6 +46,7 @@ CORNER_CONFIRM_SAMPLES = 2  # 늘리면 코너 진입·탈출이 늦지만 단�
 CORNER_HOLD_S = 0.25  # 늘리면 탈출 판정 전 회전 유지 시간이 길어짐
 
 
+COURSE_REARM_S = 0.35  # 늘리면 같은 방향의 회전을 연속으로 세기 어려워짐
 COURSE_MEMORY_ENABLED = 1  # 1이면 센서로 확인한 회전 순서를 사용함
 C4_STEER_FRACTION = 0.85  # 올리면 S자 전반의 좌조향이 강해짐
 C5_STEER_FRACTION = 1.0  # 올리면 S자 후반의 우조향이 강해짐
@@ -56,10 +57,69 @@ S_OUTER_CLOSING_MPS = 0.15  # 늘리면 왼쪽 벽 접근이 더 빠를 때만 �
 S_EXIT_STEER_FRACTION = 0.45  # 낮추면 S자 우회전 출구에서 조향을 더 빨리 풂
 S_RIGHT_OPEN_M = 0.35  # 늘리면 오른쪽 열림의 거리 기준이 높아짐
 
+# Per-corner overrides. Zero uses the shared setting.
+C1_STEER_FRACTION = 0.0  # 코너 기본 조향 비율. 0이면 공통값.
+C1_PWM = 0.0  # 코너 출력 상한. 0이면 공통값.
+C1_FRONT_M = 0.0  # 측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.
+C1_EXIT_FRONT_M = 0.0  # 탈출에 필요한 전방 거리. 0이면 공통값.
+C1_OUTER_REF_M = 0.0  # 바깥 벽 목표 거리. 0이면 공통값.
+C2_STEER_FRACTION = 0.0  # 코너 기본 조향 비율. 0이면 공통값.
+C2_PWM = 0.0  # 코너 출력 상한. 0이면 공통값.
+C2_FRONT_M = 0.0  # 측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.
+C2_EXIT_FRONT_M = 0.0  # 탈출에 필요한 전방 거리. 0이면 공통값.
+C2_OUTER_REF_M = 0.0  # 바깥 벽 목표 거리. 0이면 공통값.
+C3_STEER_FRACTION = 0.0  # 코너 기본 조향 비율. 0이면 공통값.
+C3_PWM = 0.0  # 코너 출력 상한. 0이면 공통값.
+C3_FRONT_M = 0.0  # 측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.
+C3_EXIT_FRONT_M = 0.0  # 탈출에 필요한 전방 거리. 0이면 공통값.
+C3_OUTER_REF_M = 0.0  # 바깥 벽 목표 거리. 0이면 공통값.
+C4_PWM = 0.0  # 코너 출력 상한. 0이면 공통값.
+C4_FRONT_M = 0.0  # 측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.
+C4_EXIT_FRONT_M = 0.0  # 탈출에 필요한 전방 거리. 0이면 공통값.
+C4_OUTER_REF_M = 0.0  # 바깥 벽 목표 거리. 0이면 공통값.
+C5_PWM = 0.0  # 코너 출력 상한. 0이면 공통값.
+C5_FRONT_M = 0.0  # 측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.
+C5_EXIT_FRONT_M = 0.0  # 탈출에 필요한 전방 거리. 0이면 공통값.
+C5_OUTER_REF_M = 0.0  # 바깥 벽 목표 거리. 0이면 공통값.
+C6_STEER_FRACTION = 0.0  # 코너 기본 조향 비율. 0이면 공통값.
+C6_PWM = 0.0  # 코너 출력 상한. 0이면 공통값.
+C6_FRONT_M = 0.0  # 측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.
+C6_EXIT_FRONT_M = 0.0  # 탈출에 필요한 전방 거리. 0이면 공통값.
+C6_OUTER_REF_M = 0.0  # 바깥 벽 목표 거리. 0이면 공통값.
+
 COURSE_DIRECTIONS = (1, 1, 1, 1, -1, 1)
 
 
 TUNING_HELP = {
+    "C1_STEER_FRACTION": "코너 기본 조향 비율. 0이면 공통값.",
+    "C1_PWM": "코너 출력 상한. 0이면 공통값.",
+    "C1_FRONT_M": "측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.",
+    "C1_EXIT_FRONT_M": "탈출에 필요한 전방 거리. 0이면 공통값.",
+    "C1_OUTER_REF_M": "바깥 벽 목표 거리. 0이면 공통값.",
+    "C2_STEER_FRACTION": "코너 기본 조향 비율. 0이면 공통값.",
+    "C2_PWM": "코너 출력 상한. 0이면 공통값.",
+    "C2_FRONT_M": "측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.",
+    "C2_EXIT_FRONT_M": "탈출에 필요한 전방 거리. 0이면 공통값.",
+    "C2_OUTER_REF_M": "바깥 벽 목표 거리. 0이면 공통값.",
+    "C3_STEER_FRACTION": "코너 기본 조향 비율. 0이면 공통값.",
+    "C3_PWM": "코너 출력 상한. 0이면 공통값.",
+    "C3_FRONT_M": "측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.",
+    "C3_EXIT_FRONT_M": "탈출에 필요한 전방 거리. 0이면 공통값.",
+    "C3_OUTER_REF_M": "바깥 벽 목표 거리. 0이면 공통값.",
+    "C4_PWM": "코너 출력 상한. 0이면 공통값.",
+    "C4_FRONT_M": "측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.",
+    "C4_EXIT_FRONT_M": "탈출에 필요한 전방 거리. 0이면 공통값.",
+    "C4_OUTER_REF_M": "바깥 벽 목표 거리. 0이면 공통값.",
+    "C5_PWM": "코너 출력 상한. 0이면 공통값.",
+    "C5_FRONT_M": "측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.",
+    "C5_EXIT_FRONT_M": "탈출에 필요한 전방 거리. 0이면 공통값.",
+    "C5_OUTER_REF_M": "바깥 벽 목표 거리. 0이면 공통값.",
+    "C6_STEER_FRACTION": "코너 기본 조향 비율. 0이면 공통값.",
+    "C6_PWM": "코너 출력 상한. 0이면 공통값.",
+    "C6_FRONT_M": "측면 열림이 있을 때 진입을 허용하는 전방 거리. 0이면 공통값.",
+    "C6_EXIT_FRONT_M": "탈출에 필요한 전방 거리. 0이면 공통값.",
+    "C6_OUTER_REF_M": "바깥 벽 목표 거리. 0이면 공통값.",
+    "COURSE_REARM_S": "늘리면 같은 방향의 회전을 연속으로 세기 어려워짐",
     "COURSE_MEMORY_ENABLED": "0은 공통 코너 제어, 1은 C1~C6 순서와 S자 설정 사용",
     "C4_STEER_FRACTION": "올리면 S자 전반의 좌조향이 강해짐",
     "C5_STEER_FRACTION": "올리면 S자 후반의 우조향이 강해짐",
@@ -104,6 +164,11 @@ TUNING_HELP = {
     "CORNER_HOLD_S": "늘리면 탈출 판정 전 회전 유지 시간이 길어짐"
 }
 
+def corner_value(index, suffix, common):
+    return globals()[f"C{index + 1}_{suffix}"] or common
+
+
+
 def sprint_params():
     if not (0 <= NEAR_WALL_PWM <= NORMAL_PWM <= STRAIGHT_PWM <= 1
             and 0 < LAUNCH_PWM <= 1 and 0 < LAUNCH_S
@@ -127,8 +192,15 @@ def sprint_params():
             and 0 < C4_STEER_FRACTION <= 1 and 0 < C5_STEER_FRACTION <= 1
             and FRONT_STOP_M < S_FRONT_M and SIDE_NEAR_M < S_OUTER_MAX_M
             and S_OUTER_CLOSING_MPS > 0 and S_RIGHT_OPEN_M > S_OUTER_MAX_M
-            and 0 < S_EXIT_STEER_FRACTION <= C5_STEER_FRACTION):
+            and 0 < S_EXIT_STEER_FRACTION <= C5_STEER_FRACTION and COURSE_REARM_S >= 0):
         raise ValueError("Check the S-bend settings in sprint_wall_pd.py")
+    for index in range(len(COURSE_DIRECTIONS)):
+        if not (0 < corner_value(index, "STEER_FRACTION", CORNER_STEER_FRACTION) <= 1
+                and 0 < corner_value(index, "PWM", CORNER_PWM) <= NORMAL_PWM
+                and FRONT_STOP_M < corner_value(index, "FRONT_M", CORNER_FRONT_M)
+                and FRONT_STOP_M < corner_value(index, "EXIT_FRONT_M", CORNER_EXIT_FRONT_M)
+                and SIDE_NEAR_M < corner_value(index, "OUTER_REF_M", CORNER_OUTER_REF_M) <= CORNER_OUTER_MAX_M):
+            raise ValueError(f"Invalid C{index + 1} override in sprint_wall_pd.py")
     base = FusionParams()
     return replace(
         base,
@@ -156,6 +228,8 @@ class SprintWallPD(FusionController):
         self._corner_pair_at = None
         self.corner_index = 0
         self.laps = 0
+        self._last_exit_dir = 0
+        self._last_exit_at = None
         self._left_history = None
         self._left_rate = 0.0
 
@@ -167,6 +241,9 @@ class SprintWallPD(FusionController):
             self._corner_stamps = stamps
             self._corner_count += 1
         return self._corner_count >= CORNER_CONFIRM_SAMPLES
+
+    def _corner_value(self, suffix, common):
+        return corner_value(self.corner_index, suffix, common) if COURSE_MEMORY_ENABLED else common
 
     def _corner_steer(self, now, front, left, right, opening):
         if not CORNER_ENABLED:
@@ -209,10 +286,11 @@ class SprintWallPD(FusionController):
         exit_ready = False
         if self._turn_dir:
             exit_ready = (pair and abs(left - right) <= CORNER_EXIT_BALANCE_M
-                          and front is not None and front >= CORNER_EXIT_FRONT_M
+                          and front is not None and front >= self._corner_value("EXIT_FRONT_M", CORNER_EXIT_FRONT_M)
                           and now - self._turn_started >= CORNER_HOLD_S)
             if self._confirm_corner(2 if exit_ready else 0, stamps):
                 if COURSE_MEMORY_ENABLED and self._turn_dir == COURSE_DIRECTIONS[self.corner_index]:
+                    self._last_exit_dir, self._last_exit_at = self._turn_dir, now
                     self.corner_index = (self.corner_index + 1) % len(COURSE_DIRECTIONS)
                     self.laps += int(self.corner_index == 0)
                 self._turn_dir = 0
@@ -220,12 +298,15 @@ class SprintWallPD(FusionController):
                 return None
         else:
             direction = 0
-            if front is not None and self.p.speed.front_stop_m < front <= CORNER_FRONT_M:
+            if front is not None and self.p.speed.front_stop_m < front <= self._corner_value("FRONT_M", CORNER_FRONT_M):
                 for sign, inner, outer, sample in (
                     (1, left, right, self._corner_samples.left),
                     (-1, right, left, self._corner_samples.right),
                 ):
-                    if COURSE_MEMORY_ENABLED and self.corner_index == 4 and sign == 1:
+                    if COURSE_MEMORY_ENABLED and (
+                            (self.corner_index == 4 and sign == 1)
+                            or (sign == self._last_exit_dir and self._last_exit_at is not None
+                                and now - self._last_exit_at < COURSE_REARM_S)):
                         continue
                     if outer is None or not SIDE_NEAR_M < outer <= CORNER_OUTER_MAX_M:
                         continue
@@ -245,12 +326,10 @@ class SprintWallPD(FusionController):
 
         limit = self.p.vehicle.max_steering_rad
         outer = right if self._turn_dir > 0 else left
-        correction = CORNER_OUTER_KP * (CORNER_OUTER_REF_M - outer) if outer is not None else 0.0
-        fraction = CORNER_STEER_FRACTION
-        if COURSE_MEMORY_ENABLED and self.corner_index in (3, 4):
-            fraction = C4_STEER_FRACTION if self.corner_index == 3 else C5_STEER_FRACTION
-            if self.corner_index == 4 and exit_ready:
-                fraction = S_EXIT_STEER_FRACTION
+        correction = CORNER_OUTER_KP * (self._corner_value("OUTER_REF_M", CORNER_OUTER_REF_M) - outer) if outer is not None else 0.0
+        fraction = self._corner_value("STEER_FRACTION", CORNER_STEER_FRACTION)
+        if COURSE_MEMORY_ENABLED and self.corner_index == 4 and exit_ready:
+            fraction = min(fraction, S_EXIT_STEER_FRACTION)
         return self._turn_dir * max(0.0, min(limit, fraction * limit + correction))
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
@@ -296,7 +375,7 @@ class SprintWallPD(FusionController):
             if in_s:
                 target = min(target, S_PWM)
             if self._turn_dir:
-                target = min(target, CORNER_PWM)
+                target = min(target, self._corner_value("PWM", CORNER_PWM))
             if limited or self._turn_dir or in_s:
                 self._pwm = min(self._pwm, target)
         aligned = (target is not None and dbg.left_ok and dbg.right_ok
