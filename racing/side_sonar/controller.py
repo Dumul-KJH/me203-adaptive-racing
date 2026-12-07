@@ -471,6 +471,12 @@ class SideSonarController:
             # The inner beam already sees the next (opposite) bend's outer wall: start
             # unwinding before the handover, the servo needs ~0.2 s for a full reversal.
             limit = min(limit, t.s_unwind_curvature)
+        if (t.exit_unwind_m is not None and elapsed >= t.min_corner_s and not self._s_bend_follows(s)):
+            i_raw = inner.fresh_distance(now_s, t.max_age_s)
+            if i_raw is not None and i_raw < t.exit_unwind_m:
+                # The inner beam is closing on the next straight's wall: the exit is near.
+                # Start unwinding now so a slow servo does not carry the turn past it.
+                limit = min(limit, t.exit_unwind_curvature)
         floor = t.corner_curvature_min
         if not self.entered_from_straight and elapsed < t.handover_hold_s:
             # Just handed over inside the S bend: reverse the steering decisively.

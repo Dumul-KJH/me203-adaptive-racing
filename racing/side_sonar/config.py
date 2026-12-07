@@ -137,6 +137,11 @@ class Tuning:
     # Before the S handover, once the inner beam sees the next bend's outer wall, the
     # curvature is capped here so the reversal starts earlier (None = no cap).
     s_unwind_curvature: Optional[float] = 1.0
+    # Normal corner exit: once the inner beam reads closer than exit_unwind_m (the next
+    # straight's wall coming into view), the curvature is capped at exit_unwind_curvature
+    # before the exit is confirmed. None = off.
+    exit_unwind_m: Optional[float] = None
+    exit_unwind_curvature: float = 1.5
     handover_hold_s: float = 0.5
 
     # ---- speed (duty %) ----
