@@ -59,7 +59,8 @@ def run_case(job):
     r = simulate(cfg, geometry, SimOptions(seed=seed, laps=laps, **opts))
     worst = min(r.clearance_by_segment.items(), key=lambda kv: kv[1]) if r.clearance_by_segment else ("", 0.0)
     passed = r.completed_laps >= laps and not r.collided
-    lap = sum(r.lap_times_s[:laps]) / laps if passed else None
+    # lap_times_s holds the cumulative time at each completed lap (standing start).
+    lap = r.lap_times_s[laps - 1] / laps if passed else None
     return {"geometry": geo, "seed": seed, "passed": passed, "lap_s": lap, "stop": r.stop_reason,
             "collided": r.collided, "min_clearance_m": r.min_clearance_m, "worst_segment": worst[0]}
 
