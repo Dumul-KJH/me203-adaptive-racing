@@ -64,6 +64,7 @@ class HybridControl:
     def __init__(self, field, shadow, pace, max_steer):
         self.field=field
         self.shadow=shadow
+        self.shadow.hybrid_entry_stabilize=True
         self.normal=field.normal
         self.pace=pace
         self.max_steer=max_steer
@@ -79,6 +80,8 @@ class HybridControl:
         self.last_base_duty=None
         self.last_map_ms=0.
         self.last_sonar_ms=0.
+        self.front_wait=None
+        self.front_wait_count=0
 
     def _start_normal(self,now,previous_duty,previous_wheel):
         n=self.normal
@@ -88,6 +91,8 @@ class HybridControl:
         n._applied_pct=previous_duty
         n._pace_at=now-.032
         n.inner._steer=previous_wheel
+        if hasattr(n.inner,'c'):
+            n.inner.c=replace(n.inner.c,first_left_only=True)
         entry=self.shadow.entry_pace
         old=entry.last_front
         if old is not None and old.fresh(now,.22):
@@ -152,7 +157,46 @@ class HybridControl:
         n._applied_pct=previous_duty
         n.inner._steer=previous_wheel
         sonar_start=perf_counter()
-        base=n.step(z,TrackState(now),now)
+        try:
+            base=n.step(z,TrackState(now),now)
+        except SupervisorStop as exc:
+            # H-fast-03 run 5: actual .529m front echo followed by
+            # repeated TIMEOUT while braking from >70% duty. Stop first,
+            # then only permit restart on new real clearance; never call
+            # a timeout a safe distance.
+            last=n._last_ok.get('front')
+            eligible=(exc.reason=='FRONT_CLEARANCE'
+                      and z.front.status.value=='timeout'
+                      and last is not None and last.distance_m>.52
+                      and returned_pair(z,now)
+                      and abs(z.left.distance_m-.1655)<=.045
+                      and abs(z.right.distance_m-.1726)<=.045
+                      and not getattr(n,'_latched',''))
+            if not eligible:
+                raise
+            if self.front_wait is None:
+                if self.front_wait_count>=2:
+                    raise
+                self.front_wait_count+=1
+                self.front_wait=dict(start=now,last_stamp=z.front.captured_at_s,clear=0)
+            base=STOP_REQUEST
+        if self.front_wait is not None:
+            wait=self.front_wait
+            if now-wait['start']>.90:
+                raise SupervisorStop('hybrid_front_recheck_expired')
+            if (not returned_pair(z,now) or z.front.status.value in ('invalid','missing')
+                    or (z.front.fresh(now,.18) and z.front.distance_m<=.52)):
+                raise SupervisorStop('hybrid_front_recheck_unsafe')
+            if z.front.captured_at_s>wait['last_stamp']:
+                wait['last_stamp']=z.front.captured_at_s
+                valid=(z.front.fresh(now,.18) and z.front.distance_m>.55
+                       and n._eligible_front(z.front,now,30.,.12))
+                wait['clear']=wait['clear']+1 if valid else 0
+            if now-wait['start']>=.50 and wait['clear']>=2 and base.motor_pwm>0:
+                self.front_wait=None
+                base=replace(base,motor_pwm=min(.25,base.motor_pwm))
+            else:
+                base=STOP_REQUEST
         self.last_sonar_ms=(perf_counter()-sonar_start)*1000.
         self.last_base_duty=base.motor_pwm*100.
         # Preserve actual raw contact/close-front veto from either controller.
