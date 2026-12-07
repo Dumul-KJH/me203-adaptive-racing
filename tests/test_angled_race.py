@@ -33,6 +33,26 @@ class TestAngledRace(unittest.TestCase):
         self.assertAlmostEqual(cmd.motor_pwm,.30)
         self.assertEqual(self.inner.debug.mode,"ANGLED_PAIR")
 
+    def test_segment_right_offset_only_on_clear_paired_straight(self):
+        c=AngledCalibration(straight_right_offset_m=.015)
+        self.inner=AngledController(self.p,calibration=c)
+        cmd=self.step(10.,front=.85)
+        self.assertAlmostEqual(cmd.steering_rad,-.045)
+        self.assertAlmostEqual(self.inner.debug.offset_m,-.015)
+        self.inner.reset()
+        # At the shifted physical target the paired PD error cancels the bias.
+        dr=.015/(2*c.offset_gain)
+        cmd=self.step(10.,left=c.left_ref_m+dr,right=c.right_ref_m-dr,front=.85)
+        self.assertAlmostEqual(cmd.steering_rad,0.,places=7)
+        for l,r,f in [(None,.17,.85),(.1655,.1726,.60),(.20,.115,.85)]:
+            self.inner=AngledController(self.p,calibration=c)
+            shifted=self.step(10.,left=l,right=r,front=f)
+            self.inner=AngledController(self.p)
+            original=self.step(10.,left=l,right=r,front=f)
+            self.assertEqual(shifted,original)
+        self.inner=AngledController(self.p,calibration=c)
+        self.assertGreater(self.step(10.,left=.21,right=.08,front=.85).steering_rad,0.)
+
     def test_left_and_right_signs_from_second_measurement(self):
         self.assertLess(self.step(10.,left=.1151,right=.2180).steering_rad,0)
         self.inner.reset()
