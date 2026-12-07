@@ -347,7 +347,7 @@ class DownwardLineTracingTest(unittest.TestCase):
             converging = line_tracing.AlignmentEdge(math.radians(heading_deg), (60, 0), (85, 119), offset_cm)
             self.assertLessEqual(line_tracing.TapeAlignment.correction_steer(converging), -0.40)
             rev = line_tracing.TapeAlignment.reverse_correction_steer(converging)
-            self.assertGreaterEqual(rev, 0.40)
+            self.assertGreaterEqual(rev, 0.30)
             self.assertLessEqual(rev, line_tracing.ALIGN_REVERSE_STEER_LIMIT)
         # Pure lateral offset at zero heading: forward steers toward the tape;
         # reverse steers opposite so the nose aims toward the tape for the following forward pass.
@@ -659,6 +659,24 @@ class DownwardLineTracingTest(unittest.TestCase):
         corner_path = line_tracing.VisibleTapePath(0.002, 0.046, -0.015, -1.8, 0.0, np.empty(0))
         corner_wheel = math.radians(-13.0)
         self.assertEqual(controller.soften_straight(corner_path, corner_wheel, False), corner_wheel)
+
+    def test_widen_corner_eases_moderate_bends_and_preserves_tight_apexes(self):
+        controller = line_tracing.CurveSteering(0.18, 0.219)
+        for sign in (-1, 1):
+            # Moderate bend with car riding inside the curve widens smoothly without flipping sign.
+            moderate = line_tracing.VisibleTapePath(-0.003 * sign, 0.046, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
+            wheel = controller.wheel_angle(moderate)
+            widened = controller.widen_corner(moderate, wheel, False)
+            self.assertGreater(widened * sign, 0)
+            self.assertLess(abs(widened), abs(wheel))
+            # Tight apex, clipped frame, short preview, or already outside the bend must not be widened.
+            tight = line_tracing.VisibleTapePath(-0.003 * sign, 0.046, 0.014 * sign, 4.0 * sign, 0.0, np.empty(0))
+            self.assertEqual(controller.widen_corner(tight, wheel, False), wheel)
+            self.assertEqual(controller.widen_corner(moderate, wheel, True), wheel)
+            short = line_tracing.VisibleTapePath(-0.003 * sign, 0.028, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
+            self.assertEqual(controller.widen_corner(short, wheel, False), wheel)
+            already_out = line_tracing.VisibleTapePath(0.010 * sign, 0.046, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
+            self.assertEqual(controller.widen_corner(already_out, wheel, False), wheel)
 
     def test_recovery_resumes_forward_on_stable_clipped_tape_after_settle(self):
         full = self.tape(50)
