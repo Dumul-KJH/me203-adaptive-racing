@@ -22,7 +22,8 @@ if not args.segment_only and (args.straight>80 or args.corner>50):ap.error('high
 data=corrected_copy(json.loads(args.measurements.read_text()));p,hw,sp,smap=resolve_m1(data,AngledTuning())
 row=next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)
 plan_type=SegmentFastPacePlan if args.segment_only and (args.straight>80 or args.corner>50) else FastPacePlan
-pace=plan_type(straight_pct=args.straight,corner_pct=args.corner,speed30_mps=float(row['speed_mps']),cycle_s=float(data['ultrasonic']['cycle_period_s']),read_p95_s=float(data['ultrasonic']['read_ms_p95'])/1000.,early_turn_enabled=1)
+pace=plan_type(straight_pct=args.straight,corner_pct=args.corner,speed30_mps=float(row['speed_mps']),cycle_s=float(data['ultrasonic']['cycle_period_s']),read_p95_s=float(data['ultrasonic']['read_ms_p95'])/1000.,early_turn_enabled=1,early_turn_v2_enabled=int(plan_type is SegmentFastPacePlan),
+    exit_flow_enabled=int(plan_type is SegmentFastPacePlan),adaptive_exit_enabled=int(plan_type is SegmentFastPacePlan))
 if args.segment_only:
     shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=50,straight_cap=args.straight,corner_cap=args.corner,field_pace=pace)
 else:
