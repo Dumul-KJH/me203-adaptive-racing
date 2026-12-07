@@ -46,7 +46,29 @@ CORNER_CONFIRM_SAMPLES = 2  # 늘리면 코너 진입·탈출이 늦지만 단�
 CORNER_HOLD_S = 0.25  # 늘리면 탈출 판정 전 회전 유지 시간이 길어짐
 
 
+COURSE_MEMORY_ENABLED = 1  # 1이면 센서로 확인한 회전 순서를 사용함
+C4_STEER_FRACTION = 0.85  # 올리면 S자 전반의 좌조향이 강해짐
+C5_STEER_FRACTION = 1.0  # 올리면 S자 후반의 우조향이 강해짐
+S_PWM = 0.30  # 올리면 S자 전환 구간에서 모터 출력이 커짐
+S_FRONT_M = 0.55  # 늘리면 전방이 더 멀 때에도 C5 접근을 판단함
+S_OUTER_MAX_M = 0.21  # 늘리면 더 멀리 읽힌 왼쪽 벽도 우회전 근거가 됨
+S_OUTER_CLOSING_MPS = 0.15  # 늘리면 왼쪽 벽 접근이 더 빠를 때만 미리 우조향함
+S_EXIT_STEER_FRACTION = 0.45  # 낮추면 S자 우회전 출구에서 조향을 더 빨리 풂
+S_RIGHT_OPEN_M = 0.35  # 늘리면 오른쪽 열림의 거리 기준이 높아짐
+
+COURSE_DIRECTIONS = (1, 1, 1, 1, -1, 1)
+
+
 TUNING_HELP = {
+    "COURSE_MEMORY_ENABLED": "0은 공통 코너 제어, 1은 C1~C6 순서와 S자 설정 사용",
+    "C4_STEER_FRACTION": "올리면 S자 전반의 좌조향이 강해짐",
+    "C5_STEER_FRACTION": "올리면 S자 후반의 우조향이 강해짐",
+    "S_PWM": "올리면 S자 전환 구간에서 모터 출력이 커짐",
+    "S_FRONT_M": "늘리면 전방이 더 멀 때에도 C5 접근을 판단함",
+    "S_OUTER_MAX_M": "늘리면 더 멀리 읽힌 왼쪽 벽도 우회전 근거가 됨",
+    "S_OUTER_CLOSING_MPS": "늘리면 왼쪽 벽 접근이 더 빠를 때만 미리 우조향함",
+    "S_EXIT_STEER_FRACTION": "낮추면 S자 우회전 출구에서 조향을 더 빨리 풂",
+    "S_RIGHT_OPEN_M": "늘리면 오른쪽 열림의 거리 기준이 높아짐",
     "LAUNCH_S": "늘리면 출발 직진이 길어짐",
     "LAUNCH_PWM": "올리면 출발이 강해짐",
     "NORMAL_PWM": "올리면 기본 주행이 빨라짐",
@@ -101,6 +123,12 @@ def sprint_params():
             and 0 < CORNER_EXIT_BALANCE_M and CORNER_CONFIRM_SAMPLES >= 1
             and CORNER_HOLD_S >= 0):
         raise ValueError("Check the corner settings in sprint_wall_pd.py")
+    if not (COURSE_MEMORY_ENABLED in (0, 1) and 0 < S_PWM <= NORMAL_PWM
+            and 0 < C4_STEER_FRACTION <= 1 and 0 < C5_STEER_FRACTION <= 1
+            and FRONT_STOP_M < S_FRONT_M and SIDE_NEAR_M < S_OUTER_MAX_M
+            and S_OUTER_CLOSING_MPS > 0 and S_RIGHT_OPEN_M > S_OUTER_MAX_M
+            and 0 < S_EXIT_STEER_FRACTION <= C5_STEER_FRACTION):
+        raise ValueError("Check the S-bend settings in sprint_wall_pd.py")
     base = FusionParams()
     return replace(
         base,
@@ -126,6 +154,10 @@ class SprintWallPD(FusionController):
         self._corner_stamps = None
         self._corner_count = 0
         self._corner_pair_at = None
+        self.corner_index = 0
+        self.laps = 0
+        self._left_history = None
+        self._left_rate = 0.0
 
     def _confirm_corner(self, evidence, stamps):
         if not evidence or evidence != self._corner_evidence:
@@ -139,6 +171,15 @@ class SprintWallPD(FusionController):
     def _corner_steer(self, now, front, left, right, opening):
         if not CORNER_ENABLED:
             return None
+        left_sample = self._corner_samples.left
+        old = self._left_history
+        if left is None:
+            self._left_history, self._left_rate = None, 0.0
+        elif old is None or left_sample.captured_at_s > old[0]:
+            dt = left_sample.captured_at_s - old[0] if old else 0.0
+            self._left_rate = (left - old[1]) / dt if .025 <= dt <= .25 else 0.0
+            self._left_history = (left_sample.captured_at_s, left)
+
         pair = opening == 0 and left is not None and right is not None
         if pair and abs(left - right) <= CORNER_EXIT_BALANCE_M:
             self._corner_pair_at = now
@@ -147,11 +188,33 @@ class SprintWallPD(FusionController):
             self._turn_dir = 0
             self._confirm_corner(0, stamps)
             return None
+        # A real right opening can hand off directly from C4 to C5.
+        # After C4 exit, approaching the left outer wall can prepare the
+        # right turn before the right ray has a view of the new corridor.
+        s_ready = (COURSE_MEMORY_ENABLED and self.corner_index in (2, 3, 4)
+                   and front is not None and self.p.speed.front_stop_m < front
+                   and left is not None and SIDE_NEAR_M < left <= S_OUTER_MAX_M)
+        right_open = (s_ready and right is not None and right >= S_RIGHT_OPEN_M
+                      and (self.corner_index != 2 or front <= S_FRONT_M))
+        right_approach = (s_ready and self.corner_index == 4 and not self._turn_dir
+                          and front <= S_FRONT_M and self._left_rate < -S_OUTER_CLOSING_MPS
+                          and right is not None)
+        if ((right_open and (not self._turn_dir or (self._turn_dir == 1
+                                                   and now - self._turn_started >= CORNER_HOLD_S)))
+                or right_approach):
+            self.corner_index = 4
+            self._turn_dir, self._turn_started = -1, now
+            self._confirm_corner(0, stamps)
+
+        exit_ready = False
         if self._turn_dir:
             exit_ready = (pair and abs(left - right) <= CORNER_EXIT_BALANCE_M
                           and front is not None and front >= CORNER_EXIT_FRONT_M
                           and now - self._turn_started >= CORNER_HOLD_S)
             if self._confirm_corner(2 if exit_ready else 0, stamps):
+                if COURSE_MEMORY_ENABLED and self._turn_dir == COURSE_DIRECTIONS[self.corner_index]:
+                    self.corner_index = (self.corner_index + 1) % len(COURSE_DIRECTIONS)
+                    self.laps += int(self.corner_index == 0)
                 self._turn_dir = 0
                 self._confirm_corner(0, stamps)
                 return None
@@ -162,6 +225,8 @@ class SprintWallPD(FusionController):
                     (1, left, right, self._corner_samples.left),
                     (-1, right, left, self._corner_samples.right),
                 ):
+                    if COURSE_MEMORY_ENABLED and self.corner_index == 4 and sign == 1:
+                        continue
                     if outer is None or not SIDE_NEAR_M < outer <= CORNER_OUTER_MAX_M:
                         continue
                     missing_open = (sample.status == RangeStatus.TIMEOUT
@@ -173,13 +238,20 @@ class SprintWallPD(FusionController):
                         break
             if not self._confirm_corner(direction, stamps):
                 return None
+            if COURSE_MEMORY_ENABLED and direction == -1:
+                self.corner_index = 4
             self._turn_dir, self._turn_started = direction, now
             self._confirm_corner(0, stamps)
 
         limit = self.p.vehicle.max_steering_rad
         outer = right if self._turn_dir > 0 else left
         correction = CORNER_OUTER_KP * (CORNER_OUTER_REF_M - outer) if outer is not None else 0.0
-        return self._turn_dir * max(0.0, min(limit, CORNER_STEER_FRACTION * limit + correction))
+        fraction = CORNER_STEER_FRACTION
+        if COURSE_MEMORY_ENABLED and self.corner_index in (3, 4):
+            fraction = C4_STEER_FRACTION if self.corner_index == 3 else C5_STEER_FRACTION
+            if self.corner_index == 4 and exit_ready:
+                fraction = S_EXIT_STEER_FRACTION
+        return self._turn_dir * max(0.0, min(limit, fraction * limit + correction))
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
         corner_steer = self._corner_steer(now_s, front, left, right, opening)
@@ -217,14 +289,18 @@ class SprintWallPD(FusionController):
                         and sample.distance_m <= self.p.corner.side_near_m
                         for sample in (sensors.left, sensors.right))
         limited = near_wall or front is None or front < self.p.speed.front_slow_m
+        in_s = (CORNER_ENABLED and COURSE_MEMORY_ENABLED and
+                (self.corner_index == 4 or (self.corner_index == 3 and self._turn_dir)))
         if target is not None:
             target = NEAR_WALL_PWM if limited else NORMAL_PWM
+            if in_s:
+                target = min(target, S_PWM)
             if self._turn_dir:
                 target = min(target, CORNER_PWM)
-            if limited or self._turn_dir:
+            if limited or self._turn_dir or in_s:
                 self._pwm = min(self._pwm, target)
         aligned = (target is not None and dbg.left_ok and dbg.right_ok
-                   and not self._turn_dir and not dbg.opening_side and not dbg.near_wall
+                   and not self._turn_dir and not in_s and not dbg.opening_side and not dbg.near_wall
                    and dbg.offset_m is not None and abs(dbg.offset_m) <= STRAIGHT_OFFSET_MAX_M
                    and front is not None and front >= STRAIGHT_FRONT_MIN_M
                    and abs(steer) <= STRAIGHT_STEER_MAX_RAD
@@ -259,6 +335,8 @@ class SprintWallPD(FusionController):
         command = super().step(sensors, TrackState(now_s), now_s)
         if self._boost_active:
             self.debug.mode += "+STRAIGHT_BOOST"
+        if CORNER_ENABLED and COURSE_MEMORY_ENABLED:
+            self.debug.mode += f"|L{self.laps + 1}:C{self.corner_index + 1}"
         return command
 
 

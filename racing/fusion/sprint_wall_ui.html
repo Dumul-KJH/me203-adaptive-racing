@@ -157,7 +157,7 @@ async function init(){
   try{
     const response=await fetch('/settings');if(!response.ok)throw Error('설정을 불러오지 못했어요.');
     const values=await response.json();
-    for(const [name,value] of Object.entries(values.tuning)) field(name in primary?'primary':name.startsWith('CORNER_')?'corner':'advanced',name,value,primary[name]||name,values.help[name]);
+    for(const [name,value] of Object.entries(values.tuning)) field(name in primary?'primary':/^(CORNER_|COURSE_|C[45]_|S_)/.test(name)?'corner':'advanced',name,value,primary[name]||name,values.help[name]);
     for(const [name,value] of Object.entries(values.environment)) field(name==='max_steer_deg'?'primary':'environment',name,value,environmentLabels[name]||primary[name]||name,environmentHints[name]);
     $('pid-trial').disabled=false;$('run').disabled=false;$('settings').requestSubmit();
   }catch(error){$('status').textContent=error.message;}
