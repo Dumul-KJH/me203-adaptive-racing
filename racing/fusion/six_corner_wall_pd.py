@@ -7,6 +7,7 @@ STRAIGHT_PWM = 0.38
 STRAIGHT_STEER_RATE_RAD_S = 1.5
 STRAIGHT_FRONT_CLEAR_M = 0.70
 STRAIGHT_BOOST_MAX_STEER_RAD = 0.22
+RIGHT_WALL_IMMEDIATE_M = 0.05
 
 
 class WallPDController(CourseController):
@@ -41,8 +42,15 @@ class WallPDController(CourseController):
     def step(self, sensors, track, now_s):
         previous_steer, previous_time = self._steer, self._prev_now
         command = super().step(sensors, track, now_s)
-        if (not self.terminal and command.motor_pwm > 0
-                and previous_time is not None and self._straight(self.debug)):
+        # Ease the normal near-right correction in on the approach.
+        # At close range, keep the original controller response.
+        soft_right_guard = (
+            self.phase == "APPROACH" and not self._s_right and not self.debug.turn_dir
+            and self.debug.near_wall == -1
+            and sensors.right.distance_m > RIGHT_WALL_IMMEDIATE_M
+        )
+        if (not self.terminal and command.motor_pwm > 0 and previous_time is not None
+                and (self._straight(self.debug) or soft_right_guard)):
             change = STRAIGHT_STEER_RATE_RAD_S * max(0.0, now_s - previous_time)
             self._steer = max(previous_steer - change,
                               min(previous_steer + change, command.steering_rad))
