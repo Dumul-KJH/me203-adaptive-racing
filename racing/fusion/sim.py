@@ -458,7 +458,7 @@ class Simulator:
         min_clear = (self._clearance(x, y, yaw, idx)
                      if s.initial_lateral_m or s.initial_yaw_rad else float("inf"))
         if trace is not None:
-            trace(0.0, x, y, yaw, 0.0, 0.0, 0.0, "INIT")
+            trace(0.0, x, y, yaw, 0.0, 0.0, 0.0, "INIT", 0.0)
         if min_clear < 0 and stop_on_collision:
             return SimResult(False, 0, [], 0.0, 1, min_clear, "collision")
         lap_times: List[float] = []
@@ -498,7 +498,7 @@ class Simulator:
             t += dt
 
             if trace is not None:
-                trace(t, x, y, yaw, v, applied_pwm, delta, self.controller.debug.mode)
+                trace(t, x, y, yaw, v, applied_pwm, delta, self.controller.debug.mode, command_steer)
 
             new_idx = tr.nearest(x, y, idx, 30)
             move = new_idx - idx

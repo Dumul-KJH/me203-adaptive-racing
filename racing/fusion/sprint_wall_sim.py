@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 from racing.fusion import sprint_wall_pd as profile
-from racing.fusion.params import HardwareParams
+from racing.fusion.params import FusionParams, HardwareParams
 from racing.fusion.sim import Arc, SimParams, Simulator, Straight
 
 
@@ -47,9 +47,12 @@ def apply_tuning(parser, assignments):
     return changes
 
 
+DEFAULT_STEERING_DEG = math.degrees(FusionParams().vehicle.max_steering_rad)
+
+
 def simulate(args, changes, trace=None):
     if not (30 <= args.width_cm <= 60 and 0 < args.side_angle_deg <= 90
-            and 0 < args.speed_mps <= 5 and abs(args.offset_cm) <= 40
+            and 0 < args.max_steer_deg <= 60 and 0 < args.speed_mps <= 5 and abs(args.offset_cm) <= 40
             and abs(args.yaw_deg) <= 90 and 0 <= args.noise_cm <= 10
             and 0 < args.seconds <= 600 and 1 <= args.laps <= 20):
         raise ValueError("simulator parameters outside supported range")
@@ -65,7 +68,7 @@ def simulate(args, changes, trace=None):
                     width_max_m=max(p.track.width_max_m, width)))
         sim = SimParams(
             camera_enabled=False, seed=args.seed, max_speed_mps=args.speed_mps,
-            max_steering_rad=p.vehicle.max_steering_rad,
+            max_steering_rad=math.radians(args.max_steer_deg),
             us_max_range_m=p.ultrasonic.max_range_m,
             us_cycle_s=3 * HardwareParams().ping_interval_s,
             min_moving_pwm=HardwareParams().min_moving_duty / 100,
@@ -91,6 +94,7 @@ def main(argv=None):
     parser.add_argument("--width-cm", type=float, default=45)
     parser.add_argument("--side-angle-deg", type=float, default=60)
     parser.add_argument("--speed-mps", type=float, default=1.45, help="estimated speed at full PWM")
+    parser.add_argument("--max-steer-deg", type=float, default=DEFAULT_STEERING_DEG)
     parser.add_argument("--offset-cm", type=float, default=0, help="initial offset, positive to the left")
     parser.add_argument("--yaw-deg", type=float, default=0, help="initial heading error, positive left")
     parser.add_argument("--noise-cm", type=float, default=.3)

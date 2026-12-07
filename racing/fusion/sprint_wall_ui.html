@@ -49,7 +49,7 @@ input[type=range]{flex:1;min-width:70px;accent-color:var(--lime);padding:0}outpu
 const $ = id => document.getElementById(id);
 const canvas = $('track'), pen = canvas.getContext('2d');
 const primary = {
-  WALL_KP:'P 게인', WALL_KI:'I 게인', WALL_KD:'D 게인',
+  max_steer_deg:'최대 앞바퀴 조향각 (°)', WALL_KP:'P 게인', WALL_KI:'I 게인', WALL_KD:'D 게인',
   LAUNCH_S:'출발 가속 시간 (초)', LAUNCH_PWM:'출발 PWM',
   NORMAL_PWM:'일반 PWM', NEAR_WALL_PWM:'근접 PWM', STRAIGHT_PWM:'직선 PWM'
 };
@@ -65,7 +65,7 @@ function field(group, name, value, label) {
   const input=document.createElement('input');
   row.className='field'; title.textContent=label;
   input.type='number'; input.step='any'; input.required=true; input.value=value;
-  input.name=name; input.dataset.group=group==='environment'?'environment':'tuning';
+  input.name=name; input.dataset.group=(group==='environment'||name==='max_steer_deg')?'environment':'tuning';
   input.title=name; row.append(title,input); $(group).append(row);
 }
 function fit(walls) {
@@ -83,7 +83,7 @@ function line(points, color, width, close=false) {
 }
 function draw(){
   if(!data) return;
-  const [t,x,y,yaw,v,pwm,steer,mode]=data.frames[frame];
+  const [t,x,y,yaw,v,pwm,steer,mode,requested]=data.frames[frame];
   pen.clearRect(0,0,canvas.width,canvas.height);
   for(const wall of data.walls) line(wall,'#788c9d',3,true);
   line(data.frames.slice(0,frame+1).filter((_,i)=>i%3===0||i===frame).map(f=>[f[1],f[2]]),'#8dbb55',2.5);
@@ -95,7 +95,7 @@ function draw(){
   pen.fillRect((length-rear-.035)*scale,-width*scale*.32,.018*scale,width*scale*.64);
   pen.restore();
   $('time').value=t.toFixed(2)+' s';
-  $('telemetry').textContent=mode+'  ·  '+v.toFixed(2)+' m/s  ·  PWM '+Math.round(pwm*100)+'%  ·  조향 '+(steer*180/Math.PI).toFixed(1)+'°';
+  $('telemetry').textContent=mode+'  ·  '+v.toFixed(2)+' m/s  ·  PWM '+Math.round(pwm*100)+'%  ·  조향 '+(steer*180/Math.PI).toFixed(1)+'° / 명령 '+(requested*180/Math.PI).toFixed(1)+'° (한계 '+data.max_steer_deg.toFixed(1)+'°)';
   $('timeline').value=frame;
 }
 function setPlaying(on){playing=on;last=null;$('play').textContent=on?'일시정지':'재생';}
@@ -132,7 +132,7 @@ async function init(){
     const response=await fetch('/settings');if(!response.ok)throw Error('설정을 불러오지 못했어요.');
     const values=await response.json();
     for(const [name,value] of Object.entries(values.tuning)) field(name in primary?'primary':'advanced',name,value,primary[name]||name);
-    for(const [name,value] of Object.entries(values.environment)) field('environment',name,value,environmentLabels[name]||name);
+    for(const [name,value] of Object.entries(values.environment)) field(name==='max_steer_deg'?'primary':'environment',name,value,environmentLabels[name]||primary[name]||name);
     $('run').disabled=false;$('settings').requestSubmit();
   }catch(error){$('status').textContent=error.message;}
 }

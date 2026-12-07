@@ -7,13 +7,13 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 
-from racing.fusion.sprint_wall_sim import simulate, tuning
+from racing.fusion.sprint_wall_sim import DEFAULT_STEERING_DEG, simulate, tuning
 
 
 ENVIRONMENT = {
     "width_cm": 45.0, "side_angle_deg": 60.0, "speed_mps": 1.45,
     "offset_cm": 0.0, "yaw_deg": 0.0, "noise_cm": .3,
-    "seed": 0, "laps": 3, "seconds": 30.0,
+    "max_steer_deg": DEFAULT_STEERING_DEG, "seed": 0, "laps": 3, "seconds": 30.0,
 }
 
 
@@ -66,13 +66,14 @@ class Dashboard(BaseHTTPRequestHandler):
             args = SimpleNamespace(**{**ENVIRONMENT, **environment})
             frames = []
 
-            def capture(t, x, y, yaw, speed, pwm, steer, mode):
-                frames.append([round(v, 5) for v in (t, x, y, yaw, speed, pwm, steer)] + [mode])
+            def capture(t, x, y, yaw, speed, pwm, steer, mode, requested):
+                frames.append([round(v, 5) for v in (t, x, y, yaw, speed, pwm, steer)] + [mode, round(requested, 5)])
 
             result, _, plant, track = simulate(args, edits, capture)
             self.send_json(200, {
                 "result": asdict(result), "frames": frames, "walls": track.walls,
                 "car": [plant.length_m, plant.width_m, plant.rear_overhang_m],
+                "max_steer_deg": math.degrees(plant.max_steering_rad),
             })
         except (ValueError, OverflowError) as exc:
             self.send_json(400, {"error": str(exc)})
