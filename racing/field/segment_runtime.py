@@ -109,19 +109,22 @@ def posterior_speed_cap(model,reference,pf,plan,nominal_speed):
 
 
 def upcoming_turn_consensus(model,states,horizon=.35):
-    """A shared upcoming map turn, not an exact pose or steering consensus."""
-    votes=[]
-    for q in states:
-        directions=set()
-        for ds in np.linspace(0.,horizon,8):
-            pos=(q[0]+ds)%model.total
-            for start,_,length,k in model.pieces:
-                if start<=pos<start+length and abs(k)>1e-9:
-                    directions.add(1 if k>0 else -1)
-        votes.append(next(iter(directions)) if len(directions)==1 else 0)
-    for direction in (1,-1):
-        if votes.count(direction)>=.875*len(votes):
-            return direction
+    """Same eight lookahead positions as before, vectorized across particles."""
+    positions=(states[:,0,None]+np.linspace(0.,horizon,8)[None,:])%model.total
+    positive=np.zeros(len(states),dtype=bool)
+    negative=np.zeros(len(states),dtype=bool)
+    for start,_,length,k in model.pieces:
+        if abs(k)<=1e-9:
+            continue
+        hits=np.any((positions>=start)&(positions<start+length),axis=1)
+        if k>0:
+            positive|=hits
+        else:
+            negative|=hits
+    if np.count_nonzero(positive&~negative)>=.875*len(states):
+        return 1
+    if np.count_nonzero(negative&~positive)>=.875*len(states):
+        return -1
     return 0
 
 
@@ -486,6 +489,7 @@ class EntryRacelineShadow:
         self.narrow=AngledSupervisor(NarrowEntryController(p),replace(sp,side_contact_m=NARROW_RAW_MIN))
         self.field_entry_open=False
         self.field_corner_ready=False
+        self.advisory_only=False
         self.guard=ProposalSafety(replace(sp),p.vehicle.max_steering_rad,straight_cap,pace)
         self.seed=seed
         self.filter=None
@@ -684,6 +688,17 @@ class EntryRacelineShadow:
             self.guard.history=list(self.entry_pace.history)
             self.guard.last_front=self.entry_pace.last_front
             return ShadowStep("TRACKING","moving_registration_candidate",base,base)
+        # After the hybrid handoff the independent sonar supervisor owns
+        # actuation. Do not run expensive map-only motion-recovery searches
+        # to justify an advisory command when localization is uncertain.
+        if self.advisory_only:
+            raw_front=sensors.front
+            self.localization_debug['advisory_only']=True
+            if localized:
+                planned=posterior_speed_cap(self.model,self.reference,self.filter,self.plan,v1)
+                self.localization_debug['map_speed_cap_pct']=float(max(25.,min(self.straight_cap,duty_for_speed(planned))))
+            if not localized or not (raw_front.fresh(now,.18) and raw_front.distance_m<=1.):
+                return ShadowStep('TRACKING','advisory_unavailable',STOP_REQUEST,STOP_REQUEST)
         angle,v=self.reference.command(xy,yaw,mean[0],v1,self.plan)
         degraded=False
         field_degraded=False
@@ -716,7 +731,9 @@ class EntryRacelineShadow:
                     localized=True
                     degraded=True
                     v=min(v,.317,float(np.quantile(proposals[:,1],.1)))
-        if self.simulation_timeout_guard is not None or self.field_pace is not None:
+        if self.advisory_only:
+            v=min(v,planned)
+        elif self.simulation_timeout_guard is not None or self.field_pace is not None:
             v=min(v,posterior_speed_cap(self.model,self.reference,self.filter,self.plan,v1))
         # Invert the provisional speed interpolation and use measured
         # symmetric steering cap. Motion commands remain proposals.
@@ -763,7 +780,7 @@ class EntryRacelineShadow:
             if not ok:
                 return stopped("degraded_"+detail)
         field_bridge=None
-        if self.field_map_guard is not None and self.entry_pace.front_timeouts>=2:
+        if not self.advisory_only and self.field_map_guard is not None and self.entry_pace.front_timeouts>=2:
             def field_bridge(recent):
                 pred=self.model.table.expected(self.filter.p,1)
                 compatible=float(self.filter.w[~np.isfinite(pred) | (pred>=.65)].sum())
@@ -771,6 +788,15 @@ class EntryRacelineShadow:
                 if compatible<.80 or not side_count:
                     return False,'map_or_side_mismatch'
                 return self.field_map_guard.check(self.filter,angle,previous_wheel,recent,v1,side_count)
+        if self.advisory_only:
+            # Only a bounded suggestion, never actuator permission. The
+            # hybrid's independent live sonar supervisor runs on every tick.
+            # Avoid proposing map steering in near-wall or missing-side cases.
+            side_ok=any(q.fresh(now,.18) and .09<=q.distance_m<=.30 for q in (sensors.left,sensors.right))
+            near=any(q.fresh(now,.18) and q.distance_m<.09 for q in (sensors.left,sensors.right))
+            if near or not side_ok:
+                return ShadowStep('TRACKING','advisory_side_unavailable',STOP_REQUEST,STOP_REQUEST)
+            return ShadowStep('TRACKING','map_advisory',cmd,cmd)
         if self.field_pace is not None and not localized:
             cmd=STOP_REQUEST
         guarded,reason=self.guard.check(sensors,now,cmd,localized,previous_duty,bridge,recovery,field_bridge,
