@@ -1,6 +1,6 @@
 import unittest,math
 from dataclasses import replace
-from racing.field.v3_pid_control import PIDTune,Feedback,CoursePID
+from racing.field.v3_pid_control import PIDTune,Feedback,CoursePID,FRONT_TERMINAL_CAP_M
 from racing.field.v2_trial import run
 from racing.field.supervisor import SupervisorStop
 from racing.field.angled_pace import V23PacePlan
@@ -39,7 +39,21 @@ class PIDTests(unittest.TestCase):
         c=self.controller()
         with self.assertRaisesRegex(SupervisorStop,'SIDE_CONTACT_LEFT|ANGLED_SIDE_STOP'):c.step(z(1,l=.035),1,60,0.)
         c=self.controller()
-        with self.assertRaisesRegex(SupervisorStop,'FRONT_CLEARANCE|ANGLED_FRONT_STOP'):c.step(z(1,f=.25),1,100,0.)
+        with self.assertRaisesRegex(SupervisorStop,'FRONT_CLEARANCE|ANGLED_FRONT_STOP'):c.step(z(1,f=.14),1,100,0.)
+    def test_race_terminal_cap_preserves_predictive_braking(self):
+        c=self.controller()
+        self.assertAlmostEqual(self.pace.budget(100)[1],.33905)
+        c.guard._pace_budget(100)
+        self.assertEqual(c.guard.sp.front_stop_m,FRONT_TERMINAL_CAP_M)
+        self.assertAlmostEqual(c.guard.sp.v_max_mps,self.pace.budget(100)[0])
+        self.assertAlmostEqual(c.guard.sp.front_age_credit_s,self.pace.budget(100)[2])
+        c.guard._pace_budget(30)
+        self.assertAlmostEqual(c.guard.sp.front_stop_m,self.pace.budget(30)[1])
+        c=self.controller()
+        cmd=c.step(z(1,f=.3236),1,100,0.)
+        self.assertLess(cmd.motor_pwm,.8)
+        self.assertEqual(c.debug['stop_threshold_m'],.15)
+        self.assertEqual(c.guard.sp.side_contact_m,.05)
     def test_clock_and_entry(self):
         c=self.controller()
         with self.assertRaisesRegex(SupervisorStop,'ECHO_CLOCK'):c.step(z(2),1)

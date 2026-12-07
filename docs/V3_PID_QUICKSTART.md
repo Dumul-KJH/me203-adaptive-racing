@@ -63,3 +63,15 @@ requested and mapped output, front bound and safety threshold. Use the printed
 run path for tar archive. No automated lap timing. Keep the V2.2 fallback
 branch intact. Fixed-observation replay and synthetic tests cannot prove
 physical completion or stability.
+
+### Experimental race terminal cap (operator request)
+
+Normal V3 PID race uses `min(dynamic stop budget, 0.15 m)` only for the
+terminal raw clearance gate. The independent predictive PWM limiter keeps
+the full dynamic budget plus its margin, and the velocity/echo-age bound
+is unchanged. Narrow-entry and motor-off preflight checks are unchanged;
+`profile_reserve_m` is still the full planning reserve, not the terminal cap.
+`race_front_terminal_cap_m` reports the new cap. Side limits are unchanged.
+15 cm is not a validated stopping distance at high speed: latency alone
+can exceed it. This is an experimental change; verify lower-cap behavior
+and measured high-duty stopping in a clear area before high-cap use.

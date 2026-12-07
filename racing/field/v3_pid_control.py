@@ -12,6 +12,18 @@ from racing.field.v2_control import V2Safety, Nominal
 from racing.field.supervisor import SupervisorStop
 
 DIRECTIONS=(1,1,1,1,-1,1)
+FRONT_TERMINAL_CAP_M=.15
+
+
+class PIDFrontSafety(V2Safety):
+    """Experimental race-only terminal threshold cap, not a braking bound.
+
+    Keep full velocity/age correction and conservative predictive pacing.
+    A 15 cm terminal threshold cannot guarantee stopping at high speed.
+    """
+    def _pace_budget(self,duty):
+        super()._pace_budget(duty)
+        self.sp.front_stop_m=min(self.sp.front_stop_m,FRONT_TERMINAL_CAP_M)
 
 @dataclass(frozen=True)
 class PIDTune:
@@ -67,7 +79,7 @@ class CoursePID:
         self.shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=entry_cap,straight_cap=pace.straight_pct,corner_cap=pace.corner_pct,field_pace=pace)
         self.entry=HybridControl(self.field,self.shadow,pace,self.limit,segment_only=True)
         self.detector=self.field.normal.inner
-        self.guard=V2Safety(Nominal(p),replace(sp,side_contact_m=max(.05,sp.side_contact_m)),pace)
+        self.guard=PIDFrontSafety(Nominal(p),replace(sp,side_contact_m=max(.05,sp.side_contact_m)),pace)
         self.pid=Feedback();self.last=None;self.stamps={};self.history=[];self.corner=0;self.turn=0;self.turn_start=None;self.open_seen=False;self.last_front=None;self.front_slope=0.;self.side_samples={};self.side_slopes={};self.debug={}
 
     def _front_cap(self,f,now,target):

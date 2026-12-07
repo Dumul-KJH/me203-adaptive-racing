@@ -5,7 +5,7 @@ import argparse,json,math
 from dataclasses import asdict
 from pathlib import Path
 from racing.field.v2_trial import resolve,preflight,run,digest,NAMES
-from racing.field.v3_pid_control import CoursePID,PIDTune
+from racing.field.v3_pid_control import CoursePID,PIDTune,FRONT_TERMINAL_CAP_M
 from racing.field.hardware import open_hardware
 from racing.field.recorder import RunRecorder,new_run_dir
 
@@ -46,18 +46,19 @@ def main(argv=None):
         hw=open_hardware(args.pc_fake,dry=True,motor=False,sensors=NAMES,camera=False,max_range_m=1.,hw=hwparams)
         if hw.fake:hw.world.front_m=.95
         result=preflight(hw,p,sp,smap,pace,entry,probe=check)
-        result['pid_probe_max_ms']=result.pop('estimator_max_ms');result['coast_calibration_m']={'30':pace.coast30_user_m,'80_provisional':pace.coast80_user_m,'100':pace.coast100_user_m};print('PREFLIGHT:',json.dumps(result),flush=True)
+        result['pid_probe_max_ms']=result.pop('estimator_max_ms');result['race_front_terminal_cap_m']=FRONT_TERMINAL_CAP_M;result['coast_calibration_m']={'30':pace.coast30_user_m,'80_provisional':pace.coast80_user_m,'100':pace.coast100_user_m};print('PREFLIGHT:',json.dumps(result),flush=True)
     finally:
         if hw is not None:hw.close()
     if args.preflight:return 0
     if args.drive:
+        print('EXPERIMENTAL: race front terminal cap 15 cm; predictive braking budget unchanged; not a validated high-speed stopping distance.',flush=True)
         print('V3 PID target caps:',entry,pace.straight_pct,pace.corner_pct,'tune:',json.dumps(asdict(tune)),flush=True)
         if input('Clear track; type GO to start: ').strip()!='GO':return 1
     folder=new_run_dir(Path('logs/field'),'v3pid-'+args.label);hw=rec=None;result={'end_reason':'exception'}
     try:
         hw=open_hardware(args.pc_fake,dry=not args.drive,motor=args.drive,sensors=NAMES,camera=False,max_range_m=1.,hw=hwparams)
         if hw.fake:hw.world.front_m=.95
-        rec=RunRecorder(folder,metadata=dict(tool='v3_pid_trial',profile=args.profile,dry=not args.drive,entry_cap=entry,pace=asdict(pace),tune=asdict(tune),measurements_sha256=digest(raw),measurements=raw,physical_completion_verified=False),clock=hw.clock,video=False)
+        rec=RunRecorder(folder,metadata=dict(tool='v3_pid_trial',profile=args.profile,dry=not args.drive,entry_cap=entry,race_front_terminal_cap_m=FRONT_TERMINAL_CAP_M,pace=asdict(pace),tune=asdict(tune),measurements_sha256=digest(raw),measurements=raw,physical_completion_verified=False),clock=hw.clock,video=False)
         print('LOG:',folder,flush=True);result=run(hw,rec,p,hwparams,sp,smap,pace,entry,args.seconds,controller_factory=factory,controller_name='v3pid')
     finally:
         try:
