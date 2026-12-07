@@ -814,9 +814,12 @@ class AngledController:
                     # the raw front stop, speed, and timeout decisions.
                     front_support=(front is not None and front>.65) or (
                         f.status==RangeStatus.TIMEOUT and front_far)
-                    if (self._segment_c6_relaxed and outer>=.23 and
+                    if (self._segment_c6_relaxed and outer>=.20 and
                             front_support and
                             gap is not None and gap>c.corner_full_lock_gap_m):
+                        # Exit hysteresis: the measured S-fast-04 outer ray
+                        # fell from .24 to .21 m while the front stayed clear.
+                        # Do not reapply full lock merely at the .23 m threshold.
                         goal=min(goal,.66*limit)
             mode = "ANGLED_CORNER"
             d.turn_dir, d.turn_source = turn, "ultrasonic"
