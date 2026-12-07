@@ -12,7 +12,7 @@ def pick_command(base, proposal, debug, localization, *, max_steer=.384):
     if base.motor_pwm <= 0:
         return base, 'baseline_stop_or_recheck'
     if (proposal is None or proposal.state != 'TRACKING'
-            or proposal.reason != 'shadow_guard_pass'
+            or proposal.reason not in ('shadow_guard_pass','map_advisory')
             or not localization.get('localized',False)):
         return base, 'sonar_feedback'
     if (getattr(debug,'stop_reason','') or getattr(debug,'latched','')
@@ -32,6 +32,26 @@ def pick_command(base, proposal, debug, localization, *, max_steer=.384):
     # Small map correction only where independent local guidance agrees.
     angle=max(-max_steer,min(max_steer,base.steering_rad+.35*diff))
     return replace(base,motor_pwm=min(base.motor_pwm,candidate.motor_pwm),steering_rad=angle),'hybrid_raceline'
+
+
+def limit_hybrid_pace(cmd,previous_duty,dt,now,localization,last_cap,last_cap_at,
+                      accel_pct_s=100.):
+    """Map speed advisory is independent of steering arbitration.
+    Retain recent deceleration advice over a brief map dropout; never
+    increase a baseline command or override zero drive.
+    """
+    cap=localization.get('map_speed_cap_pct') if localization.get('localized') else None
+    if cap is not None and math.isfinite(cap) and 25.<=cap<=100.:
+        last_cap=float(cap)
+        last_cap_at=now
+    valid=last_cap is not None and last_cap_at is not None and 0<=now-last_cap_at<=.35
+    target=cmd.motor_pwm*100.
+    if target>0.:
+        if valid:
+            target=min(target,last_cap)
+        # No instant acceleration on the change from map to sonar control.
+        target=min(target,max(25.,previous_duty+accel_pct_s*max(0.,min(dt,.10))))
+    return replace(cmd,motor_pwm=target/100.),last_cap,last_cap_at
 
 
 def returned_pair(z,now):
@@ -54,6 +74,11 @@ class HybridControl:
         self.last_proposal=None
         self.last_map_reason='not_started'
         self.last_mode='ENTRY'
+        self.last_map_cap=None
+        self.last_map_cap_at=None
+        self.last_base_duty=None
+        self.last_map_ms=0.
+        self.last_sonar_ms=0.
 
     def _start_normal(self,now,previous_duty,previous_wheel):
         n=self.normal
@@ -73,7 +98,10 @@ class HybridControl:
 
     def step(self,z,now,previous_duty,previous_wheel):
         from racing.interfaces import TrackState, STOP_REQUEST
+        from time import perf_counter
         from racing.field.supervisor import SupervisorStop
+        dt=.032 if self.last_now is None else now-self.last_now
+        self.last_now=now
         self.history=[(t,d) for t,d in self.history if now-t<=self.pace.history_s]
         self.history.append((now,previous_duty))
         # Reuse the proven entrance topology gate, NOT a single pair.
@@ -85,7 +113,11 @@ class HybridControl:
                 and self.shadow.field_corner_ready and returned_pair(z,now)):
             self._start_normal(now,previous_duty,previous_wheel)
         proposal=None
+        self.last_map_ms=0.
+        self.last_sonar_ms=0.
         if not self.shadow_disabled:
+            self.shadow.advisory_only=self.normal_started
+            map_start=perf_counter()
             try:
                 proposal=self.shadow.step(z,now,previous_duty,previous_wheel)
             except Exception as exc:
@@ -93,6 +125,7 @@ class HybridControl:
                     raise
                 self.shadow_disabled=True
                 self.last_map_reason='map_exception:'+repr(exc)
+            self.last_map_ms=(perf_counter()-map_start)*1000.
             if proposal is not None:
                 self.last_map_reason=proposal.reason
                 if proposal.state=='STOP':
@@ -118,7 +151,10 @@ class HybridControl:
         n._history=list(self.history)
         n._applied_pct=previous_duty
         n.inner._steer=previous_wheel
+        sonar_start=perf_counter()
         base=n.step(z,TrackState(now),now)
+        self.last_sonar_ms=(perf_counter()-sonar_start)*1000.
+        self.last_base_duty=base.motor_pwm*100.
         # Preserve actual raw contact/close-front veto from either controller.
         if proposal is not None and proposal.state=='STOP' and (
                 proposal.reason.startswith(('side_contact_','sensor_fault_','front_clearance','front_fault','clock_or_loop_gap','echo_clock'))
@@ -128,5 +164,8 @@ class HybridControl:
                 or proposal.reason.startswith('entry_supervisor:SENSOR_FAULT')):
             raise SupervisorStop('hybrid_safety:'+proposal.reason)
         cmd,reason=pick_command(base,proposal,n.debug,self.shadow.localization_debug,max_steer=self.max_steer)
+        cmd,self.last_map_cap,self.last_map_cap_at=limit_hybrid_pace(
+            cmd,previous_duty,dt,now,self.shadow.localization_debug if proposal is not None else {},
+            self.last_map_cap,self.last_map_cap_at)
         self.last_mode=reason
         return cmd,'HYBRID_RACE' if reason=='hybrid_raceline' else 'SONAR_RACE',reason,proposal
