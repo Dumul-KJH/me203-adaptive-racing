@@ -2,6 +2,14 @@
 
     python3 -m racing.side_sonar.run                 # dry: sensors and decisions only, no motion
     python3 -m racing.side_sonar.run --drive --laps 3
+    python3 -m racing.side_sonar.run --drive --from-line   # line -> red/green light -> racing
+
+--from-line runs racing/course/line_tracing_low_mount.main unchanged (its own servo
+centre 94 for line following, its own options: anything this parser does not know is
+passed to it). On GO it stops the motor, closes its camera and calls on_green(car, dry);
+racing then starts at once with the same Car, re-centred to this config's servo centre,
+on the straight before C1 (first straight length unknown). Racing options are checked
+before the line stage starts.
 
 Hardware comes from the existing team code (not redefined here):
     motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 85 deg
@@ -158,7 +166,22 @@ def check_line_constants(cfg: SideSonarConfig, line):
     return problems
 
 
-def run(args) -> str:
+def preflight(args):
+    """Config, controller and Car-constant checks (raises SystemExit); returns the config."""
+    cfg = build_config(args)
+    try:
+        SideSonarController(cfg, start_corner=args.start_corner)     # validates the config
+    except ValueError as exc:
+        raise SystemExit(f"racing config: {exc}")
+    from racing.course import line_tracing_low_mount as line
+    problems = check_line_constants(cfg, line)
+    if problems:
+        raise SystemExit("config does not match the Car code: " + "; ".join(problems))
+    return cfg
+
+
+def run(args, car=None, line_dry=None) -> str:
+    """Race. car: the open Car from the line stage (on_green hand-off), not closed here."""
     cfg = build_config(args)
     controller = SideSonarController(cfg, start_corner=args.start_corner,
                                      finish_after_corners=len(cfg.course.order) * args.laps if args.laps else None,
@@ -172,17 +195,20 @@ def run(args) -> str:
         raise SystemExit("config does not match the Car code: " + "; ".join(problems))
     hw = replace(HardwareParams(), ping_interval_s=args.ping_interval)
     dry = not args.drive
+    own_car = car is None
+    if not own_car and bool(line_dry) != dry:
+        raise RuntimeError(f"line stage dry={line_dry} but racing dry={dry}")
 
     folder = Path(args.log_dir) / time.strftime("%Y%m%d-%H%M%S")
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "meta.json").write_text(json.dumps({
         "tool": "side_sonar.run", "dry": dry, "args": vars(args), "git_sha": git_sha(),
-        "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s,
+        "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s, "from_line": not own_car,
         "validated_on_car": False}, indent=1, default=str))
     print("log:", folder, "dry:", dry, "servo centre:", cfg.servo.center_deg, "deg", flush=True)
 
     import RPi.GPIO as GPIO
-    car = sonar = None
+    sonar = None
     step_times = []
     timer = LapTimer(len(cfg.course.order), args.start_corner)
     end = "exception"
@@ -190,12 +216,17 @@ def run(args) -> str:
     writer = csv.DictWriter(log_file, fieldnames=CSV_FIELDS)
     writer.writeheader()
     try:
-        car = line.Car(dry, cfg.servo.center_deg, cfg.servo.range_deg)
+        if own_car:
+            car = line.Car(dry, cfg.servo.center_deg, cfg.servo.range_deg)
+        else:
+            car.drive(0)
+            # The line stage follows with its own centre; racing uses this config's.
+            car.center, car.steer_range = cfg.servo.center_deg, cfg.servo.range_deg
         GPIO.setmode(GPIO.BCM)
         sonar = UltrasonicReader(GPIO, {"left": hw.left_pins, "right": hw.right_pins}, hw, cfg.sensors.max_range_m)
         car.steer(0.0)
         car.drive(0)
-        if args.start_delay > 0:
+        if own_car and args.start_delay > 0:      # after GO: start at once
             time.sleep(args.start_delay)
         latest = {"left": None, "right": None}
         start = time.monotonic()
@@ -239,8 +270,9 @@ def run(args) -> str:
                 car.steer(0.0)
         finally:
             log_file.close()
-            if car is not None:
+            if car is not None and own_car:
                 car.close()        # also calls GPIO.cleanup() for a real (not dry) car
+                                   # (from the line stage: its own finally closes the Car)
             if sonar is not None and dry:
                 sonar.close()
     if timer.end_s is None and step_times:
@@ -275,7 +307,12 @@ def parse_args(argv=None):
     ap.add_argument("--ping-interval", type=float, default=0.010,
                     help="minimum time between pings (s); E1 2026-12-07: 0.010 with L/R alternation is clean")
     ap.add_argument("--log-dir", default="logs/side_sonar")
-    args = ap.parse_args(argv)
+    ap.add_argument("--from-line", action="store_true",
+                    help="start with the line-tracing and traffic-light stage, race on green")
+    args, line_args = ap.parse_known_args(argv)
+    if line_args and not args.from_line:
+        ap.error("unrecognized arguments: " + " ".join(line_args))
+    args.line_args = line_args
     if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:
         ap.error("laps >= 0, max-run-s > 0 and ping-interval > 0 required")
     if args.servo_center is not None and not SERVO_CENTER_RANGE[0] <= args.servo_center <= SERVO_CENTER_RANGE[1]:
@@ -283,8 +320,23 @@ def parse_args(argv=None):
     return args
 
 
-def main(argv=None):
-    run(parse_args(argv))
+def line_argv(args):
+    """Arguments for line_tracing_low_mount.main: dry unless --drive, then the pass-through."""
+    return ([] if args.drive else ["--dry"]) + list(args.line_args)
+
+
+def main(argv=None, line_main=None):
+    args = parse_args(argv)
+    if not args.from_line:
+        run(args)
+        return
+    preflight(args)                              # fail before the line stage, not at GO
+    if line_main is None:
+        from racing.course.line_tracing_low_mount import main as line_main
+    ends = []
+    line_main(argv=line_argv(args), on_green=lambda car, dry: ends.append(run(args, car, dry)))
+    if not ends:
+        print("line stage ended without GO: no racing", flush=True)
 
 
 if __name__ == "__main__":

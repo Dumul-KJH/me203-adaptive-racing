@@ -641,3 +641,114 @@ class BenchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FromLineTest(unittest.TestCase):
+    """Line stage -> racing hand-off with fake hardware modules (no Pi, no camera)."""
+
+    def setUp(self):
+        import sys
+        import tempfile
+        import time as _time
+        self.tmp = tempfile.TemporaryDirectory()
+        events = self.events = []
+
+        class FakeCar:
+            def __init__(self, dry, center=94, steer_range=45):
+                self.dry, self.center, self.steer_range = dry, center, steer_range
+                self.closed = False
+                self.angles = []
+
+            def steer(self, u):
+                angle = max(45, min(135, self.center + self.steer_range * u))
+                self.angles.append(angle)
+                return angle
+
+            def drive(self, duty):
+                events.append(("drive", duty))
+
+            def close(self):
+                self.closed = True
+
+        class FakeReader:
+            def __init__(self, gpio, pins, hw, max_range):
+                events.append(("sonar_pins", tuple(sorted(pins))))
+
+            def read(self, name):
+                return RangeSample(_time.monotonic(), RangeStatus.OK, 0.19)
+
+            def close(self):
+                events.append(("sonar_close",))
+
+        gpio = types.SimpleNamespace(BCM="BCM", setmode=lambda mode: events.append(("setmode", mode)))
+        line = types.SimpleNamespace(Car=FakeCar, STEER_DIR=1, SERVO_LIMIT=(45, 135))
+        sonar_mod = types.SimpleNamespace(UltrasonicReader=FakeReader)
+        rpi = types.ModuleType("RPi")
+        rpi.GPIO = gpio
+        self.FakeCar = FakeCar
+        self.saved = {k: sys.modules.get(k) for k in
+                      ("RPi", "RPi.GPIO", "racing.course.line_tracing_low_mount", "racing.fusion.sonar")}
+        sys.modules.update({"RPi": rpi, "RPi.GPIO": gpio,
+                            "racing.course.line_tracing_low_mount": line, "racing.fusion.sonar": sonar_mod})
+        import racing.course
+        self.saved_attr = getattr(racing.course, "line_tracing_low_mount", None)
+        racing.course.line_tracing_low_mount = line
+
+    def tearDown(self):
+        import sys
+        import racing.course
+        for k, v in self.saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+        if self.saved_attr is None:
+            if hasattr(racing.course, "line_tracing_low_mount"):
+                del racing.course.line_tracing_low_mount
+        else:
+            racing.course.line_tracing_low_mount = self.saved_attr
+        self.tmp.cleanup()
+
+    def test_line_args_pass_through_only_with_from_line(self):
+        from racing.side_sonar.run import line_argv
+        args = parse_args(["--from-line", "--curve-outside-cm", "2.0"])
+        self.assertEqual(line_argv(args), ["--dry", "--curve-outside-cm", "2.0"])
+        self.assertEqual(line_argv(parse_args(["--from-line", "--drive"])), [])
+        with self.assertRaises(SystemExit):
+            parse_args(["--curve-outside-cm", "2.0"])
+
+    def test_green_hands_the_line_car_to_racing(self):
+        from racing.side_sonar.run import main
+        seen = {}
+
+        def fake_line_main(argv, on_green):
+            seen["argv"] = argv
+            car = self.FakeCar(True)                # line stage: its own centre 94
+            on_green(car, True)
+            seen["car"] = car
+
+        main(["--from-line", "--max-run-s", "0.15", "--log-dir", self.tmp.name], line_main=fake_line_main)
+        car = seen["car"]
+        self.assertEqual(seen["argv"], ["--dry"])
+        self.assertEqual(car.center, CFG.servo.center_deg)       # re-centred for racing
+        self.assertFalse(car.closed)                             # the line stage closes it
+        self.assertIn(("sonar_close",), self.events)             # dry: racing closes its sonar
+        import json
+        from pathlib import Path
+        folders = list(Path(self.tmp.name).iterdir())
+        self.assertEqual(len(folders), 1)
+        self.assertTrue(json.loads((folders[0] / "meta.json").read_text())["from_line"])
+        self.assertTrue((folders[0] / "laps.json").exists())
+
+    def test_dry_mismatch_is_refused(self):
+        from racing.side_sonar.run import run
+        with self.assertRaises(RuntimeError):
+            run(parse_args(["--from-line", "--drive", "--log-dir", self.tmp.name]), self.FakeCar(True), True)
+
+    def test_bad_racing_option_fails_before_the_line_stage(self):
+        from racing.side_sonar.run import main
+        called = []
+        with self.assertRaises(SystemExit):
+            main(["--from-line", "--tune", '{"outer_close_m": 0.5}'],
+                 line_main=lambda argv, on_green: called.append(argv))
+        self.assertEqual(called, [])
