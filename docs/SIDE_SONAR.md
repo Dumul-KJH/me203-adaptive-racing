@@ -190,9 +190,11 @@ python3 -m racing.side_sonar.run --drive --from-line --curve-follow --recover-li
 | 버전 | 커밋 | 내용 | 실행 |
 |---|---|---|---|
 | 12 V | `d9a8222` | 12 V 마지막 버전. 전압 보정 없음, S 조향 풀기 1.0 | `git checkout d9a8222` 후 기존 명령 그대로 |
-| 13 V | `bd7dd89` | 13 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 (1단계) | `git checkout bd7dd89` 후 기존 명령 그대로(기본 13 V) |
+| 13 V (정지 0.3 cm) | `bd7dd89` | 13 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 (1단계) | `git checkout bd7dd89` 후 기존 명령 그대로(기본 13 V) |
+| 13 V (정지 0.2 cm) | `1abf9c4` | 위와 같고 라인 정지만 2.7% 감속 | `git checkout 1abf9c4` 후 기존 명령 + `--battery-v 13` |
 | 14 V | `5463aba` | 14 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 + S 전환 앞당김 (2단계) | `git checkout 5463aba` 후 기존 명령 그대로(기본 14 V) |
 
+- `1abf9c4`의 14 V 동작(기본값)은 `5463aba`와 같다.
 - 최신 코드에서 `--battery-v 13`은 `bd7dd89`와 같은 duty와 S 규칙으로 돌고, 라인 감속만 4% → 2.7%(12 V보다 0.2 cm 앞)로 줄었다.
 - 최신 코드에서 `--battery-v 12`는 duty와 속도 모델은 12 V와 같지만 S 조향 풀기는 0.7이다. 12 V 상태를 정확히 되돌리려면 `d9a8222`로 checkout한다.
 - 다른 커밋으로 옮긴 뒤에는 `git log --oneline -1`로 어느 버전인지 확인한다.
