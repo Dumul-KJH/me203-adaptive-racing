@@ -202,6 +202,8 @@ class PacedSupervisor(AngledSupervisor):
         self._arc_key=None
         self._arc_stamps=None
         self._arc_count=0
+        self._segment_flow_count=0
+        self._segment_flow_stamps=None
         self._arc_outer=None
         self._arc_pred=0.
         self._corner_phase=""
@@ -556,6 +558,25 @@ class PacedSupervisor(AngledSupervisor):
                 self._corner_phase="corner_arc"
                 self._exit_armed_until=now+.25
                 return target,"corner_arc_boost",False
+        # Distinct stable outer-wall observations justify intermediate
+        # pace, not the 80% arc boost. The usual raw safety gate still
+        # governs the command and the retained recent-duty budget.
+        if isinstance(p,SegmentFastPacePlan):
+            steady=(d>=.12 and self._arc_pred>=.12 and gap is not None and gap>.085
+                    and self._pace_recent_pct<=60. and f.distance_m>.70
+                    and now-self.inner._turn_started>=.25
+                    and self._eligible_front(f,now,max(50.,self._pace_recent_pct),.15))
+            if steady:
+                stamps=(outer.captured_at_s,f.captured_at_s)
+                if self._segment_flow_stamps is None or all(a>b for a,b in zip(stamps,self._segment_flow_stamps)):
+                    self._segment_flow_count+=1
+                    self._segment_flow_stamps=stamps
+                if self._segment_flow_count>=2:
+                    self._corner_phase="corner_steady"
+                    return min(50.,p.corner_pct),"segment_steady_50",False
+            else:
+                self._segment_flow_count=0
+                self._segment_flow_stamps=None
         self._corner_phase="corner_entry"
         return entry,"corner_entry_limit",False
 
@@ -752,6 +773,15 @@ class PacedSupervisor(AngledSupervisor):
             self._straight_count=0
             self._straight_stamps=None
             return base_pct,"base_stop",False
+        if (isinstance(p,SegmentFastPacePlan) and b.turn_dir==1
+                and getattr(self.inner,'_segment_c6',False)
+                and getattr(self.inner,'_segment_c6_relaxed',False)):
+            # A relaxed C6 exit is not an ordinary high-curvature arc.
+            # Do not re-arm the arc boost if steering briefly increases.
+            self._clear_arc()
+            self._straight_count=0
+            self._straight_stamps=None
+            return base_pct,"segment_c6_exit_align",False
         if p.early_turn_enabled and self.inner._lead_active and not b.turn_dir:
             self._clear_exit_flow()
             self._clear_arc()
