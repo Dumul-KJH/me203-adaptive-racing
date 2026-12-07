@@ -17,14 +17,17 @@ from racing.simulation.measured_track import Dimensions
 from racing.simulation.segment_raceline import generate
 from racing.simulation.segment_timeout_guard import MapTimeoutGuard
 
-ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('control',type=Path);ap.add_argument('--measurements',type=Path,default=Path('config/field_measurements.json'));args=ap.parse_args()
+ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('control',type=Path);ap.add_argument('--measurements',type=Path,default=Path('config/field_measurements.json'));ap.add_argument('--segment-only',action='store_true');args=ap.parse_args()
 data=corrected_copy(json.loads(args.measurements.read_text()));p,hw,sp,smap=resolve_m1(data,AngledTuning())
 row=next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)
 pace=FastPacePlan(straight_pct=80,corner_pct=50,speed30_mps=float(row['speed_mps']),cycle_s=float(data['ultrasonic']['cycle_period_s']),read_p95_s=float(data['ultrasonic']['read_ms_p95'])/1000.,early_turn_enabled=1)
-dim=Dimensions(width=.42);model=LocalMap(dim);ref=Reference(generate(margin=.075))
-shadow=EntryRacelineShadow(model,ref,p,replace(sp),entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace,field_map_guard=MapTimeoutGuard(model,dim))
-hybrid=HybridControl(FieldController(p,sp,pace),shadow,pace,p.vehicle.max_steering_rad)
-counts=Counter();prev_duty=prev_wheel=0.;max_ms=0.;stop=None;last=None;overruns=0;states=[];last_cmd=None;last_step=None
+if args.segment_only:
+    shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace)
+else:
+    dim=Dimensions(width=.42);model=LocalMap(dim);ref=Reference(generate(margin=.075))
+    shadow=EntryRacelineShadow(model,ref,p,replace(sp),entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace,field_map_guard=MapTimeoutGuard(model,dim))
+hybrid=HybridControl(FieldController(p,sp,pace),shadow,pace,p.vehicle.max_steering_rad,segment_only=args.segment_only)
+counts=Counter();prev_duty=prev_wheel=0.;max_ms=0.;stop=None;last=None;overruns=0;states=[];last_cmd=None;last_step=None;c6_relaxed_rows=0
 def recorded_rows():
     with args.control.open() as f:
         yield from csv.DictReader(f)
@@ -48,11 +51,12 @@ for r in recorded_rows():
     except SupervisorStop as exc:stop=exc.reason;break
     elapsed=(time.perf_counter()-begin)*1000;max_ms=max(max_ms,elapsed);overruns+=elapsed>50
     counts[reason]+=1
+    c6_relaxed_rows+=bool(getattr(hybrid.normal.inner,'_segment_c6_relaxed',False))
     last_cmd=cmd;last_step=r['step']
     if state!=last:
         print('STATE',state,reason,'step',r['step']);states.append(state);last=state
     # Important: replay original commands only, not counterfactual motion.
     prev_duty=float(detail.get('applied_duty',float(r['motor_pwm'])*100))
     prev_wheel=float(detail.get('mapped_wheel_rad',r['steering_rad']))
-print(json.dumps(dict(rows=sum(counts.values()),states=states,reason_counts=counts,stop=stop,map_reason=hybrid.last_map_reason,normal_started=hybrid.normal_started,compute_ms_max=max_ms,over_50ms=overruns,last_step=last_step,last_command=None if last_cmd is None else {'pwm':last_cmd.motor_pwm,'steering':last_cmd.steering_rad},front_wait=hybrid.front_wait is not None,entry_recheck=shadow.entry_recheck_since is not None,closed_loop=False,physical_test=False),indent=2))
+print(json.dumps(dict(rows=sum(counts.values()),states=states,reason_counts=counts,stop=stop,map_reason=hybrid.last_map_reason,normal_started=hybrid.normal_started,compute_ms_max=max_ms,over_50ms=overruns,c6_relaxed_rows=c6_relaxed_rows,last_step=last_step,last_command=None if last_cmd is None else {'pwm':last_cmd.motor_pwm,'steering':last_cmd.steering_rad},front_wait=hybrid.front_wait is not None,entry_recheck=shadow.entry_recheck_since is not None,closed_loop=False,physical_test=False),indent=2))
 raise SystemExit(2 if stop or not hybrid.normal_started or overruns else 0)
