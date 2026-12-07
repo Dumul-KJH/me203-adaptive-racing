@@ -218,6 +218,25 @@ class CornerTest(unittest.TestCase):
         drv.run(10, *straight_ranges(-0.03))             # 0.72 s: launch over
         self.assertLessEqual(drv.last.duty_pct, CFG.tuning.approach_duty)
 
+    def test_launch_holds_the_first_right_wall_reading(self):
+        # Hand-off 4 cm left of the lane centre: launch keeps that line, lane keeping would pull right.
+        left0, right0 = straight_ranges(0.04)
+        c = SideSonarController(CFG, launch_s=0.5)
+        drv = Driver(c)
+        d = drv.run(6, left0, right0)
+        self.assertTrue(c.launching(drv.t))
+        self.assertAlmostEqual(d.curvature, 0.0, places=6)
+        self.assertLess(SideSonarController(CFG).step(0.0, ok(0.0, left0), ok(0.0, right0)).curvature, 0.0)
+        # Drifting away from the right wall: steer back right (the left reading is not used).
+        left_c, _ = straight_ranges(-0.10)
+        _, right_far = straight_ranges(0.06)
+        d = drv.run(4, left_c, right_far)
+        self.assertLess(d.curvature, 0.0)
+        self.assertEqual(d.duty_pct, CFG.tuning.max_duty)
+        drv.run(10, left0, right0)                       # 0.72 s: launch over, lane keeping
+        self.assertFalse(c.launching(drv.t))
+        self.assertLess(drv.last.curvature, 0.0)
+
     def test_launch_ends_at_the_first_corner(self):
         c = SideSonarController(CFG, launch_s=2.0)
         drv = Driver(c)
@@ -708,6 +727,7 @@ class FromLineTest(unittest.TestCase):
                 events.append(("sonar_pins", tuple(sorted(pins))))
 
             def read(self, name):
+                events.append(("ping", name))
                 return RangeSample(_time.monotonic(), RangeStatus.OK, 0.19)
 
             def close(self):
@@ -754,9 +774,10 @@ class FromLineTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(["--curve-outside-cm", "2.0"])
 
-    def test_launch_is_opt_in(self):
-        # line_tracing already sprints 0.5 s at 100 % on green before the hand-off
-        self.assertEqual(parse_args(["--from-line"]).launch_s, 0.0)
+    def test_launch_default_only_after_the_line_stage(self):
+        # line_tracing hands off at green without its blind sprint; the racing launch replaces it
+        self.assertEqual(parse_args(["--from-line"]).launch_s, 0.5)
+        self.assertEqual(parse_args([]).launch_s, 0.0)
         self.assertEqual(parse_args(["--from-line", "--launch-s", "0.3"]).launch_s, 0.3)
         with self.assertRaises(SystemExit):
             parse_args(["--launch-s", "5"])
@@ -768,7 +789,7 @@ class FromLineTest(unittest.TestCase):
         def fake_line_main(argv, on_green):
             seen["argv"] = argv
             car = self.FakeLineCar(True)            # line stage: its own centre 94
-            car.drive(100)                          # GO sprint still running
+            car.drive(0)                            # stopped at the light
             on_green(car, True)
             seen["car"] = car
 
@@ -777,8 +798,10 @@ class FromLineTest(unittest.TestCase):
         self.assertEqual(seen["argv"], ["--dry"])
         self.assertEqual(car.angles[0], CFG.servo.center_deg)    # steered around 85, not 94
         drives = [d for e, *d in self.events if e == "drive"]
-        self.assertEqual(drives[0], [100])
-        self.assertNotEqual(drives[1], [0])                      # no stop at the hand-off
+        self.assertEqual(drives[1], [CFG.tuning.max_duty])       # launch right after green
+        pings = [e[1] for e in self.events if e[0] == "ping"]
+        self.assertGreaterEqual(len(pings), 6)
+        self.assertEqual(pings[:6], ["right", "right", "left"] * 2)   # whole run inside the launch
         self.assertFalse(car.closed)                             # the line stage closes it
         self.assertIn(("sonar_close",), self.events)             # dry: racing closes its sonar
         import json

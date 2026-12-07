@@ -6,11 +6,13 @@
 
 --from-line runs racing/course/line_tracing.main (B's downward line tracing, its own
 servo centre 94 and its own options: anything this parser does not know is passed to it,
-e.g. --center --curve-follow --recover-line). On GO it drives straight at SPEED_GO (100)
-for GO_DRIVE_S (0.5 s), closes its camera and calls on_green(car, dry) with the motor still
-running; racing then starts at once with the same Car, steered around this config's servo
-centre (RecenteredCar), on the straight before C1 (first straight length unknown). Racing
-options are checked before the line stage starts.
+e.g. --center --curve-follow --recover-line). On green it closes its camera and calls
+on_green(car, dry) at once (no blind GO sprint, motor stopped); racing then starts with the
+same Car, steered around this config's servo centre (RecenteredCar), on the straight before
+C1 (first straight length unknown). The racing launch (--launch-s, default 0.5 s here)
+replaces the sprint: max duty while holding the first right-wall reading, with the right
+sensor pinged twice per left ping; then normal course driving. Racing options are checked
+before the line stage starts.
 
 Hardware comes from the existing team code (not redefined here):
     motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 85 deg
@@ -146,6 +148,8 @@ def git_sha():
         return None
 
 
+LAUNCH_PING_PATTERN = ("right", "right", "left")
+
 # Sanity window for --servo-center: wider than any centre used so far (85..94), narrow enough
 # to catch a typo such as 9.1 or 910.
 SERVO_CENTER_RANGE = (80.0, 100.0)
@@ -244,7 +248,6 @@ def run(args, car=None, line_dry=None) -> str:
             car = line.Car(dry, cfg.servo.center_deg, cfg.servo.range_deg)
         else:
             # The line stage steers around its own centre; racing uses this config's.
-            # The motor keeps the GO sprint duty: no stop at the hand-off.
             car = RecenteredCar(car, line, cfg.servo)
         GPIO.setmode(GPIO.BCM)
         sonar = UltrasonicReader(GPIO, {"left": hw.left_pins, "right": hw.right_pins}, hw, cfg.sensors.max_range_m)
@@ -258,7 +261,9 @@ def run(args, car=None, line_dry=None) -> str:
         names = ("left", "right")
         k = 0
         while True:
-            name = names[k % 2]
+            # Launch holds the right wall: ping right, right, left; otherwise alternate.
+            pattern = LAUNCH_PING_PATTERN if controller.launching(time.monotonic()) else names
+            name = pattern[k % len(pattern)]
             k += 1
             sample = sonar.read(name)
             latest[name] = sample
@@ -335,13 +340,15 @@ def parse_args(argv=None):
     ap.add_argument("--log-dir", default="logs/side_sonar")
     ap.add_argument("--from-line", action="store_true",
                     help="start with the line-tracing and traffic-light stage, race on green")
-    ap.add_argument("--launch-s", type=float, default=0.0,
-                    help="extra seconds at max duty once racing starts (default 0: with "
-                         "--from-line the line stage already sprints 0.5 s at 100%% on green)")
+    ap.add_argument("--launch-s", type=float, default=None,
+                    help="seconds at max duty once racing starts, holding the first right-wall "
+                         "reading (default 0.5 with --from-line, i.e. right after green; 0 otherwise)")
     args, line_args = ap.parse_known_args(argv)
     if line_args and not args.from_line:
         ap.error("unrecognized arguments: " + " ".join(line_args))
     args.line_args = line_args
+    if args.launch_s is None:
+        args.launch_s = 0.5 if args.from_line else 0.0
     if not 0 <= args.launch_s <= 2:
         ap.error("launch-s must be 0..2 s")
     if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:

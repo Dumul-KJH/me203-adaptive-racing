@@ -19,9 +19,9 @@ Use --recover-line in practice with clear space behind the car for one short rev
 Camera frames default to a 180-degree rotation for the downward mount.
 Image folders default to normal orientation because saved debug images are already corrected.
 Racing hand-off: main(argv, on_green) is called by racing.side_sonar.run --from-line.
-    After the GO sprint (SPEED_GO for GO_DRIVE_S) the camera is closed and
-    on_green(car, dry) is called with the motor still at SPEED_GO; the racing code
-    takes over the same Car. This file closes the Car when on_green returns.
+    On green the motor is stopped (no GO sprint), the camera is closed and on_green(car, dry)
+    is called; the racing code takes over the same Car (its launch replaces the sprint).
+    This file closes the Car when on_green returns. Without on_green, GO sprints as before.
 
 Coordinate / sign conventions (image frame, processing resolution 160x120):
     e_y   > 0 : line is right of the vehicle reference          -> steer right
@@ -173,7 +173,9 @@ ALIGN_TURN_BACK_STEER = 0.70     # [CALIB]
 ALIGN_TURN_BACK_MAX_S = 0.40     # [CALIB] Bounded so the tape stays in view.
 # The turn ends once |heading| <= ALIGN_HEADING_DEG: every degree swings the front ~0.42 cm (243 mm lens to rear
 # axle) toward the wall, and with the body ~4.5 cm off the tape the ~6 cm wide view loses the tape (run
-# 2026-12-07 10.34 s). If the tape is then gone at rest, the last heading seen in the turn decides alignment.
+# 2026-12-07 10.34 s).
+# Tape lost at rest after a reverse: drive straight back to the red light and end the alignment there.
+ALIGN_BLIND_FORWARD_MAX_S = 1.5  # Safety bound (the reverses before it total under 1 s).
 RECOVERY_STEER = 0.45           # Initial steering for reverse recovery while following.
 RECOVERY_RECHECK_S = 0.55       # Wait for stable tape after the initial settle, with PWM off.
 
@@ -460,7 +462,6 @@ class TapeAlignment:
         self.s_turn_done = False
         self.turn_back_done = False
         self.turn_back_steer = 0.0
-        self.turn_back_edge = None
         self.reason = ""
 
     def enter(self, state, now):
@@ -473,7 +474,6 @@ class TapeAlignment:
         self.last_forward_edge = None
         self.s_turn_done = False
         self.turn_back_done = False
-        self.turn_back_edge = None
         self.enter("CENTER_CHECK", now)
 
     def finish(self, state, now, reason=""):
@@ -548,7 +548,6 @@ class TapeAlignment:
 
             if not timed_out or aligned:
                 return 0.0, 0.0, None
-            turn_back_edge, self.turn_back_edge = self.turn_back_edge, None    # only for this settle
             if self.state == "CENTER_CHECK":
                 check_pose = edge if reliable else (self.last_forward_edge if not before_red_stop else None)
                 heading_ok = edge is None or abs(edge.heading_rad) <= math.radians(ALIGN_HEADING_DEG)
@@ -572,10 +571,9 @@ class TapeAlignment:
                 if edge is not None or not before_red_stop:
                     # Only a short lower edge or the red light is visible after reverse; back up further onto tape.
                     return self.begin_reverse(now, searching=True)
-                if (turn_back_edge is not None
-                        and abs(turn_back_edge.heading_rad) <= math.radians(ALIGN_HEADING_DEG)):
-                    return self.finish("ALIGN_DONE", now, "heading from the last tape frame of the reverse turn")
-                return self.finish("ALIGN_ABORT", now, "no reliable left tape edge after reverse")
+                # Tape lost: straight back to the red light, then stop there.
+                self.enter("CENTER_BLIND_FORWARD", now)
+                return 0.0, ALIGN_FORWARD_PWM, ALIGN_BLIND_FORWARD_MAX_S
             if green:
                 return self.finish("ALIGN_ABORT", now, "alignment changed on the straight return")
             if (self.state == "CENTER_BACK_SETTLE" and not self.turn_back_done
@@ -620,6 +618,13 @@ class TapeAlignment:
                 return 0.0, 0.0, None
             return -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_PWM, None
 
+        if self.state == "CENTER_BLIND_FORWARD":
+            if not before_red_stop:
+                return self.finish("ALIGN_DONE", now, "tape lost: drove straight to the red light")
+            if elapsed >= ALIGN_BLIND_FORWARD_MAX_S:
+                return self.finish("ALIGN_ABORT", now, "tape lost and red light not reached")
+            return 0.0, ALIGN_FORWARD_PWM, None
+
         if self.state == "CENTER_TURN_PRESTEER":
             if elapsed >= ALIGN_PRESTEER_S:
                 self.enter("CENTER_TURN_BACK", now)
@@ -628,8 +633,6 @@ class TapeAlignment:
 
         if self.state == "CENTER_TURN_BACK":
             self.streak = self.streak + 1 if edge is None else 0     # frames without any tape edge
-            if edge is not None:
-                self.turn_back_edge = edge
             # Signed so that reaching (or passing) the heading tolerance ends the turn: steer > 0 fixes
             # negative heading.
             straight = (edge is not None and edge.heading_rad * math.copysign(1.0, self.turn_back_steer)
@@ -1403,6 +1406,11 @@ def main(argv=None, on_green=None):
                     line_streak += 1
                 else:
                     line_streak = 0
+            elif state == "GO" and on_green is not None:  # racing after: no blind sprint, motor stopped
+                car.drive(0)
+                print(f"[{now:5.2f}s] hand-off to racing")
+                hand_off = True
+                break
             else:  # GO
                 steer, speed = 0.0, SPEED_GO
                 if now - go_t > GO_DRIVE_S:
@@ -1473,7 +1481,6 @@ def main(argv=None, on_green=None):
             frame_i += 1
 
         if hand_off:
-            # Motor still at SPEED_GO: hand the Car over without stopping it.
             src.close()
             src = None
             if args.show:

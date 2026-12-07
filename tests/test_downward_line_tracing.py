@@ -447,22 +447,24 @@ class DownwardLineTracingTest(unittest.TestCase):
         alignment.step(1.80, edge, False, -1.0)
         self.assertNotIn(alignment.state, ("CENTER_TURN_PRESTEER", "CENTER_TURN_BACK"))
 
-    def test_tape_lost_after_reverse_turn_uses_its_last_heading(self):
-        # Run 2026-12-07: heading -5 deg at the end of the turn, then no tape at rest -> was ALIGN_ABORT.
-        for last_deg, state in ((-4.5, "ALIGN_DONE"), (-8.0, "ALIGN_ABORT")):
-            with self.subTest(last_deg=last_deg):
-                alignment = line_tracing.TapeAlignment()
-                alignment.start(0.0, 0.35)
-                alignment.tries, alignment.turn_back_done = 1, True
-                alignment.turn_back_steer = line_tracing.ALIGN_TURN_BACK_STEER
-                alignment.enter("CENTER_TURN_BACK", 1.0)
-                last = line_tracing.AlignmentEdge(math.radians(last_deg), (60, 0), (66, 119), 4.8)
-                alignment.step(1.03, last, False, -1.0)                 # -4.5: within tolerance, ends
-                if alignment.state == "CENTER_TURN_BACK":
-                    alignment.step(1.45, None, False, -1.0)             # -8: time limit
-                self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
-                alignment.step(2.00, None, False, -1.0)                 # no tape at rest
-                self.assertEqual(alignment.state, state)
+    def test_tape_lost_after_reverse_drives_straight_to_the_red_light(self):
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, 0.35)
+        alignment.tries, alignment.turn_back_done = 1, True
+        alignment.enter("CENTER_BACK_SETTLE", 1.0)
+        steer, speed, pulse = alignment.step(1.50, None, False, -1.0)      # no tape at rest
+        self.assertEqual(alignment.state, "CENTER_BLIND_FORWARD")
+        self.assertEqual((steer, speed, pulse),
+                         (0.0, line_tracing.ALIGN_FORWARD_PWM, line_tracing.ALIGN_BLIND_FORWARD_MAX_S))
+        self.assertEqual(alignment.step(1.80, None, False, -1.0), (0.0, line_tracing.ALIGN_FORWARD_PWM, None))
+        self.assertEqual(alignment.step(1.90, None, False, 0.05), (0.0, line_tracing.ALIGN_FORWARD_PWM, None))
+        self.assertEqual(alignment.step(2.00, None, False, 0.30), (0.0, 0.0, None))   # red at the stop row
+        self.assertEqual(alignment.state, "ALIGN_DONE")
+        # Red never reached: stop at the bound.
+        alignment.enter("CENTER_BLIND_FORWARD", 3.0)
+        self.assertEqual(alignment.step(3.0 + line_tracing.ALIGN_BLIND_FORWARD_MAX_S, None, False, -1.0),
+                         (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "ALIGN_ABORT")
 
     def test_reverse_turn_stops_when_the_tape_edge_is_lost(self):
         alignment = line_tracing.TapeAlignment()
@@ -574,7 +576,7 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(pulse, 0.35)
         self.assertNotEqual(steer, 0.0)
 
-        # 2) Short lower edge at tape end retries reverse instead of aborting, while true loss aborts.
+        # 2) Short lower edge at tape end retries reverse; true loss drives straight to the red light.
         short_after_rev = line_tracing.TapeAlignment()
         short_after_rev.start(0.0, 0.35)
         short_after_rev.tries = 2
@@ -589,8 +591,10 @@ class DownwardLineTracingTest(unittest.TestCase):
         lost_after_rev.start(0.0, 0.35)
         lost_after_rev.tries = 2
         lost_after_rev.enter("CENTER_BACK_SETTLE", 1.0)
-        self.assertEqual(lost_after_rev.step(1.44, None, False, -1.0), (0.0, 0.0, None))
-        self.assertEqual(lost_after_rev.state, "ALIGN_ABORT")
+        # True loss now drives straight back to the red light (2026-12-07 operator rule).
+        self.assertEqual(lost_after_rev.step(1.44, None, False, -1.0),
+                         (0.0, line_tracing.ALIGN_FORWARD_PWM, line_tracing.ALIGN_BLIND_FORWARD_MAX_S))
+        self.assertEqual(lost_after_rev.state, "CENTER_BLIND_FORWARD")
 
         # 3) Even after ALIGN_ABORT, confirming green must transition to GO instead of staying stopped forever.
         red_only = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
@@ -783,7 +787,7 @@ class DownwardLineTracingTest(unittest.TestCase):
         blank = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
         self.assertEqual(self.run_tracing([blank])[0]["state"], "FOLLOW")
 
-    def test_green_hands_the_running_car_to_on_green(self):
+    def test_green_hands_the_stopped_car_to_on_green_without_sprint(self):
         green_only = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
         green_only[:40, 20:100] = (0, 255, 0)
         seen = []
@@ -800,8 +804,9 @@ class DownwardLineTracingTest(unittest.TestCase):
             with (patch.object(line_tracing, "__file__", str(root / "line_tracing.py")),
                   redirect_stdout(io.StringIO())):
                 line_tracing.main(argv=["--images", str(images)], on_green=on_green)
-        # once, after the GO sprint, motor still at SPEED_GO and straight
-        self.assertEqual(seen, [(line_tracing.SPEED_GO, line_tracing.SERVO_CENTER, True, None)])
+        # once, on the first GO frame: no sprint, motor stopped (servo not yet commanded this frame)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], 0.0)
 
     def test_recovery_resumes_forward_on_stable_clipped_tape_after_settle(self):
         full = self.tape(50)
