@@ -118,6 +118,56 @@ class TestIntegration(unittest.TestCase):
         cmd,*_=h.step(sensor(1.51,.84),1.51,0.,0.)
         self.assertEqual(cmd.motor_pwm,.25)
 
+    def test_h_fast_04_intermittent_real_front_recovery(self):
+        h,n,sh=self.build('localization_lost')
+        n._last_ok['front']=RangeSample(.65,RangeStatus.OK,.856)
+        n._eligible_front=lambda *args: True
+        def z(t,f):
+            return SensorData(RangeSample(t,RangeStatus.OK,.172),
+                RangeSample(t,RangeStatus.TIMEOUT) if f is None else RangeSample(t,RangeStatus.OK,f),
+                RangeSample(t,RangeStatus.OK,.160))
+        def step(sample,*args):
+            if sample.front.status==RangeStatus.TIMEOUT:
+                raise SupervisorStop('FRONT_CLEARANCE')
+            return ControlCommand(.3,0.)
+        n.step=step
+        for t,f in [(1.,None),(1.1,.980),(1.2,.755),(1.3,None),(1.4,None)]:
+            cmd,*_=h.step(z(t,f),t,0.,0.)
+            self.assertEqual(cmd.motor_pwm,0.)
+        cmd,*_=h.step(z(1.51,.906),1.51,0.,0.)
+        self.assertEqual(cmd.motor_pwm,.25)
+        self.assertIsNone(h.front_wait)
+
+    def test_h_fast_04_timeout_alone_never_restarts(self):
+        h,n,sh=self.build('localization_lost')
+        n._last_ok['front']=RangeSample(.65,RangeStatus.OK,.856)
+        n._eligible_front=lambda *args: True
+        def step(sample,*args):
+            if sample.front.status==RangeStatus.TIMEOUT:
+                raise SupervisorStop('FRONT_CLEARANCE')
+            return ControlCommand(.3,0.)
+        n.step=step
+        for t in (1.,1.1,1.2,1.3,1.4,1.5,1.6):
+            z=SensorData(RangeSample(t,RangeStatus.OK,.172),
+                         RangeSample(t,RangeStatus.TIMEOUT),
+                         RangeSample(t,RangeStatus.OK,.160))
+            cmd,*_=h.step(z,t,0.,0.)
+            self.assertEqual(cmd.motor_pwm,0.)
+
+    def test_h_fast_04_map_lost_boost_cap_preserves_stop_and_steer(self):
+        from racing.field.segment_hybrid import limit_without_map
+        b=ControlCommand(.8,.04)
+        out=limit_without_map(b,sensors(1.),1.,S(),False,80.)
+        self.assertEqual(out.motor_pwm,.60)
+        self.assertEqual(out.steering_rad,b.steering_rad)
+        self.assertEqual(limit_without_map(b,sensors(1.),1.,S(),True,80.),b)
+        z=SensorData(RangeSample(1.,RangeStatus.TIMEOUT),
+                     RangeSample(1.,RangeStatus.OK,.9),
+                     RangeSample(1.,RangeStatus.OK,.132))
+        self.assertEqual(limit_without_map(b,z,1.,S(),False,80.).motor_pwm,.35)
+        stop=ControlCommand(0.,.2)
+        self.assertEqual(limit_without_map(stop,z,1.,S(),False,80.),stop)
+
     def test_localization_expiry_continues_and_retries_map(self):
         h,n,sh=self.build();cmd,state,why,_=h.step(sensors(1.),1.,50.,.15)
         self.assertEqual(cmd,n.cmd);self.assertEqual(state,'SONAR_RACE')
