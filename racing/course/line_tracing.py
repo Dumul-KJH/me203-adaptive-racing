@@ -165,6 +165,12 @@ ALIGN_S_RIGHT_S = 0.13
 ALIGN_S_STRAIGHT_S = 0.13
 ALIGN_S_LEFT_MAX_S = 0.30
 ALIGN_S_LEFT_STOP_DEG = 2.0      # End the S-maneuver left turn once heading is within 2 deg of vertical.
+# Large heading after the straight retreat (e.g. -16 deg arriving from a left curve, run 2026-12-07): the S
+# maneuver has too little room before the light. Turn in reverse instead, once, after the straight retreat has
+# cleared the light and the side wall: right steer in reverse swings the nose left (reduces negative heading).
+ALIGN_TURN_BACK_DEG = 8.0        # Use the reverse turn when |heading| exceeds this after the straight retreat.
+ALIGN_TURN_BACK_STEER = 0.70     # [CALIB]
+ALIGN_TURN_BACK_MAX_S = 0.40     # [CALIB] Bounded so the tape stays in view.
 RECOVERY_STEER = 0.45           # Initial steering for reverse recovery while following.
 RECOVERY_RECHECK_S = 0.55       # Wait for stable tape after the initial settle, with PWM off.
 
@@ -449,6 +455,8 @@ class TapeAlignment:
         self.last_forward_edge = None
         self.settled_edge = None
         self.s_turn_done = False
+        self.turn_back_done = False
+        self.turn_back_steer = 0.0
         self.reason = ""
 
     def enter(self, state, now):
@@ -460,6 +468,7 @@ class TapeAlignment:
         self.last_edge = None
         self.last_forward_edge = None
         self.s_turn_done = False
+        self.turn_back_done = False
         self.enter("CENTER_CHECK", now)
 
     def finish(self, state, now, reason=""):
@@ -560,6 +569,12 @@ class TapeAlignment:
                 return self.finish("ALIGN_ABORT", now, "no reliable left tape edge after reverse")
             if green:
                 return self.finish("ALIGN_ABORT", now, "alignment changed on the straight return")
+            if (self.state == "CENTER_BACK_SETTLE" and not self.turn_back_done
+                    and abs(edge.heading_rad) > math.radians(ALIGN_TURN_BACK_DEG)):
+                self.turn_back_done = True
+                self.turn_back_steer = -math.copysign(ALIGN_TURN_BACK_STEER, edge.heading_rad)
+                self.enter("CENTER_TURN_PRESTEER", now)
+                return self.turn_back_steer, 0.0, None
             if self.forward_budget > 0 and before_red_stop:
                 if (not self.s_turn_done and self.tries == 1
                         and edge.heading_rad < -math.radians(ALIGN_HEADING_DEG)
@@ -595,6 +610,23 @@ class TapeAlignment:
                 self.enter("CENTER_CHECK", now)
                 return 0.0, 0.0, None
             return -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_PWM, None
+
+        if self.state == "CENTER_TURN_PRESTEER":
+            if elapsed >= ALIGN_PRESTEER_S:
+                self.enter("CENTER_TURN_BACK", now)
+                return self.turn_back_steer, -ALIGN_REVERSE_PWM, ALIGN_TURN_BACK_MAX_S
+            return self.turn_back_steer, 0.0, None
+
+        if self.state == "CENTER_TURN_BACK":
+            self.streak = self.streak + 1 if edge is None else 0     # frames without any tape edge
+            # Signed so that reaching (or passing) straight ends the turn: steer > 0 fixes negative heading.
+            straight = (edge is not None and edge.heading_rad * math.copysign(1.0, self.turn_back_steer)
+                        >= -math.radians(ALIGN_S_LEFT_STOP_DEG))
+            if straight or self.streak >= ALIGN_FRAMES or elapsed >= ALIGN_TURN_BACK_MAX_S:
+                self.forward_budget += min(elapsed, ALIGN_TURN_BACK_MAX_S)
+                self.enter("CENTER_BACK_SETTLE", now)
+                return 0.0, 0.0, None
+            return self.turn_back_steer, -ALIGN_REVERSE_PWM, None
 
         if self.state == "CENTER_PRESTEER":
             if elapsed >= ALIGN_PRESTEER_S:

@@ -418,11 +418,50 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
         self.assertAlmostEqual(alignment.forward_budget, line_tracing.ALIGN_REVERSE_MAX_S)
 
+    def test_large_heading_after_straight_retreat_turns_in_reverse_once(self):
+        # Run 2026-12-07: about -12 deg after the straight retreat, S maneuver had no room before the light.
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, 0.35)
+        edge = line_tracing.AlignmentEdge(math.radians(-12.0), (60, 0), (80, 119), 3.5)
+        steer, speed, pulse = alignment.step(0.44, None, False, 0.9)          # red fills the view: back up
+        self.assertEqual((alignment.state, steer), ("CENTER_BACK", 0.0))     # straight retreat first
+        for t in (0.50, 0.53, 0.56):
+            alignment.step(t, edge, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
+        budget = alignment.forward_budget
+        steer, speed, pulse = alignment.step(1.00, edge, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_TURN_PRESTEER")
+        self.assertEqual((steer, speed, pulse), (line_tracing.ALIGN_TURN_BACK_STEER, 0.0, None))  # right
+        steer, speed, pulse = alignment.step(1.13, edge, False, -1.0)
+        self.assertEqual(alignment.state, "CENTER_TURN_BACK")
+        self.assertEqual((steer, speed, pulse), (line_tracing.ALIGN_TURN_BACK_STEER, -line_tracing.ALIGN_REVERSE_PWM,
+                                                 line_tracing.ALIGN_TURN_BACK_MAX_S))
+        turning = line_tracing.AlignmentEdge(math.radians(-6.0), (60, 0), (70, 119), 3.0)
+        self.assertEqual(alignment.step(1.23, turning, False, -1.0)[1], -line_tracing.ALIGN_REVERSE_PWM)
+        straight = line_tracing.AlignmentEdge(math.radians(-1.0), (60, 0), (62, 119), 2.0)
+        self.assertEqual(alignment.step(1.33, straight, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
+        self.assertAlmostEqual(alignment.forward_budget, budget + 0.20)
+        # Only once: a large heading at the next settle goes on to the existing corrections.
+        alignment.step(1.80, edge, False, -1.0)
+        self.assertNotIn(alignment.state, ("CENTER_TURN_PRESTEER", "CENTER_TURN_BACK"))
+
+    def test_reverse_turn_stops_when_the_tape_edge_is_lost(self):
+        alignment = line_tracing.TapeAlignment()
+        alignment.start(0.0, 0.35)
+        alignment.turn_back_steer = line_tracing.ALIGN_TURN_BACK_STEER
+        alignment.enter("CENTER_TURN_BACK", 1.0)
+        for t in (1.03, 1.06):
+            self.assertEqual(alignment.step(t, None, False, -1.0)[1], -line_tracing.ALIGN_REVERSE_PWM)
+        self.assertEqual(alignment.step(1.09, None, False, -1.0), (0.0, 0.0, None))
+        self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
+
     def test_conditional_s_maneuver_runs_only_when_angled_right_and_stops_on_vertical(self):
         # Right-angled pose after initial straight retreat triggers S-maneuver: right -> straight -> left.
         alignment = line_tracing.TapeAlignment()
         alignment.start(0.0, 0.35)
         alignment.tries = 1
+        alignment.turn_back_done = True        # still angled after the reverse turn (see the turn-back test)
         alignment.forward_budget = 0.42
         alignment.enter("CENTER_BACK_SETTLE", 1.0)
         right_angled = line_tracing.AlignmentEdge(math.radians(-10.0), (60, 0), (80, 119), 2.8)
