@@ -72,6 +72,7 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
     previous_duty=previous_wheel=0.; last_tick=None; step=0; begin=now
     end="time_limit"; transitions=[]; last_state=None; shadow_failed=False
     rec.set_phase("RACE")
+    z=SensorData(*(samples[n] for n in NAMES))
     try:
         while hw.clock()-begin<seconds:
             name=NAMES[step%3]
@@ -115,7 +116,11 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
             if hybrid is not None:
                 detail.update(hybrid_source=reason,hybrid_map_reason=hybrid.last_map_reason,
                               hybrid_normal_started=hybrid.normal_started,
-                              hybrid_map_disabled=hybrid.shadow_disabled)
+                              hybrid_map_disabled=hybrid.shadow_disabled,
+                              hybrid_entry_corner_ready=shadow.field_corner_ready,
+                              hybrid_entry_pair_count=shadow.entry.pair_count,
+                              hybrid_sonar_mode=getattr(hybrid.normal.debug,"b_mode",None),
+                              hybrid_sonar_turn_dir=getattr(hybrid.normal.debug,"turn_dir",0))
             if proposal is not None:
                 detail.update(shadow_state=proposal.state,shadow_reason=proposal.reason,
                               shadow_pwm=proposal.proposal.motor_pwm,shadow_steering=proposal.proposal.steering_rad,
@@ -133,7 +138,16 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
                 print("STATE",state,reason,flush=True)
             step+=1
     except SupervisorStop as exc:
+        if car is not None:
+            car.drive(0)
         end=exc.reason
+        if hybrid is not None:
+            rec.event("hybrid_terminal",dict(reason=end,previous_duty=previous_duty,
+                previous_wheel=previous_wheel,entry_corner_ready=shadow.field_corner_ready,
+                entry_pair_count=shadow.entry.pair_count,normal_started=hybrid.normal_started,
+                sonar_mode=getattr(hybrid.normal.debug,"b_mode",None),
+                sonar_turn_dir=getattr(hybrid.normal.debug,"turn_dir",0),
+                map_reason=hybrid.last_map_reason,**sensor_columns(z)))
     except KeyboardInterrupt:
         end="ctrl-c"
     finally:
