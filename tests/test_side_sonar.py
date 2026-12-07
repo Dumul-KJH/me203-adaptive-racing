@@ -256,6 +256,10 @@ class SafetyTest(unittest.TestCase):
         drv.run(16, 0.8, 0.10)
         d = drv.run(20, *straight_ranges())
         self.assertEqual((d.mode, d.reason), (STOP, "finished"))
+        self.assertEqual(d.duty_pct, 0.0)
+        d = drv.run(4, *straight_ranges(lateral=0.08))  # drifted left while coasting out
+        self.assertEqual((d.mode, d.duty_pct), (STOP, 0.0))
+        self.assertLess(d.curvature, 0.0)               # still steers back toward the lane
 
     def test_invalid_config_rejected(self):
         with self.assertRaises(ValueError):

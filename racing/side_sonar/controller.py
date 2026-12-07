@@ -193,7 +193,15 @@ class SideSonarController:
     def _stop(self, now_s, reason) -> Decision:
         self.mode = STOP
         self.stop_reason = reason
-        return self._decision(0.0, 0.0, now_s, event="stop", reason=reason)
+        return self._decision(0.0, self._stop_curvature(now_s), now_s, event="stop", reason=reason)
+
+    def _stop_curvature(self, now_s) -> float:
+        """Wheels straight when stopped, except when coasting out after the last lap:
+        then keep the lane so leftover heading does not carry the car into a wall."""
+        if self.stop_reason != "finished":
+            return 0.0
+        lateral = self.lateral_estimate(now_s)
+        return 0.0 if lateral is None else self._lane_curvature(now_s, lateral)[0]
 
     def _enter_corner(self, now_s, direction) -> str:
         expected = self._expected()
@@ -274,7 +282,7 @@ class SideSonarController:
         self.right.update(right)
         self._update_speed(now_s)
         if self.mode == STOP:
-            return self._decision(0.0, 0.0, now_s, reason=self.stop_reason)
+            return self._decision(0.0, self._stop_curvature(now_s), now_s, reason=self.stop_reason)
 
         # ---- safety ----
         if t.contact_stop:
@@ -294,6 +302,17 @@ class SideSonarController:
         if self.mode == CORNER:
             return self._corner_step(now_s)
         return self._straight_step(now_s)
+
+    def _lane_curvature(self, now_s: float, lateral: float):
+        """Straight-line lane keeping: (curvature, lateral rate) from the look-ahead error."""
+        t = self.t
+        gain = t.lateral_gain / (1.0 + (self.speed_est / t.gain_rolloff_mps) ** 2)
+        rate = 0.0
+        if self.last_lateral is not None and 0 < now_s - self.last_lateral[0] <= 0.15:
+            rate = (lateral - self.last_lateral[1]) / (now_s - self.last_lateral[0])
+        self.last_lateral = (now_s, lateral)
+        curvature = -gain * (lateral - t.straight_offset_m + t.lateral_rate_s * rate)
+        return max(-t.straight_curvature_limit, min(t.straight_curvature_limit, curvature)), rate
 
     def _straight_step(self, now_s: float) -> Decision:
         t = self.t
@@ -340,13 +359,7 @@ class SideSonarController:
         if lateral is None:
             self.last_lateral = None
             return self._decision(t.corner_duty, 0.0, now_s, reason="no_wall", lateral=None)
-        gain = t.lateral_gain / (1.0 + (self.speed_est / t.gain_rolloff_mps) ** 2)
-        rate = 0.0
-        if self.last_lateral is not None and 0 < now_s - self.last_lateral[0] <= 0.15:
-            rate = (lateral - self.last_lateral[1]) / (now_s - self.last_lateral[0])
-        self.last_lateral = (now_s, lateral)
-        curvature = -gain * (lateral - t.straight_offset_m + t.lateral_rate_s * rate)
-        curvature = max(-t.straight_curvature_limit, min(t.straight_curvature_limit, curvature))
+        curvature, rate = self._lane_curvature(now_s, lateral)
         if now_s - self.last_exit_s < t.exit_hold_s or self.open_since_s:
             duty = t.corner_duty
         elif (self._approaching() or abs(lateral - t.straight_offset_m) > t.settle_error_m
