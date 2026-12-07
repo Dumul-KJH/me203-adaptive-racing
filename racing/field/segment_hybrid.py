@@ -110,7 +110,9 @@ class HybridControl:
         n._pace_at=now-.032
         n.inner._steer=previous_wheel
         if hasattr(n.inner,'c'):
-            n.inner.c=replace(n.inner.c,first_left_only=True,segment_s_exit=self.segment_only)
+            from racing.field.angled_pace import SegmentFastPacePlan
+            n.inner.c=replace(n.inner.c,first_left_only=True,segment_s_exit=self.segment_only,
+                              segment_fast_approach=self.segment_only and isinstance(self.pace,SegmentFastPacePlan))
         entry=self.shadow.entry_pace
         old=entry.last_front
         if old is not None and old.fresh(now,.22):
