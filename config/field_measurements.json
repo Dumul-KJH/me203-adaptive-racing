@@ -1,0 +1,144 @@
+{
+  "schema": "me203-field-measurements/1",
+  "measured_on": "2026-12-03 steering; 2026-12-06 angled ultrasonic; 2026-12-07 downward camera",
+  "measured_by": "team (confirmed 2026-12-07 for feat/b-downward-line-tracing)",
+  "track_id": null,
+  "battery_v_start": null,
+  "notes": "Active vehicle hardware measurements on feat/b-downward-line-tracing. Units: m, s, deg, duty %. null = not measured. Camera is mounted vertically downward for line tracing and traffic-light alignment only; ultrasonic sensors are angled at +/-60 deg for racing.",
+  "checks": {
+    "steering_direction_verified": true,
+    "motor_direction_verified": true,
+    "min_moving_duty_measured": false,
+    "stop_distance_measured": false,
+    "sensor_wiring_verified": true,
+    "safety_stop_verified": false
+  },
+  "vehicle": {
+    "wheelbase_m": 0.18,
+    "body_length_m": 0.25,
+    "body_width_m": 0.15,
+    "bumper_length_m": 0.31,
+    "front_protrusion_width_m": 0.05,
+    "max_width_m": 0.15,
+    "rear_axle_to_front_bumper_m": 0.27,
+    "rear_axle_to_rear_bumper_m": 0.04,
+    "rear_axle_to_body_front_m": 0.219,
+    "front_protrusion_length_m": 0.051
+  },
+  "steering": {
+    "servo_center_deg": 94,
+    "steer_dir": 1,
+    "steer_range_deg": 45,
+    "servo_limit_deg": [45, 135],
+    "circle_tests": [
+      {
+        "servo_deg": 58,
+        "car_steer_cmd": -0.8,
+        "observed_turn": "left",
+        "rear_axle_radius_m": 0.5475,
+        "diameter_m": 1.095,
+        "duty_pct": 30,
+        "source": "measured 12/03: rear-axle circle diameter 1095 mm at 30% duty, steer -0.8 (servo 58), SERVO_CENTER 94"
+      },
+      {
+        "servo_deg": 130,
+        "car_steer_cmd": 0.8,
+        "observed_turn": "right",
+        "rear_axle_radius_m": 0.465,
+        "diameter_m": 0.93,
+        "duty_pct": 30,
+        "source": "measured 12/03: rear-axle circle diameter 930 mm at 30% duty, steer +0.8 (servo 130), SERVO_CENTER 94"
+      }
+    ]
+  },
+  "motor": {
+    "min_moving_duty_pct": null,
+    "keep_moving_duty_pct": null,
+    "max_duty_pct": 100,
+    "line_tracing_duty_pct": {
+      "straight": 28,
+      "curve": 25,
+      "align_forward": 27,
+      "align_reverse": 28,
+      "go_sprint": 100,
+      "go_sprint_s": 0.5
+    },
+    "gpio_bcm": {
+      "dir": 16,
+      "pwm": 12,
+      "servo": 13,
+      "motor_freq_hz": 1000,
+      "servo_freq_hz": 50
+    }
+  },
+  "ultrasonic": {
+    "left": {
+      "x_m": 0.240,
+      "y_m": 0.065,
+      "yaw_deg": 60
+    },
+    "front": {
+      "x_m": 0.261,
+      "y_m": 0.0,
+      "yaw_deg": 0
+    },
+    "right": {
+      "x_m": 0.240,
+      "y_m": -0.065,
+      "yaw_deg": -60
+    },
+    "max_range_m": null,
+    "min_range_m": 0.02,
+    "cycle_period_s": null,
+    "read_ms_p95": null,
+    "timeout_rate": null,
+    "invalid_rate": null,
+    "wiring": {
+      "left": [5, 6],
+      "front": [23, 24],
+      "right": [17, 27],
+      "note": "BCM trigger/echo pins (left/right swapped after 12/03 field check); angled +/-60 deg for racing, unused by downward line tracing"
+    }
+  },
+  "camera": {
+    "usage": "line_tracing_and_traffic_light_only",
+    "lens_x_m": 0.243,
+    "lens_y_m": 0.0,
+    "cam_x_offset_norm": -0.10,
+    "lens_ahead_of_body_m": 0.024,
+    "lens_to_body_center_m": 0.125,
+    "height_m": 0.059,
+    "tilt_deg": 90.0,
+    "hfov_deg": 53.5,
+    "vfov_deg": 41.4,
+    "rotation_deg": 180,
+    "capture_size_px": [640, 480],
+    "proc_size_px": [160, 120],
+    "fps": 30.0,
+    "loop_ms_typical": 31.0,
+    "mount": "Vertical downward-facing mount (pitch ~90 deg down, looking straight at the floor), rotated 180 deg in software (rotate-180 default). Dedicated to line tracing and traffic-light stop/alignment; not used for racing."
+  },
+  "track": {
+    "width_m": 0.45,
+    "width_min_m": 0.4,
+    "width_max_m": 0.5,
+    "tape_width_m": 0.02
+  },
+  "sources": {
+    "vehicle.wheelbase_m": "measured (180 mm)",
+    "vehicle.body_length_m": "measured (250 mm)",
+    "vehicle.body_width_m": "measured (150 mm)",
+    "vehicle.rear_axle_to_body_front_m": "derived from --lens-to-rear-axle-mm 243 minus LENS_AHEAD_OF_BODY_MM 24 = 219 mm",
+    "ultrasonic.left": "confirmed 2026-12-07, matching AngledCalibration (2026-12-06 measurement): +60 deg at (0.240, +0.065)",
+    "ultrasonic.front": "confirmed 2026-12-07: 0 deg at (0.261, 0.0)",
+    "ultrasonic.right": "confirmed 2026-12-07, matching AngledCalibration (2026-12-06 measurement): -60 deg at (0.240, -0.065)",
+    "camera.lens_x_m": "measured downward mount: --lens-to-rear-axle-mm 243 (0.243 m)",
+    "camera.lens_ahead_of_body_m": "measured downward mount: LENS_AHEAD_OF_BODY_MM = 24.0 mm",
+    "camera.lens_to_body_center_m": "measured downward mount: LENS_TO_BODY_CENTER_CM = 12.5 cm",
+    "camera.height_m": "measured downward mount: CAMERA_HEIGHT_MM = 59.0 mm",
+    "camera.tilt_deg": "vertical downward mount (~90 deg down from horizontal)",
+    "camera.hfov_deg": "Raspberry Pi Camera Rev 1.3 nominal spec (53.5 deg)",
+    "camera.vfov_deg": "Raspberry Pi Camera Rev 1.3 nominal spec (41.4 deg)",
+    "camera.fps": "locked at 30 fps via FRAME_US = 33333; measured loop ~30-32 ms with --save-every 0"
+  }
+}
