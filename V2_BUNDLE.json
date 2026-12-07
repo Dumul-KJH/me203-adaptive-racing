@@ -9,7 +9,7 @@
     "config/target_tune.exam.json": "fe1ae270b2dce589b1669e8e0c18cb1765a2753c56353f47caa3183bde30067c",
     "config/target_tune.fast.json": "3196df88b5057cde22bbf954c3f61378e6224988d65e67de3d48c6e54df57b9e",
     "config/target_tune.priority.json": "79ff47ac5ac90cfaccba281359018aa74f7b439ffba596b272865cd7c2b03b8c",
-    "docs/V2_QUICKSTART.md": "aeb9f4ab58ee45c4d646eea0a1f28f1bb0a8cc42b3c7f31e92e8095f6c6d83be",
+    "docs/V2_QUICKSTART.md": "241cec21ca7776abc407478c740c33a2414fa1c8b635bf7eefb1e8bedbef3033",
     "racing/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "racing/control/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "racing/control/config.py": "91ec661d0f4c3cf68530f3acb83490cab4b36b3e9ba2bf3736b9d69e48148947",
@@ -69,7 +69,7 @@
     "racing/field/target_tune.py": "86583ee1aa8add164e0aceb65d5e6934d9fd680b3d4afb4b9b8ac092487f1ea5",
     "racing/field/test_day_review.py": "a7ac5287d3bf776e9ab899fbf39222a130e4b0ce7a7c8e8789ea379d0867dcf3",
     "racing/field/test_run_audit.py": "f179607f5dc8ef5f9be4714b61f15ac1acbb6f76978dccb39048f33ea478801e",
-    "racing/field/v2_control.py": "96ef00a1efbc068de4a02a38c5a70e07213937400cfb62aefd0caa820f9f68f5",
+    "racing/field/v2_control.py": "634ff6440c5194072a1eb69106a1c13366f745ebc93000d1577de5a387605408",
     "racing/field/v2_trial.py": "45fd2e40e740389e2d8760c4c1603f62cf8aa93e1cdfa8a13d8bd86ecc721df2",
     "racing/fusion/__init__.py": "dc7ba257cd6b1842962c7b92228b8f83289e29e520ef47a4ab9279d7e66db233",
     "racing/fusion/boundary.py": "4ea7a8165e526fd12fe30b3b7fc9bf47c420a764e7e06312860be4adb6c4240d",
@@ -218,7 +218,7 @@
     "tests/test_temporal_arc_control.py": "c69efc8282073baef424b0df4672e80b894f194afb07736fbee331212013be26",
     "tests/test_test_day_review.py": "dd5ab5b9e3cb73b3f8feb64ddcac5838796a1215b97928af550a74c0bdd3d755",
     "tests/test_track_topology.py": "bea0de882fae987ab5ff0dfd9950937f7e4622740e5de326d40be70586a5811e",
-    "tests/test_v2_field.py": "1b4d689e8be11e3ed9640695eff4c476a2aef2c63c579fae709a8a37044059fc"
+    "tests/test_v2_field.py": "c85c9c8322336142f76881794e2b9bc1e1b757b43bdfc1848b9785594aeef3fd"
   },
   "profiles": {
     "V2-FIRST": [

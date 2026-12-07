@@ -5,7 +5,7 @@ from types import SimpleNamespace as S
 from dataclasses import replace
 from unittest.mock import patch
 from racing.interfaces import RangeSample,RangeStatus,SensorData,ControlCommand
-from racing.field.v2_control import V2Control,V2Safety,Nominal,PROFILES,LeftExitTaper
+from racing.field.v2_control import V2Control,V2Safety,Nominal,PROFILES,LeftExitTaper,CornerSpeedAssist
 from racing.field.v2_trial import preflight,run,resolve,record_completion,make_on_green,OutputWatchdog
 from racing.field.angled_race import resolve_m1,AngledTuning,AngledCalibration
 from racing.field.angled_pace import corrected_copy,SegmentFastPacePlan
@@ -276,3 +276,63 @@ class V2Tests(unittest.TestCase):
             elif kind=='reverse':cmd=ControlCommand(.25,-.25)
             elif kind=='new_turn':started=now-.1
             self.assertEqual(taper.apply(cmd,obs,now,started,cal,ok,enabled),(cmd,0.))
+
+
+class CornerSpeedAssistTests(unittest.TestCase):
+    def setUp(self):
+        self.p,self.hw,self.sp,self.smap,pace=settings()
+        self.pace=replace(pace,straight_pct=80,corner_pct=60)
+        self.sup=S(pace=self.pace,inner=S(p=self.p,c=AngledCalibration(),
+            debug=S(turn_dir=1,near_wall=0,mode='ANGLED_CORNER',opening_side=1),
+            _lead_active=0,_turn_started=.2,_exit_count=1,_segment_c6_relaxed=True),
+            debug=S(stop_reason='',pace_reason='segment_c6_exit_align'),
+            _preview_until=-math.inf,_front_recovery_until=-math.inf,
+            _side_recovery_until=-math.inf,_side_recheck=None,_front_recheck=None,
+            _segment_front_slope=0.,_pace_recent_pct=50.,_eligible_front=lambda *a:True)
+        self.assist=CornerSpeedAssist();self.now=1.;self.base=ControlCommand(.25,.25)
+
+    def feed(self,l=.6,f=.9,r=.21,enabled=True,cmd=None):
+        self.now+=.096
+        return self.assist.apply(self.base if cmd is None else cmd,z(self.now,l,f,r),
+                                 self.now,self.sup,50.,enabled)
+
+    def establish(self):
+        for _ in range(5):out=self.feed()
+        return out
+
+    def test_c6_exit_and_ordinary_turn_can_accelerate_but_not_steer(self):
+        for reason in ('segment_c6_exit_align','corner_uncertain','corner_entry_limit'):
+            self.assist=CornerSpeedAssist();self.sup.debug.pace_reason=reason
+            cmd,why=self.establish();self.assertTrue(why)
+            self.assertGreater(cmd.motor_pwm,.25);self.assertLessEqual(cmd.motor_pwm,.50)
+            self.assertEqual(cmd.steering_rad,self.base.steering_rad)
+
+    def test_distinct_evidence_required(self):
+        obs=z(self.now,l=.6,r=.21)
+        for i in range(6):
+            self.assertEqual(self.assist.apply(self.base,obs,self.now+i*.01,self.sup,50.,True),(self.base,''))
+
+    def test_veto_on_invalid_stale_closing_or_near_side(self):
+        for kwargs in ({'l':None},{'f':None},{'r':None},{'l':.08},{'r':.12},{'r':.15},{'f':.60}):
+            self.establish();self.assertEqual(self.feed(**kwargs),(self.base,''))
+        self.establish();obs=SensorData(sample(self.now-.2,.6),sample(self.now,.9),sample(self.now,.21))
+        self.assertEqual(self.assist.apply(self.base,obs,self.now,self.sup,50.,True),(self.base,''))
+
+    def test_no_stop_or_other_pace_override(self):
+        self.establish();stop=ControlCommand(0.,.25)
+        self.assertEqual(self.feed(cmd=stop),(stop,''))
+        self.establish();self.sup.debug.pace_reason='segment_front_approach'
+        self.assertEqual(self.feed(),(self.base,''))
+        self.sup.debug.pace_reason='corner_uncertain';self.establish();self.sup.inner.debug.near_wall=1
+        self.assertEqual(self.feed(),(self.base,''))
+        self.sup.inner.debug.near_wall=0;self.establish();self.sup._side_recheck={}
+        self.assertEqual(self.feed(),(self.base,''))
+
+    def test_first_disabled_s_and_front_budget(self):
+        self.establish();self.assertEqual(self.feed(enabled=False),(self.base,''))
+        self.establish();self.sup.pace=replace(self.pace,straight_pct=60,corner_pct=50)
+        self.assertEqual(self.feed(),(self.base,''));self.sup.pace=self.pace
+        self.establish();self.sup._eligible_front=lambda *a:False
+        self.assertEqual(self.feed(),(self.base,''))
+        self.sup._eligible_front=lambda *a:True;self.establish();self.sup._segment_front_slope=-2.
+        self.assertEqual(self.feed(),(self.base,''))

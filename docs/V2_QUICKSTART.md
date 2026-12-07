@@ -11,6 +11,13 @@ V2는 실차 개발 중인 후보다. 25초/3랩 완주 보장 없음. 현재 �
 - 기존 D2의 코너 내측 벽 접근 완화 조향을 V2 fallback에 적용한다. 기존 속도/안전/시간 초과 게이트는 유지한다.
 - 실차 경로 개선은 재시험이 필요하다. 관측 로그 재생은 폐루프 주행이나 충돌 검증이 아니다.
 
+## V2.2 FAST 속도 보조
+
+- 기존 FAST/MAX 명령에서만 활성화한다. FIRST의 기존 명령, S자 제어, 조향 및 안전 정지 조건은 유지한다.
+- 일반 좌회전의 기존 저속 명령은 실제 front/inner/outer echo, 독립 관측, D2 곡률·외측 여유, 기존 front 예산이 모두 허용할 때만 최대 50%까지 보조한다. TIMEOUT은 가속 근거가 아니다. 명시적 접근 감속, preview, recovery, near-wall, stop은 변경하지 않는다.
+- 기존 straight_boost에 한해 실제 양측/전방 여유와 작은 조향을 확인하면 V2 slew 100%p/s를 125%p/s로 올린다. 기존 150%p/s 상한 이내이며 straight cap과 동적 정지 예산은 변경하지 않는다.
+- `speed_assist_reason`, `speed_assist_target_pct`, `speed_assist_veto`, `straight_accel_pct_s`로 작동/거부 조건을 기록한다. 고정 관측 재생은 실제 가속 및 랩타임 검증이 아니다. 이전 FAST 완주 버전 `backup/v21-fast-3lap`을 유지한다.
+
 ## 프로파일
 
 | CLI profile | Entry | Straight | Corner | 단계 |

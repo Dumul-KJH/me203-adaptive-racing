@@ -10,6 +10,7 @@ from racing.interfaces import ControlCommand,STOP_REQUEST,TrackState,RangeStatus
 from racing.fusion.controller import StepDebug
 from racing.field.angled_race import AngledCalibration,AngledSupervisor,AngledController,nominal_outer_clearance
 from racing.field.angled_pace import PacedSupervisor
+from racing.field.corner_flow import CornerFlow
 from racing.field.segment_hybrid_trial import FieldController
 from racing.field.segment_runtime import EntryRacelineShadow
 from racing.field.segment_hybrid import HybridControl
@@ -90,6 +91,50 @@ class LeftExitTaper:
         return ControlCommand(cmd.motor_pwm,angle),relief
 
 
+class CornerSpeedAssist:
+    """FAST-only bounded boost on corroborated retained turns.
+
+    Reuse D2's geometry and curvature proposal; leave all original steering,
+    raw gates, explicit approach/preview/recovery limits and S turns intact.
+    No boost on missing echoes or a returning close inside wall.
+    """
+    reasons = frozenset(('corner_uncertain','corner_entry_limit','segment_c6_exit_align'))
+
+    def __init__(self):
+        self.flow=CornerFlow();self.veto='disabled'
+
+    def apply(self,cmd,z,now,sup,recent,enabled):
+        if not enabled or sup.pace.straight_pct<80:
+            self.flow=CornerFlow();self.veto='disabled';return cmd,''
+        b=sup.inner.debug
+        if (cmd.motor_pwm<=0 or b.near_wall or b.mode!='ANGLED_CORNER'
+                or b.turn_dir!=1 or sup.inner._lead_active
+                or now<sup._preview_until or sup.debug.stop_reason
+                or now<sup._front_recovery_until or now<sup._side_recovery_until
+                or sup._side_recheck is not None or sup._front_recheck is not None):
+            self.flow=CornerFlow();self.veto='state_or_safety';return cmd,''
+        l,f,r=z.left,z.front,z.right
+        if not (all(q.fresh(now,.12) for q in (l,f,r))
+                and .125<=l.distance_m<=1. and .13<=r.distance_m<=.30
+                and f.distance_m>.70 and abs(l.captured_at_s-r.captured_at_s)<=.10
+                and abs(f.captured_at_s-r.captured_at_s)<=.10):
+            self.flow=CornerFlow();self.veto='raw_echo_geometry';return cmd,''
+        candidate=self.flow.target(sup,cmd,z,now)
+        if candidate is None:
+            self.veto=','.join(self.flow.detail.get('vetoes',[]));return cmd,''
+        if sup.debug.pace_reason not in self.reasons:
+            self.veto='legacy_pace';return cmd,''
+        if f.distance_m+min(0.,sup._segment_front_slope)*(.18+now-f.captured_at_s)<.65:
+            self.veto='front_projection';return cmd,''
+        # Initial field trial: at most 50%, even on FAST/MAX. Never boost
+        # a close/closing inner ray. D2 checks its own short-horizon trends.
+        target=min(50.,candidate[0],sup.pace.corner_pct,
+                   35.+15.*min(1.,max(0.,(self.flow.detail['outer_pred_m']-.12)/.06)))
+        if target<=100.*cmd.motor_pwm or not sup._eligible_front(f,now,max(target,recent),.15):
+            self.veto='target_or_budget';return cmd,''
+        self.veto='';return ControlCommand(target/100.,cmd.steering_rad),candidate[1]
+
+
 class V2Control:
     def __init__(self,p,sp,pace,entry_cap):
         self.p=p;self.pace=pace;self.sp=replace(sp,side_contact_m=max(.05,sp.side_contact_m))
@@ -98,6 +143,7 @@ class V2Control:
         self.entry=HybridControl(self.field,self.shadow,pace,p.vehicle.max_steering_rad,segment_only=True)
         self.fallback=self.field.normal
         self.exit_taper=LeftExitTaper()
+        self.speed_assist=CornerSpeedAssist()
         self.guard=V2Safety(Nominal(p),replace(self.sp),pace)
         self.q=curve();self.tree=cKDTree(self.q[:2].T);self.arc=np.r_[0,np.cumsum(np.hypot(np.diff(self.q[0]),np.diff(self.q[1])))]
         initial_cells()  # Precompute the template before motor output.
@@ -295,13 +341,36 @@ class V2Control:
             enabled=(local is None and normal_left and active._turn_dir==1
                      and self.fallback.debug.mode=='ANGLED_CORNER' and not self.fallback.debug.near_wall))
         if relief:self.debug['exit_taper_relief']=relief
+        # Only change the nominal speed; the same slew and raw safety gate
+        # below still see the proposed speed plus actual recent duty history.
+        cmd,boost=self.speed_assist.apply(cmd,z,now,self.fallback,recent,
+            enabled=(local is None and normal_left and not self.debug.get('opening_preview')))
+        if boost:self.debug.update(speed_assist_reason=boost,speed_assist_target_pct=100.*cmd.motor_pwm)
+        elif self.pace.straight_pct>=80 and self.debug.get('sonar_pace_reason') in self.speed_assist.reasons:
+            self.debug['speed_assist_veto']=self.speed_assist.veto
         # Preserve D1 near-side avoidance before raw contact/fault/clearance gates.
         if all(a.fresh(now,.18) and a.distance_m<.09 for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
         if l.fresh(now,.18) and l.distance_m<.09:cmd=ControlCommand(min(cmd.motor_pwm,.25),min(cmd.steering_rad,-.7*self.p.vehicle.max_steering_rad))
         if r.fresh(now,.18) and r.distance_m<.09:cmd=ControlCommand(min(cmd.motor_pwm,.25),max(cmd.steering_rad,.7*self.p.vehicle.max_steering_rad))
         angle=float(np.clip(cmd.steering_rad,previous_wheel-6*dt,previous_wheel+6*dt))
         angle=float(np.clip(angle,-self.p.vehicle.max_steering_rad,self.p.vehicle.max_steering_rad))
-        duty=min(cmd.motor_pwm*100.,previous_duty+100.*min(dt,.10)) if cmd.motor_pwm>0 else 0.
+        accel=100.
+        # On already-confirmed, genuinely centred straights, use more of the
+        # original D1 150%/s acceleration envelope. Never boost a turn or a
+        # front timeout, nor override an existing low nominal pace.
+        if (self.pace.straight_pct>=80 and local is None
+                and self.debug.get('sonar_pace_reason')=='straight_boost'
+                and self.debug.get('sonar_mode')=='ANGLED_PAIR'
+                and not self.debug.get('opening_preview') and not self.special
+                and abs(angle)<=.10 and abs(previous_wheel)<=.10
+                and all(q.fresh(now,.12) for q in (l,f,r))
+                and .145<=l.distance_m<=.23 and .145<=r.distance_m<=.23
+                and abs(l.distance_m-r.distance_m)<=.05
+                and abs(l.captured_at_s-r.captured_at_s)<=.10
+                and f.distance_m+min(0.,self.fallback._segment_front_slope)*(.18+now-f.captured_at_s)>.75
+                and self.fallback._eligible_front(f,now,max(recent,100.*cmd.motor_pwm),.15)):
+            accel=125.;self.debug['straight_accel_pct_s']=accel
+        duty=min(cmd.motor_pwm*100.,previous_duty+accel*min(dt,.10)) if cmd.motor_pwm>0 else 0.
         proposed=ControlCommand(duty/100.,angle)
         recent=max(30.,duty,previous_duty,*[d for _,d in self.history])
         cmd=self.guard.apply(proposed,z,now,recent)
