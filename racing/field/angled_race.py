@@ -497,6 +497,16 @@ class AngledController:
                     self._exit_count,self._exit_stamps,self._exit_kind = 0,None,None
                     self._observe_open_arc(sensors.right,lo,now_s)
                     goal = self._turn_dir*self._turn_fraction*limit
+                    # A wide left-arc exit can oversteer at full lock when
+                    # both wall rays recede. Only ease an established left
+                    # turn after two distinct genuinely long front returns.
+                    # This changes steering, not speed or the bridge deadline.
+                    if (c.first_left_only and self._turn_dir==1
+                            and now_s-self._turn_started>=.60
+                            and front>.80 and self._front_clear_count>=2
+                            and sensors.left.distance_m>.45
+                            and sensors.right.distance_m>.30):
+                        goal*=.75
                     self._steer = clamp(goal,self._steer-t.rate_rad_s*dt,
                                         self._steer+t.rate_rad_s*dt)
                     self._evidence = self._turn_dir
@@ -567,6 +577,14 @@ class AngledController:
         if turn == -1 and ro and l is not None and l <= c.right_full_lock_m:
             fraction = 1.
         old = self._turn_dir
+        if (c.first_left_only and old and turn==-old and front is not None
+                and front>.80):
+            # A very close former inner-wall return can require avoidance,
+            # but is not by itself evidence of a new opposite corner.
+            # Keep the normal near-wall steering veto below.
+            new_outer=l if turn==-1 else r
+            if new_outer is not None and new_outer<c.near_m:
+                turn=0
         if turn and (not old or turn == old or (ro if turn == -1 else lo)):
             if turn != old:
                 self._reset_turn()
