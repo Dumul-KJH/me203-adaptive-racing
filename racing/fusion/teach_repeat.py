@@ -91,12 +91,10 @@ def front_clear(sonar, minimum):
             or (sample.status == RangeStatus.OK and sample.distance_m > minimum))
 
 
-def record(car, sonar, stop_distance, cap, path):
+def record(car, cap, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     started = last_packet = time.monotonic()
     first_motion = None
-    next_front = started
-    clear = False
     buffer = b""
     current = STOP
     fd = sys.stdin.fileno()
@@ -106,12 +104,6 @@ def record(car, sonar, stop_distance, cap, path):
         try:
             while time.monotonic() - started < MAX_RUN_S:
                 now = time.monotonic()
-                if now >= next_front:
-                    clear = front_clear(sonar, stop_distance)
-                    next_front = now + FRONT_POLL_S
-                if current[1] and not clear:
-                    print("Front stop. Recording ended.", flush=True)
-                    break
                 if current[1] and now - last_packet > WATCHDOG_S:
                     print("Keyboard link lost. Recording ended.", flush=True)
                     break
@@ -133,10 +125,6 @@ def record(car, sonar, stop_distance, cap, path):
                         raise ValueError("Invalid keyboard packet")
                     forward, steer, boost = map(int, fields)
                     last_packet = time.monotonic()
-                    if forward and not clear:
-                        if first_motion is not None:
-                            return
-                        continue
                     duty = (cap if boost else min(LOW_DUTY, cap)) if forward else 0.0
                     command = float(steer), duty
                     if first_motion is None and duty:
@@ -233,17 +221,17 @@ def main():
     from racing.course.line_tracing_low_mount import Car
     from racing.fusion.sonar import UltrasonicReader
 
-    problems = hw.problems(require_front=True)
+    problems = hw.problems(require_front=args.mode == "replay")
     if problems:
         parser.error("; ".join(problems))
     car = Car(False)
     try:
+        if args.mode == "record":
+            record(car, args.boost_duty, args.path)
+            return
         sonar = UltrasonicReader(GPIO, {"front": hw.front_pins}, hw, fusion.ultrasonic.max_range_m)
         try:
-            if args.mode == "record":
-                record(car, sonar, fusion.speed.front_stop_m, args.boost_duty, args.path)
-            else:
-                replay(car, sonar, fusion.speed.front_stop_m, rows)
+            replay(car, sonar, fusion.speed.front_stop_m, rows)
         finally:
             car.drive(0)
             sonar.close()
