@@ -15,6 +15,8 @@ STRAIGHT_FRONT_MIN_M = 1.0
 STRAIGHT_OFFSET_MAX_M = 0.02
 STRAIGHT_STEER_MAX_RAD = 0.10
 STRAIGHT_CONFIRM_SAMPLES = 2
+NORMAL_PWM = 0.50
+NEAR_WALL_PWM = 0.35
 
 
 class SprintWallPD(FusionController):
@@ -55,6 +57,14 @@ class SprintWallPD(FusionController):
 
     def _target_pwm(self, sensors, track, dbg, front, steer):
         target = super()._target_pwm(sensors, track, dbg, front, steer)
+        near_wall = any(self._range_ok(sample, self._prev_now)
+                        and sample.distance_m <= self.p.corner.side_near_m
+                        for sample in (sensors.left, sensors.right))
+        limited = (near_wall or front is None or front < self.p.speed.front_slow_m)
+        if target is not None:
+            target = NEAR_WALL_PWM if limited else NORMAL_PWM
+            if limited:
+                self._pwm = min(self._pwm, target)
         aligned = (target is not None and dbg.left_ok and dbg.right_ok
                    and not dbg.opening_side and not dbg.near_wall
                    and dbg.offset_m is not None and abs(dbg.offset_m) <= STRAIGHT_OFFSET_MAX_M
@@ -86,7 +96,7 @@ class SprintWallPD(FusionController):
                 self.debug = StepDebug(mode="LAUNCH", target_pwm=LAUNCH_PWM)
                 return ControlCommand(LAUNCH_PWM, 0.0)
             self.launched = True
-            self._pwm = self.p.speed.fallback_pwm
+            self._pwm = NORMAL_PWM
         command = super().step(sensors, TrackState(now_s), now_s)
         if self._boost_active:
             self.debug.mode += "+STRAIGHT_BOOST"
