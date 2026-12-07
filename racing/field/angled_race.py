@@ -737,9 +737,15 @@ class AngledController:
                         self._segment_c6_clear_stamp=stamps
                     if self._segment_c6_clear_count>=2:
                         self._segment_c6_relaxed=True
+                    # Once the exit geometry was confirmed, a missing
+                    # front ping must not reapply full left lock. This is
+                    # steering continuity only; the supervisor still owns
+                    # the raw front stop, speed, and timeout decisions.
+                    front_support=(front is not None and front>.65) or (
+                        f.status==RangeStatus.TIMEOUT and front_far)
                     if (self._segment_c6_relaxed and outer>=.23 and
-                            f.fresh(now_s,c.max_age_s) and front is not None and front>.65
-                            and gap is not None and gap>c.corner_full_lock_gap_m):
+                            front_support and
+                            gap is not None and gap>c.corner_full_lock_gap_m):
                         goal=min(goal,.66*limit)
             mode = "ANGLED_CORNER"
             d.turn_dir, d.turn_source = turn, "ultrasonic"
