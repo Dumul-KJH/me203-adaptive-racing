@@ -109,6 +109,13 @@ class FastPacePlan(PacePlan):
             raise ValueError("fast pace parameters outside trial envelope")
 
 
+@dataclass(frozen=True)
+class SegmentFastPacePlan(FastPacePlan):
+    """Explicit sonar-only high-cap trial; 50% is a conditional cruise target."""
+    def _corner_limit(self):
+        return 80.
+
+
 @dataclass
 class PaceDebug(SupervisedDebug):
     pace_reason: str = ""
@@ -490,8 +497,10 @@ class PacedSupervisor(AngledSupervisor):
             entry=duty
         if not self._eligible_front(f,now,max(entry,duty),.12):
             entry=duty
+        recent_limit=(p.corner_pct if isinstance(p,SegmentFastPacePlan)
+                      and self._arc_count>=2 else 60.)
         clear=(d>=.15 and self._arc_pred>=.145 and gap is not None and gap>.085
-                and f.distance_m>.70 and self._pace_recent_pct<=60
+                and f.distance_m>.70 and self._pace_recent_pct<=recent_limit
                 and now-self.inner._turn_started>=.25)
         if clear:
             stamps=(outer.captured_at_s,f.captured_at_s)
@@ -663,6 +672,37 @@ class PacedSupervisor(AngledSupervisor):
             return duty,"exit_flow_cancel",False
         self._exit_flow_target_pct=max(duty,target)
         return self._exit_flow_target_pct,"exit_flow_recenter",False
+
+    def _segment_cruise_floor(self,base,target,reason,sensors,now,recent):
+        """Raise positive ordinary commands only on corroborated geometry.
+        Never raise a stop, preview brake, or recovery command.
+        """
+        p,c=self.pace,self.inner.c
+        b=self.inner.debug
+        if (not isinstance(p,SegmentFastPacePlan) or target<=0 or target>=50
+                or base.motor_pwm<=0 or b.near_wall or self.inner._lead_active
+                or now<self._preview_until or getattr(self.debug,'stop_reason','')):
+            return target,reason
+        f=sensors.front
+        if not (f.fresh(now,.12) and .65<f.distance_m<=c.range_m
+                and self._eligible_front(f,now,max(50.,recent),.15)):
+            return target,reason
+        l,r=sensors.left,sensors.right
+        if b.mode=='ANGLED_PAIR' and not b.turn_dir and not b.opening_side:
+            if (all(q.fresh(now,.12) and .125<=q.distance_m<=.25 for q in (l,r))
+                    and abs(l.captured_at_s-r.captured_at_s)<=.10
+                    and abs(l.distance_m-c.left_ref_m)<=.045
+                    and abs(r.distance_m-c.right_ref_m)<=.045
+                    and abs(base.steering_rad)<=.14):
+                return min(50.,p.straight_pct),'segment_cruise_50'
+        if (b.mode=='ANGLED_CORNER' and b.turn_dir and b.opening_side==b.turn_dir
+                and self._arc_key==(b.turn_dir,self.inner._turn_started)
+                and self._arc_count>=2 and self._arc_pred>=.15
+                and self._front_turn_clear(sensors,now,b.turn_dir)
+                and abs(base.steering_rad)>=.7*self.inner.p.vehicle.max_steering_rad
+                and not self.inner._exit_count):
+            return min(50.,p.corner_pct),'segment_arc_50'
+        return target,reason
 
     def _fast_target(self,base,sensors,now):
         p,c=self.pace,self.inner.c
@@ -836,6 +876,8 @@ class PacedSupervisor(AngledSupervisor):
                             and 0<=sample.captured_at_s-old.captured_at_s<=.15):
                         self._exit_flow_samples[name]=(old.captured_at_s,old.distance_m,0.)
             target,reason,held=self._fast_target(base,sensors,now_s)
+            if isinstance(p,SegmentFastPacePlan):
+                target,reason=self._segment_cruise_floor(base,target,reason,sensors,now_s,recent)
             requested=target
             base_pct=base.motor_pwm*100.
             if target>base_pct:
