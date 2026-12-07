@@ -161,6 +161,8 @@ class SideSonarController:
         self.entered_from_straight = False
         self.brake_s = 0.0
         self.corner_magnitude = None
+        self.corner_turn = 0.0                    # dead-reckoned |heading change| in this corner (rad)
+        self.pre_corner_index: Optional[int] = None
         self.lateral_history = deque(maxlen=8)    # (time, look-ahead lateral) on the straight
         self.speed_est = 0.0
         self.straight_distance = 0.0
@@ -238,6 +240,8 @@ class SideSonarController:
         return 0.0 if lateral is None else self._lane_curvature(now_s, lateral)[0]
 
     def _enter_corner(self, now_s, direction) -> str:
+        self.pre_corner_index = self.next_index
+        self.corner_turn = 0.0
         expected = self._expected()
         event = "corner_enter"
         if expected is None:
@@ -316,6 +320,8 @@ class SideSonarController:
             self.speed_est = self.cfg.speed.step(self.speed_est, self.last_duty, dt)
             if self.mode == STRAIGHT:
                 self.straight_distance += self.speed_est * dt
+            elif self.mode == CORNER:
+                self.corner_turn += abs(self.last_curvature) * self.speed_est * dt
         self.last_step_s = now_s
 
     def _finish_corner(self):
@@ -447,6 +453,12 @@ class SideSonarController:
         elapsed = now_s - self.corner_started_s
         if elapsed > t.max_corner_s:
             return self._stop(now_s, "corner_timeout")
+        # Not before an S bend: there the inner beam meets the next bend's outer wall early.
+        if (t.cancel_max_turn_deg is not None and self.entered_from_straight
+                and not self._s_bend_follows(s)
+                and self.corner_turn < math.radians(t.cancel_max_turn_deg)
+                and inner.streak(self._is_wall, self.corner_started_s) >= t.cancel_wall_samples):
+            return self._cancel_corner(now_s, event)
         if elapsed >= t.min_corner_s:
             # S bend: the outer wall of this corner opens into the inner side of the next one.
             follow = self._expected(1)
@@ -503,6 +515,18 @@ class SideSonarController:
         if self.entered_from_straight and elapsed < self.brake_s:
             duty = 0.0
         return self._decision(duty, s * magnitude, now_s, event=event)
+
+    def _cancel_corner(self, now_s: float, event: str) -> Decision:
+        """The opening was a wall glitch: back to the same straight, corner not counted."""
+        turned = math.degrees(self.corner_turn)
+        self.mode = STRAIGHT
+        self.next_index = self.pre_corner_index
+        self.corner_dir = 0
+        self.corner_number = 0
+        self.brake_s = 0.0
+        self.lateral_history.clear()
+        return self._straight_step_with_event(
+            now_s, (event + " " if event else "") + f"corner_cancel:{turned:.0f}deg")
 
     def _straight_step_with_event(self, now_s: float, event: str) -> Decision:
         d = self._straight_step(now_s)

@@ -129,6 +129,13 @@ class Tuning:
     # ---- corner exit ----
     exit_m: float = 0.30                  # inner reading back below this = inner wall regained
     exit_samples: int = 2
+    # False-entry cancel: if the inner wall comes back (<= wall_max_m for
+    # cancel_wall_samples readings in a row) before the dead-reckoned turn reaches
+    # cancel_max_turn_deg, the "opening" was a wall glitch: go back to the straight
+    # without counting a corner. Field 2026-12-08: 1-2 far readings (0.365, 0.63/0.45 m)
+    # on the long straight, then the wall at ~0.21 m again. None = off.
+    cancel_wall_samples: int = 3
+    cancel_max_turn_deg: Optional[float] = 35.0
     min_corner_s: float = 0.35
     max_corner_s: float = 6.0             # safety: stop if a bend never ends
     # In the corner before the S bend, wait this long for the outer opening before

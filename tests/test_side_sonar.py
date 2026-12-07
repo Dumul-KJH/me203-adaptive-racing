@@ -241,6 +241,32 @@ class CornerTest(unittest.TestCase):
         drv.feed(0.75, right)                           # a real opening: one far echo
         self.assertEqual(c.mode, CORNER)
 
+    def test_wall_glitch_entry_is_cancelled(self):
+        # Field 2026-12-08: 0.63 / 0.45 m on the long straight, then the wall again.
+        c, drv = self.straight()
+        left, right = straight_ranges(-0.03)
+        drv.feed(0.63, right)
+        self.assertEqual(c.mode, CORNER)
+        drv.feed(0.45, right)
+        d = drv.run(6, left, right)
+        self.assertEqual(c.mode, STRAIGHT)
+        self.assertEqual((c.corners_done, d.next_corner), (0, 1))
+        events = []
+        for _ in range(2):
+            events.append(drv.feed(0.8, right).event)
+        self.assertEqual(c.mode, CORNER)                # the real opening still enters C1
+        self.assertEqual(c.corner_number, 1)
+
+    def test_real_corner_is_not_cancelled(self):
+        c, drv = self.straight()
+        right = straight_ranges(-0.03)[1]
+        drv.run(40, "timeout", right)                   # turning: inner open, outer wall
+        self.assertEqual(c.mode, CORNER)
+        self.assertGreater(c.corner_turn, math.radians(CFG.tuning.cancel_max_turn_deg))
+        drv.run(4, 0.2, right)                          # inner wall back after the turn
+        self.assertEqual(c.mode, STRAIGHT)
+        self.assertEqual(c.corners_done, 1)
+
     def test_unexpected_side_needs_more_evidence(self):
         c, drv = self.straight()                        # next corner C1 is a left
         left = straight_ranges(-0.03)[0]
