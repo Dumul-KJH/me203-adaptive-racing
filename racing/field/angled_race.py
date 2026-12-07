@@ -790,6 +790,16 @@ class AngledController:
                 if (c.segment_fast_approach and not self._segment_c6 and
                         outer is not None and outer<.14):
                     corner_fraction=max(corner_fraction,.92+.08*clamp((.14-outer)/.04,0.,1.))
+                # Slightly wider ordinary arc after entry, only with
+                # genuine outer clearance. Retain full steering on outer
+                # approach and all raw contact/near-wall overrides.
+                if (c.segment_fast_approach and not self._segment_c6
+                        and now_s-self._turn_started>=.20
+                        and outer is not None and outer>=.155
+                        and gap is not None and gap>.085
+                        and f.fresh(now_s,.12) and front is not None and front>.70):
+                    relief=.06+.06*clamp((outer-.155)/.065,0.,1.)
+                    corner_fraction=min(corner_fraction,.92-relief)
                 goal = turn*corner_fraction*limit
                 # C6 follows a confirmed sustained right turn (C5).
                 # A returning left echo arrives too late to prevent the
