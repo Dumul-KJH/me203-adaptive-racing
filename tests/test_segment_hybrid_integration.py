@@ -240,8 +240,12 @@ class TestIntegration(unittest.TestCase):
         cmd=step(2.,None,.892,.274)
         self.assertTrue(inner._segment_c6_relaxed)
         self.assertLessEqual(cmd.steering_rad,.66*.384375+1e-9)
+        # S-fast-04: outer range fell below .23 m with clear front.
+        # Confirmed exit must retain the smaller steering angle.
+        cmd=step(2.1,None,.85,.2134)
+        self.assertLessEqual(cmd.steering_rad,.66*.384375+1e-9)
         # A close outer return must not retain relaxed steering.
-        cmd=step(2.1,.61,.94,.08)
+        cmd=step(2.2,.61,.94,.08)
         self.assertGreater(cmd.steering_rad,.66*.384375)
 
     def test_localization_expiry_continues_and_retries_map(self):
