@@ -32,6 +32,48 @@ class TestHybrid(unittest.TestCase):
         b=Cmd(.5,.15)
         self.assertEqual(pick_command(b,p(a=.35),S(),{'localized':True})[0],b)
         self.assertEqual(pick_command(b,p(a=.16),S(),{})[0],b)
+    def test_speed_cap_survives_steering_disagreement_and_dropout(self):
+        from racing.field.segment_hybrid import limit_hybrid_pace
+        base=Cmd(.8,.25)
+        cmd,reason=pick_command(base,p(a=-.20),S(turn_dir=1),{'localized':True})
+        self.assertEqual(reason,'sonar_feedback_disagreement')
+        cmd,cap,at=limit_hybrid_pace(cmd,50.,.032,1.,{'localized':True,'map_speed_cap_pct':42.},None,None)
+        self.assertAlmostEqual(cmd.motor_pwm,.42)
+        self.assertEqual(cmd.steering_rad,.25)
+        cmd,cap,at=limit_hybrid_pace(base,42.,.032,1.1,{'localized':False},cap,at)
+        self.assertAlmostEqual(cmd.motor_pwm,.42)
+        cmd,cap,at=limit_hybrid_pace(base,42.,.032,1.4,{},cap,at)
+        self.assertAlmostEqual(cmd.motor_pwm,.452)
+        cmd,_,_=limit_hybrid_pace(Cmd(0.,0.),42.,.032,1.5,{},cap,at)
+        self.assertEqual(cmd.motor_pwm,0.)
+    def test_map_advisory_does_not_accelerate_or_override_local_stop(self):
+        b=Cmd(.4,.10)
+        c,why=pick_command(b,p(reason='map_advisory',d=.8,a=.18),S(),{'localized':True})
+        self.assertEqual(why,'hybrid_raceline')
+        self.assertEqual(c.motor_pwm,.4)
+        stop=Cmd(0.,.1)
+        self.assertEqual(pick_command(stop,p(reason='map_advisory'),S(),{'localized':True})[0],stop)
+    def test_vectorized_turn_consensus_matches_original(self):
+        import numpy as np
+        from racing.field.segment_runtime import upcoming_turn_consensus
+        model=S(total=2.,pieces=[(0.,None,.5,0.),(.5,None,.5,1.),
+                                    (1.,None,.5,0.),(1.5,None,.5,-1.)])
+        rng=np.random.default_rng(8)
+        def old(states):
+            votes=[]
+            for q in states:
+                dirs=set()
+                for ds in np.linspace(0.,.35,8):
+                    pos=(q[0]+ds)%model.total
+                    for start,_,length,k in model.pieces:
+                        if start<=pos<start+length and abs(k)>1e-9:
+                            dirs.add(1 if k>0 else -1)
+                votes.append(next(iter(dirs)) if len(dirs)==1 else 0)
+            return next((d for d in (1,-1) if votes.count(d)>=.875*len(votes)),0)
+        for center in np.linspace(-.1,2.1,40):
+            states=np.column_stack([center+rng.normal(0,.035,16),np.zeros((16,3))])
+            self.assertEqual(upcoming_turn_consensus(model,states),old(states))
+
     def test_recorded_baseline_commands_are_preserved_on_map_failure(self):
         path=os.environ.get('ME203_V6_ARCHIVE')
         if not path: self.skipTest('optional actual V6 archive')
