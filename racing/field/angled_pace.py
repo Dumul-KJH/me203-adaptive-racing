@@ -185,6 +185,8 @@ class PacedSupervisor(AngledSupervisor):
         self._front_recovery_until=-math.inf
         self._preview_until=-math.inf
         self._preview_side=""
+        self._segment_front_sample=None
+        self._segment_front_slope=0.
         self._clear_arc()
         self._clear_exit_flow()
 
@@ -731,6 +733,30 @@ class PacedSupervisor(AngledSupervisor):
         self._exit_flow_target_pct=max(duty,target)
         return self._exit_flow_target_pct,"exit_flow_recenter",False
 
+    def _segment_front_approach(self,sensors,now):
+        """Anticipate a closing front ray; no change to the raw stop gate.
+        The ray derivative is a warning, not a vehicle speed measurement.
+        """
+        f=sensors.front
+        if not f.fresh(now,.12):
+            return None
+        old=self._segment_front_sample
+        if old is None or f.captured_at_s>old.captured_at_s:
+            interval=0. if old is None else f.captured_at_s-old.captured_at_s
+            self._segment_front_slope=(
+                min(0.,(f.distance_m-old.distance_m)/interval)
+                if .04<=interval<=.15 else 0.)
+            self._segment_front_sample=f
+        if self._segment_front_slope>=-.30:
+            return None
+        projected=f.distance_m+self._segment_front_slope*.18
+        # Preserve high speed on clear approaches; progressively limit
+        # only when the projected ray would consume the braking reserve.
+        for pct in range(int(self.pace.straight_pct),49,-5):
+            if projected>self.pace.budget(pct)[1]+.15:
+                return float(pct)
+        return 30.
+
     def _segment_cruise_floor(self,base,target,reason,sensors,now,recent):
         """Raise positive ordinary commands only on corroborated geometry.
         Never raise a stop, preview brake, or recovery command.
@@ -904,6 +930,7 @@ class PacedSupervisor(AngledSupervisor):
             self._clear_exit_flow()
             self._clear_arc()
             return self._front_recheck_step(sensors,track,now_s,recent)
+        approach_cap=self._segment_front_approach(sensors,now_s) if isinstance(p,SegmentFastPacePlan) else None
         self._preview_corner(sensors,now_s)
         front_candidate=self._front_spike_candidate(sensors,now_s,recent)
         candidate=self._side_spike_candidate(sensors,now_s,recent)
@@ -962,6 +989,9 @@ class PacedSupervisor(AngledSupervisor):
             target,reason,held=self._fast_target(base,sensors,now_s)
             if isinstance(p,SegmentFastPacePlan):
                 target,reason=self._segment_cruise_floor(base,target,reason,sensors,now_s,recent)
+                if approach_cap is not None and target>approach_cap:
+                    target=approach_cap
+                    reason='segment_front_approach'
             requested=target
             base_pct=base.motor_pwm*100.
             if target>base_pct:
