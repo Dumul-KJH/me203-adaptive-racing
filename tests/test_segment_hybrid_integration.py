@@ -59,6 +59,65 @@ class TestIntegration(unittest.TestCase):
         self.assertEqual(n.calls,1)
         self.assertEqual(cmd,n.cmd)
 
+    def test_recorded_false_right_cue_before_c1(self):
+        from racing.field.angled_race import AngledController,AngledCalibration
+        from racing.fusion.params import FusionParams
+        from racing.interfaces import TrackState
+        inner=AngledController(FusionParams(),calibration=AngledCalibration(first_left_only=True))
+        for at,l,r,f in [(1.,.194561,.686511,.879888),
+                         (1.096,.159557,.692850,.858638)]:
+            z=SensorData(RangeSample(at,RangeStatus.OK,l),
+                         RangeSample(at,RangeStatus.OK,f),
+                         RangeSample(at,RangeStatus.OK,r))
+            cmd=inner.step(z,TrackState(at),at)
+        self.assertEqual(inner.debug.turn_dir,0)
+        # A close wall still commands avoidance rather than ignoring it.
+        at=1.192
+        z=SensorData(RangeSample(at,RangeStatus.OK,.07),RangeSample(at,RangeStatus.OK,.85),RangeSample(at,RangeStatus.OK,.62))
+        inner.step(z,TrackState(at),at)
+        self.assertEqual(inner.debug.near_wall,1)
+        self.assertEqual(inner.debug.turn_dir,0)
+
+    def test_recorded_c6_near_inner_return_is_not_opposite_turn(self):
+        from racing.field.angled_race import AngledController,AngledCalibration
+        from racing.fusion.params import FusionParams
+        from racing.interfaces import TrackState
+        inner=AngledController(FusionParams(),calibration=AngledCalibration(first_left_only=True))
+        inner._first_left_complete=True
+        inner._turn_dir=1
+        inner._turn_started=.1
+        inner._turn_seen=.95
+        inner._steer=.38
+        inner._open_count['right']=3
+        inner._stamps['right']=.95
+        z=SensorData(RangeSample(1.,RangeStatus.OK,.050408),
+                     RangeSample(1.,RangeStatus.OK,.963630),
+                     RangeSample(1.,RangeStatus.OK,.336990))
+        inner.step(z,TrackState(1.),1.)
+        self.assertNotEqual(inner.debug.turn_dir,-1)
+        self.assertEqual(inner.debug.near_wall,1)
+
+    def test_recorded_front_timeout_waits_for_real_clearance(self):
+        h,n,sh=self.build('localization_lost')
+        n._last_ok['front']=RangeSample(.65,RangeStatus.OK,.529350)
+        def sensor(at,f):
+            return SensorData(RangeSample(at,RangeStatus.OK,.161187),
+                RangeSample(at,RangeStatus.TIMEOUT) if f is None else RangeSample(at,RangeStatus.OK,f),
+                RangeSample(at,RangeStatus.OK,.170784))
+        def normal_step(z,*args):
+            if z.front.status==RangeStatus.TIMEOUT:
+                raise SupervisorStop('FRONT_CLEARANCE')
+            return ControlCommand(.3,0.)
+        n.step=normal_step
+        n._eligible_front=lambda *args:True
+        cmd,*_=h.step(sensor(1.,None),1.,30.,0.)
+        self.assertEqual(cmd.motor_pwm,0.)
+        for at,f in [(1.1,None),(1.2,.85),(1.3,.84),(1.4,.84)]:
+            cmd,*_=h.step(sensor(at,f),at,0.,0.)
+            self.assertEqual(cmd.motor_pwm,0.)
+        cmd,*_=h.step(sensor(1.51,.84),1.51,0.,0.)
+        self.assertEqual(cmd.motor_pwm,.25)
+
     def test_localization_expiry_continues_and_retries_map(self):
         h,n,sh=self.build();cmd,state,why,_=h.step(sensors(1.),1.,50.,.15)
         self.assertEqual(cmd,n.cmd);self.assertEqual(state,'SONAR_RACE')
