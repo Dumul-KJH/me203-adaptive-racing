@@ -9,7 +9,7 @@ from racing.interfaces import RangeSample,RangeStatus,SensorData
 from racing.field.segment_hybrid_trial import FieldController
 from racing.field.segment_hybrid import HybridControl
 from racing.field.angled_race import AngledTuning,resolve_m1
-from racing.field.angled_pace import FastPacePlan,corrected_copy
+from racing.field.angled_pace import FastPacePlan,SegmentFastPacePlan,corrected_copy
 from racing.field.segment_runtime import EntryRacelineShadow
 from racing.field.supervisor import SupervisorStop
 from racing.simulation.segment_closed_loop import LocalMap,Reference
@@ -17,15 +17,17 @@ from racing.simulation.measured_track import Dimensions
 from racing.simulation.segment_raceline import generate
 from racing.simulation.segment_timeout_guard import MapTimeoutGuard
 
-ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('control',type=Path);ap.add_argument('--measurements',type=Path,default=Path('config/field_measurements.json'));ap.add_argument('--segment-only',action='store_true');args=ap.parse_args()
+ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('control',type=Path);ap.add_argument('--measurements',type=Path,default=Path('config/field_measurements.json'));ap.add_argument('--segment-only',action='store_true');ap.add_argument('--straight',type=int,default=80);ap.add_argument('--corner',type=int,default=50);args=ap.parse_args()
+if not args.segment_only and (args.straight>80 or args.corner>50):ap.error('high caps require --segment-only')
 data=corrected_copy(json.loads(args.measurements.read_text()));p,hw,sp,smap=resolve_m1(data,AngledTuning())
 row=next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)
-pace=FastPacePlan(straight_pct=80,corner_pct=50,speed30_mps=float(row['speed_mps']),cycle_s=float(data['ultrasonic']['cycle_period_s']),read_p95_s=float(data['ultrasonic']['read_ms_p95'])/1000.,early_turn_enabled=1)
+plan_type=SegmentFastPacePlan if args.segment_only and (args.straight>80 or args.corner>50) else FastPacePlan
+pace=plan_type(straight_pct=args.straight,corner_pct=args.corner,speed30_mps=float(row['speed_mps']),cycle_s=float(data['ultrasonic']['cycle_period_s']),read_p95_s=float(data['ultrasonic']['read_ms_p95'])/1000.,early_turn_enabled=1)
 if args.segment_only:
-    shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace)
+    shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=50,straight_cap=args.straight,corner_cap=args.corner,field_pace=pace)
 else:
     dim=Dimensions(width=.42);model=LocalMap(dim);ref=Reference(generate(margin=.075))
-    shadow=EntryRacelineShadow(model,ref,p,replace(sp),entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace,field_map_guard=MapTimeoutGuard(model,dim))
+    shadow=EntryRacelineShadow(model,ref,p,replace(sp),entry_cap=50,straight_cap=args.straight,corner_cap=args.corner,field_pace=pace,field_map_guard=MapTimeoutGuard(model,dim))
 hybrid=HybridControl(FieldController(p,sp,pace),shadow,pace,p.vehicle.max_steering_rad,segment_only=args.segment_only)
 counts=Counter();prev_duty=prev_wheel=0.;max_ms=0.;stop=None;last=None;overruns=0;states=[];last_cmd=None;last_step=None;c6_relaxed_rows=0
 def recorded_rows():
