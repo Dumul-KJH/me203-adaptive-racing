@@ -438,13 +438,31 @@ class DownwardLineTracingTest(unittest.TestCase):
                                                  line_tracing.ALIGN_TURN_BACK_MAX_S))
         turning = line_tracing.AlignmentEdge(math.radians(-6.0), (60, 0), (70, 119), 3.0)
         self.assertEqual(alignment.step(1.23, turning, False, -1.0)[1], -line_tracing.ALIGN_REVERSE_PWM)
-        straight = line_tracing.AlignmentEdge(math.radians(-1.0), (60, 0), (62, 119), 2.0)
+        # Ends at the heading tolerance (5 deg), not at straight: less front swing toward the wall.
+        straight = line_tracing.AlignmentEdge(math.radians(-4.5), (60, 0), (66, 119), 2.0)
         self.assertEqual(alignment.step(1.33, straight, False, -1.0), (0.0, 0.0, None))
         self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
         self.assertAlmostEqual(alignment.forward_budget, budget + 0.20)
         # Only once: a large heading at the next settle goes on to the existing corrections.
         alignment.step(1.80, edge, False, -1.0)
         self.assertNotIn(alignment.state, ("CENTER_TURN_PRESTEER", "CENTER_TURN_BACK"))
+
+    def test_tape_lost_after_reverse_turn_uses_its_last_heading(self):
+        # Run 2026-12-07: heading -5 deg at the end of the turn, then no tape at rest -> was ALIGN_ABORT.
+        for last_deg, state in ((-4.5, "ALIGN_DONE"), (-8.0, "ALIGN_ABORT")):
+            with self.subTest(last_deg=last_deg):
+                alignment = line_tracing.TapeAlignment()
+                alignment.start(0.0, 0.35)
+                alignment.tries, alignment.turn_back_done = 1, True
+                alignment.turn_back_steer = line_tracing.ALIGN_TURN_BACK_STEER
+                alignment.enter("CENTER_TURN_BACK", 1.0)
+                last = line_tracing.AlignmentEdge(math.radians(last_deg), (60, 0), (66, 119), 4.8)
+                alignment.step(1.03, last, False, -1.0)                 # -4.5: within tolerance, ends
+                if alignment.state == "CENTER_TURN_BACK":
+                    alignment.step(1.45, None, False, -1.0)             # -8: time limit
+                self.assertEqual(alignment.state, "CENTER_BACK_SETTLE")
+                alignment.step(2.00, None, False, -1.0)                 # no tape at rest
+                self.assertEqual(alignment.state, state)
 
     def test_reverse_turn_stops_when_the_tape_edge_is_lost(self):
         alignment = line_tracing.TapeAlignment()
