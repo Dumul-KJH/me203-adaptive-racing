@@ -71,3 +71,20 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(e.observed,count)
         e.propagate(.032,0,0)
         self.assertEqual(e.update(0,0.,'ok',.18),'accepted')
+
+class SensorPredictionEquivalenceTests(unittest.TestCase):
+    def test_single_mount_matches_original_all_mount_rays(self):
+        from racing.simulation.local_m3_estimator import sensor_predictions,association
+        e=LocalEstimator(.5,'prior',1)
+        for i in range(5):
+            e.propagate((i+1)*.096,50.,.2 if i%2 else -.2)
+            cells=e.cells
+            for sensor in range(3):
+                actual=sensor_predictions(cells,sensor)
+                expected=np.empty_like(actual)
+                for j,angle in enumerate((0.,-5.,5.)):
+                    for direction in (1,-1):
+                        mask=cells[:,9]==direction
+                        expected[j,mask]=predict(cells[mask,:5],direction,angle)[:,sensor]
+                np.testing.assert_allclose(actual,expected,rtol=0,atol=0,equal_nan=True)
+                np.testing.assert_array_equal(association(cells,sensor,actual[0]),association(cells,sensor))

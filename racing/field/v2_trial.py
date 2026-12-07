@@ -121,7 +121,7 @@ def _preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair):
         from racing.simulation.local_clearance_compare import pp
         pp(e.representative(),controller.q,controller.tree,controller.arc)
         max_ms=max(max_ms,(time.perf_counter()-begin)*1000.)
-    if max_ms>32.:raise ValueError('preflight estimator exceeds 32ms budget on this machine')
+    if max_ms>32.:raise ValueError(f'preflight estimator exceeds 32ms budget on this machine: max={max_ms:.2f}ms')
     now=hw.clock();check(now)
     return dict(passed=True,motor_opened=hw.car is not None,profile_reserve_m=pace.budget(pace.straight_pct)[1],estimator_max_ms=max_ms,echo_counts=valid,race_start_checked=require_start_pair,latest=snapshot(now))
 

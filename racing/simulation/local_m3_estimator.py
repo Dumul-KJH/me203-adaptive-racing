@@ -6,7 +6,8 @@ Truth is never an input to this estimator.
 from collections import deque
 import itertools,math,time
 import numpy as np
-from racing.simulation.local_corner_geometry import predict
+from racing.simulation.local_corner_geometry import predict, MOUNTS
+from racing.simulation.c2_temporal import rays
 from racing.simulation.local_clearance_compare import advance
 
 
@@ -26,9 +27,25 @@ def expected(cells):
     return out
 
 
-def association(cells,sensor):
-    from racing.simulation.local_corner_geometry import MOUNTS
-    values=expected(cells)[:,sensor];mx,my,yaw=MOUNTS[sensor]
+def sensor_predictions(cells,sensor):
+    """Same central and +/-5 degree rays, only for the observed sensor.
+
+    Broadcast the direction and beam axis instead of repeating all three
+    mounts and both direction subsets. Keep every hypothesis and bound.
+    """
+    mx,my,yaw=MOUNTS[sensor]
+    x,y,h,r,w=cells[:,:5].T
+    direction=cells[:,9]
+    ox=x+mx*np.cos(h)-my*np.sin(h)
+    oy=y+mx*np.sin(h)+my*np.cos(h)
+    angles=direction*(h+yaw+np.array([0.,math.radians(-5.),math.radians(5.)])[:,None])
+    distance=rays(ox,direction*oy,angles,r,w)
+    return np.where((distance>.02)&(distance<=1.),distance,np.nan)
+
+
+def association(cells,sensor,values=None):
+    if values is None:values=expected(cells)[:,sensor]
+    mx,my,yaw=MOUNTS[sensor]
     h=cells[:,2];x=cells[:,0]+mx*np.cos(h)-my*np.sin(h)+values*np.cos(h+yaw)
     y=cells[:,9]*(cells[:,1]+mx*np.sin(h)+my*np.cos(h)+values*np.sin(h+yaw))
     # 0 no return, 1 incoming tangent, 2 arc, 3 outgoing tangent.
@@ -75,28 +92,18 @@ class LocalEstimator:
         self.last[sensor]=stamp
         if status!='ok' or value is None or not math.isfinite(value) or not .02<value<=1.:
             self.recompute();return 'unavailable'
-        pred=expected(captured)[:,sensor]
-        # Existing beam/pose/geometry discretization needs a deliberately broad envelope.
-        # Three angular rays plus cell-sized pose residual allowance. Not calibrated.
-        spread=np.full(len(pred),.035)
+        vals=sensor_predictions(captured,sensor)
+        pred=vals[0]
         residual=abs(pred-value)
-        # Near tangent/association changes: include angular alternatives, not last range hold.
-        from racing.simulation.local_corner_geometry import predict as ray
-        alternatives=[pred]
-        for angle in (-5.,5.):
-            values=np.empty(len(pred))
-            for direction in (1,-1):
-                ix=captured[:,9]==direction
-                values[ix]=ray(captured[ix,:5],direction,angle)[:,sensor]
-            alternatives.append(values)
-        vals=np.array(alternatives);finite=np.isfinite(vals)
+        # Identical three-ray envelope; only the observed mount is computed.
+        finite=np.isfinite(vals)
         lo=np.min(np.where(finite,vals,np.inf),axis=0);hi=np.max(np.where(finite,vals,-np.inf),axis=0)
         error=np.maximum(np.maximum(lo-value,value-hi),0.)
         # 4cm longitudinal, 2cm lateral, .04rad cell extents; broad ray allowance.
         tolerance=.045+.02*self.travel
         penalty=np.minimum(6.,error/tolerance);penalty[~np.isfinite(penalty)]=6.
         self.events.append((stamp,penalty,sensor));self.last_residual=residual;self.observed+=1
-        self.association_labels=association(captured,sensor)
+        self.association_labels=association(captured,sensor,pred)
         self.latest_valid=self.now
         self.recompute()
         self.latency_ms.append((time.perf_counter()-begin)*1000)
