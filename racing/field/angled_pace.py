@@ -436,8 +436,17 @@ class PacedSupervisor(AngledSupervisor):
             for inside,outside in (("left","right"),("right","left")):
                 a,b=getattr(sensors,inside),getattr(sensors,outside)
                 pa,pb=self._last_ok[inside],self._last_ok[outside]
+                # Round-robin sonar updates one ray per tick. For the
+                # retained ray use its preceding distinct real observation.
+                prior=getattr(self.inner,'_lead_previous',{})
+                if pa is not None and a.captured_at_s==pa.captured_at_s:
+                    pa=prior.get(inside)
+                if pb is not None and b.captured_at_s==pb.captured_at_s:
+                    pb=prior.get(outside)
                 if not (pa is not None and pb is not None and
+                        pa.status==RangeStatus.OK and pb.status==RangeStatus.OK and
                         a.fresh(now,.12) and b.fresh(now,.12) and
+                        abs(a.captured_at_s-b.captured_at_s)<=.10 and
                         .10<pa.distance_m<.24 and .10<pb.distance_m<.24 and
                         .10<b.distance_m<.25 and
                         .04<=a.captured_at_s-pa.captured_at_s<=.15 and
