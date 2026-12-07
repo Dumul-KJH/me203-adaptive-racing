@@ -44,6 +44,12 @@ CSV_FIELDS = ("t_s", "sensor", "status", "distance_m", "left_m", "right_m", "mod
 # Supply voltages accepted by --battery-v (12 V: the setup everything was tuned on, d9a8222).
 BATTERY_V_RANGE = (11.0, 14.0)
 TUNED_V = 12.0
+# From this supply on (14 V) the straights are faster, so the S handover also comes earlier
+# (operator's step 2, on top of s_unwind_curvature 0.7): the outer wall only has to pass
+# 0.15 m (was 0.17) after a 40 deg (was 45) turn in C4. --tune still overrides these.
+# Sim, S 80, 8 seeds: no difference to the default (the sim opens the outer side at once).
+FAST_SUPPLY_V = 13.5
+FAST_SUPPLY_TUNING = {"s_early_outer_m": 0.15, "s_early_min_turn_deg": 40.0}
 
 
 def with_battery(cfg: SideSonarConfig, battery_v) -> SideSonarConfig:
@@ -81,6 +87,8 @@ def build_config(args) -> SideSonarConfig:
             s_duty if i in (3, 4) else (corner if args.corner_duty is not None else d) for i, d in enumerate(base))
     if args.max_duty is not None:
         changes["max_duty"] = args.max_duty
+    if getattr(args, "battery_v", None) is not None and args.battery_v >= FAST_SUPPLY_V:
+        changes.update(FAST_SUPPLY_TUNING)
     if args.tune:
         extra = json.loads(args.tune)
         unknown = sorted(set(extra) - set(asdict(t)))
@@ -387,9 +395,10 @@ def parse_args(argv=None):
     ap.add_argument("--corner-duty", type=float, default=None, help="C1, C2, C3, C6 duty")
     ap.add_argument("--s-duty", type=float, default=None, help="C4 and C5 (S bend) duty")
     ap.add_argument("--max-duty", type=float, default=None)
-    ap.add_argument("--battery-v", type=float, default=13.0,
-                    help="motor supply (V), default 13. Corner, S and approach duties are given as at "
-                         "12 V and scaled by 12/V; straight and max duty are not. 12 = the 12 V setup (d9a8222)")
+    ap.add_argument("--battery-v", type=float, default=14.0,
+                    help="motor supply (V), default 14. Corner, S and approach duties are given as at "
+                         "12 V and scaled by 12/V; straight and max duty are not. From 13.5 V the S handover "
+                         "comes earlier. Backups: 12 V = d9a8222, 13 V = bd7dd89")
     ap.add_argument("--servo-center", type=float, default=None,
                     help="straight-ahead servo angle (deg), default 85 (config); allowed 80..100")
     ap.add_argument("--ping-interval", type=float, default=0.010,

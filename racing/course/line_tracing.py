@@ -74,10 +74,12 @@ FOLLOW_OPPOSING_HEADING_RATIO = 0.35
 # so the motor sees the same mean voltage (duty x supply) as at 12 V. Logs keep the 12 V-equivalent value.
 TUNED_V = 12.0
 BATTERY_V_RANGE = (11.0, 14.0)
-# [CALIB] Extra duty factor above TUNED_V. 2026-12-08 at 13 V the car stopped ~0.3 cm further past the red
-# light than at 12 V. Travel after the first red frame ~ v x (one frame + coast tau 0.15 s) ~ v x 0.18 s, so
-# about 4 % less speed is ~3 mm less. Slows the whole line stage by the same 4 %. 12 V is not affected.
-HIGH_SUPPLY_TRIM = 0.96
+# [CALIB] Extra duty factor above TUNED_V, (supply V, factor), linear in between. Travel after the first red
+# frame ~ v x (one frame + coast tau 0.15 s) ~ 0.4 m/s x 0.18 s ~ 7 cm, so 1 % less speed is ~0.7 mm less.
+# 13 V: stopped ~0.3 cm further past the red light than at 12 V (2026-12-08) -> 4 % less.
+# 14 V: same 0.3 cm as 13 V (operator) -> 4 % less, not measured at 14 V.
+# Slows the whole line stage by the same factor. 12 V and below are not affected.
+SUPPLY_TRIM = ((12.0, 1.0), (13.0, 0.96), (14.0, 0.96))
 SPEED_STRAIGHT = 28              # [CALIB] reduced from 34% to lower stopping coast
 SPEED_CURVE = 25                 # [CALIB] reduced from 30% to slow corners and coasting
 SPEED_GO = 100                   # full motor PWM duty (hardware max 100%) when leaving on green
@@ -1018,7 +1020,8 @@ def motor_duty(speed, duty_scale):
 
 def supply_duty_scale(battery_v):
     """Motor duty factor for this supply: same mean voltage as at TUNED_V, trimmed above it."""
-    return TUNED_V / battery_v * (HIGH_SUPPLY_TRIM if battery_v > TUNED_V else 1.0)
+    trim = float(np.interp(battery_v, [v for v, _ in SUPPLY_TRIM], [k for _, k in SUPPLY_TRIM]))
+    return TUNED_V / battery_v * trim
 
 
 class Car:
@@ -1185,9 +1188,9 @@ def main(argv=None, on_green=None):
     ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
     ap.add_argument("--no-light", action="store_true", help="ignore the traffic light (line tracing only)")
     ap.add_argument("--no-wait", action="store_true", help="start immediately without Enter")
-    ap.add_argument("--battery-v", type=float, default=13.0,
-                    help=f"motor supply (V), default 13; speeds are tuned at {TUNED_V:g} V and scaled by "
-                         f"{TUNED_V:g}/V, x {HIGH_SUPPLY_TRIM:g} above {TUNED_V:g} V (12 = no scaling)")
+    ap.add_argument("--battery-v", type=float, default=14.0,
+                    help=f"motor supply (V), default 14; speeds are tuned at {TUNED_V:g} V and scaled by "
+                         f"{TUNED_V:g}/V and the SUPPLY_TRIM factor (12 = no scaling)")
     ap.add_argument("--start-straight-s", type=float,
                     help=f"after centring the wheels for {START_SETTLE_S:g} s, drive straight this long before "
                          f"line following (default {START_STRAIGHT_S:g} on the car, 0 for --images; 0 = off)")

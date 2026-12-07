@@ -600,7 +600,7 @@ class RunnerTest(unittest.TestCase):
     def test_12v_is_the_backup_and_13v_keeps_corner_speeds(self):
         argv = ["--straight-duty", "100", "--approach-duty", "100", "--corner-duty", "100", "--s-duty", "80"]
         v12 = build_config(parse_args(argv + ["--battery-v", "12"]))
-        v13 = build_config(parse_args(argv))                              # default 13 V
+        v13 = build_config(parse_args(argv + ["--battery-v", "13"]))
         self.assertEqual(v12.speed, CFG.speed)                            # untouched 12 V setup
         self.assertEqual(v12.tuning.corner_duty_by_corner, (100, 100, 100, 80, 80, 100))
         k = 12 / 13
@@ -613,6 +613,22 @@ class RunnerTest(unittest.TestCase):
         SideSonarController(v13)                                          # valid config
         with self.assertRaises(SystemExit):
             parse_args(["--battery-v", "24"])
+
+    def test_14v_is_the_default_and_hands_the_s_bend_over_earlier(self):
+        argv = ["--straight-duty", "100", "--approach-duty", "100", "--corner-duty", "100", "--s-duty", "80"]
+        v13 = build_config(parse_args(argv + ["--battery-v", "13"]))
+        v14 = build_config(parse_args(argv))                              # default 14 V
+        self.assertEqual(v14.speed.battery_v, 14.0)
+        for d, d13 in zip(v14.tuning.corner_duty_by_corner, v13.tuning.corner_duty_by_corner):
+            self.assertAlmostEqual(d, d13 * 13 / 14)                      # still 12 V corner speeds
+        self.assertEqual((v13.tuning.s_early_outer_m, v13.tuning.s_early_min_turn_deg),
+                         (CFG.tuning.s_early_outer_m, CFG.tuning.s_early_min_turn_deg))   # 13 V backup
+        self.assertEqual((v14.tuning.s_early_outer_m, v14.tuning.s_early_min_turn_deg), (0.15, 40.0))
+        self.assertEqual(v14.tuning.s_unwind_curvature, 0.7)
+        self.assertGreater(v14.speed.steady_speed(100), v13.speed.steady_speed(100))
+        tuned = build_config(parse_args(argv + ["--tune", '{"s_early_outer_m": 0.17}']))
+        self.assertEqual(tuned.tuning.s_early_outer_m, 0.17)              # --tune wins
+        SideSonarController(v14)
 
     def test_line_constant_check(self):
         good = types.SimpleNamespace(STEER_DIR=1, SERVO_LIMIT=(45, 135))
@@ -779,7 +795,7 @@ class FromLineTest(unittest.TestCase):
         class FakeLineCar:                          # line_tracing.Car: module-constant centre
             def __init__(self, dry):
                 self.dry, self.closed, self.angles = dry, False, []
-                self.duty_scale = 12 / 13                   # line stage at 13 V
+                self.duty_scale = 12 / 14                   # line stage at 14 V
 
             def steer(self, s):
                 angle = max(45, min(135, 94 + 45 * s))
@@ -839,7 +855,7 @@ class FromLineTest(unittest.TestCase):
     def test_line_args_pass_through_only_with_from_line(self):
         from racing.side_sonar.run import line_argv
         args = parse_args(["--from-line", "--curve-outside-cm", "2.0"])
-        self.assertEqual(line_argv(args), ["--dry", "--battery-v", "13", "--curve-outside-cm", "2.0"])
+        self.assertEqual(line_argv(args), ["--dry", "--battery-v", "14", "--curve-outside-cm", "2.0"])
         self.assertEqual(line_argv(parse_args(["--from-line", "--drive", "--battery-v", "12"])),
                          ["--battery-v", "12"])
         with self.assertRaises(SystemExit):
@@ -866,7 +882,7 @@ class FromLineTest(unittest.TestCase):
 
         main(["--from-line", "--max-run-s", "0.15", "--log-dir", self.tmp.name], line_main=fake_line_main)
         car = seen["car"]
-        self.assertEqual(seen["argv"], ["--dry", "--battery-v", "13"])
+        self.assertEqual(seen["argv"], ["--dry", "--battery-v", "14"])
         self.assertEqual(car.angles[0], CFG.servo.center_deg)    # steered around 85, not 94
         self.assertEqual(car.duty_scale, 1.0)                    # racing duties are not scaled twice
         drives = [d for e, *d in self.events if e == "drive"]
