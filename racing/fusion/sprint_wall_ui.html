@@ -17,7 +17,7 @@ input,button,select{font:inherit;color:inherit;border:1px solid var(--line);bord
 button{cursor:pointer}button:disabled{opacity:.55;cursor:wait}.run{background:var(--lime);color:#172400;font-weight:700;width:100%;margin-bottom:16px}
 input[type=range]{flex:1;min-width:70px;accent-color:var(--lime);padding:0}output{font-variant-numeric:tabular-nums}
 .field{display:grid;grid-template-columns:1fr 85px;align-items:center;gap:8px;margin:6px 0;color:var(--muted);font-size:13px}
-.field input{width:100%;font-variant-numeric:tabular-nums}summary{cursor:pointer;margin-top:16px}.note{font-size:12px;color:var(--muted);line-height:1.5}
+.field small{grid-column:1/-1;font-size:11px;line-height:1.4;color:var(--muted);margin-bottom:4px}.field input{width:100%;font-variant-numeric:tabular-nums}summary{cursor:pointer;margin-top:16px}.note{font-size:12px;color:var(--muted);line-height:1.5}
 @media(max-width:760px){main{padding:12px}.layout{grid-template-columns:1fr}}
 </style>
 </head>
@@ -39,6 +39,7 @@ input[type=range]{flex:1;min-width:70px;accent-color:var(--lime);padding:0}outpu
 <form class="card" id="settings">
 <button type="submit" class="run" id="run" disabled>시뮬레이션 실행</button>
 <h2>PID · 모터 출력</h2><div id="primary"></div>
+<details open><summary>코너 기본 조향</summary><div id="corner"></div></details>
 <details><summary>거리 · 조향 · 나머지 제어 설정</summary><div id="advanced"></div></details>
 <details><summary>트랙 · 출발 자세 · 센서 모델</summary><div id="environment"></div></details>
 <p class="note">PWM은 0~1. 차체와 초음파는 모델이며 S자 형상과 트랙 폭은 추정값입니다.</p>
@@ -59,14 +60,28 @@ const environmentLabels = {
   yaw_deg:'출발 방향 오차 (°)', noise_cm:'센서 노이즈 (cm)',
   laps:'목표 랩', seconds:'시간 제한 (초)', seed:'랜덤 시드'
 };
+const environmentHints = {
+  max_steer_deg:'올리면 모델이 더 작은 반경으로 회전할 수 있음',
+  width_cm:'넓히면 차체와 벽 사이에 공간이 더 생김',
+  side_angle_deg:'올리면 측면 센서가 정측면에 더 가까운 방향을 봄',
+  speed_mps:'올리면 같은 PWM에서도 모델의 주행 속도가 빨라짐',
+  offset_cm:'양수는 출발점을 왼쪽, 음수는 오른쪽으로 옮김',
+  yaw_deg:'양수는 출발 방향을 왼쪽, 음수는 오른쪽으로 틀어 줌',
+  noise_cm:'올리면 초음파 거리값이 더 흔들림',
+  laps:'늘리면 완료에 필요한 바퀴 수가 늘어남',
+  seconds:'늘리면 시뮬레이션이 더 오래 주행할 수 있음',
+  seed:'바꾸면 센서 노이즈 패턴이 달라짐'
+};
 let data, project, playing=false, time=0, frame=0, last=null;
-function field(group, name, value, label) {
+function field(group, name, value, label, hint) {
   const row=document.createElement('label'), title=document.createElement('span');
   const input=document.createElement('input');
   row.className='field'; title.textContent=label;
   input.type='number'; input.step='any'; input.required=true; input.value=value;
   input.name=name; input.dataset.group=(group==='environment'||name==='max_steer_deg')?'environment':'tuning';
-  input.title=name; row.append(title,input); $(group).append(row);
+  input.title=name; row.append(title,input);
+  if(hint){const note=document.createElement('small');note.textContent=hint;row.append(note);}
+  $(group).append(row);
 }
 function fit(walls) {
   const points=walls.flat(), xs=points.map(p=>p[0]), ys=points.map(p=>p[1]);
@@ -131,8 +146,8 @@ async function init(){
   try{
     const response=await fetch('/settings');if(!response.ok)throw Error('설정을 불러오지 못했어요.');
     const values=await response.json();
-    for(const [name,value] of Object.entries(values.tuning)) field(name in primary?'primary':'advanced',name,value,primary[name]||name);
-    for(const [name,value] of Object.entries(values.environment)) field(name==='max_steer_deg'?'primary':'environment',name,value,environmentLabels[name]||primary[name]||name);
+    for(const [name,value] of Object.entries(values.tuning)) field(name in primary?'primary':name.startsWith('CORNER_')?'corner':'advanced',name,value,primary[name]||name,values.help[name]);
+    for(const [name,value] of Object.entries(values.environment)) field(name==='max_steer_deg'?'primary':'environment',name,value,environmentLabels[name]||primary[name]||name,environmentHints[name]);
     $('run').disabled=false;$('settings').requestSubmit();
   }catch(error){$('status').textContent=error.message;}
 }

@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 
+from racing.fusion.sprint_wall_pd import TUNING_HELP
 from racing.fusion.sprint_wall_sim import DEFAULT_STEERING_DEG, simulate, tuning
 
 
@@ -46,7 +47,7 @@ class Dashboard(BaseHTTPRequestHandler):
             self.send_body(200, "text/html; charset=utf-8",
                            Path(__file__).with_suffix(".html").read_bytes())
         elif self.path == "/settings":
-            self.send_json(200, {"tuning": tuning(), "environment": ENVIRONMENT})
+            self.send_json(200, {"tuning": tuning(), "environment": ENVIRONMENT, "help": TUNING_HELP})
         else:
             self.send_error(404)
 
