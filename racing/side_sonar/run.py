@@ -6,13 +6,14 @@
 
 --from-line runs racing/course/line_tracing.main (B's downward line tracing, its own
 servo centre 94 and its own options: anything this parser does not know is passed to it,
-e.g. --center --curve-follow --recover-line). On green it closes its camera and calls
-on_green(car, dry) at once (no blind GO sprint, motor stopped); racing then starts with the
-same Car, steered around this config's servo centre (RecenteredCar), on the straight before
-C1 (first straight length unknown). The racing launch (--launch-s, default 0.5 s here)
-replaces the sprint: max duty while holding the first right-wall reading, with the right
-sensor pinged twice per left ping; then normal course driving. Racing options are checked
-before the line stage starts.
+e.g. --curve-follow --recover-line). At the red light it sets the wheels along the tape;
+on green it closes its camera and calls on_green(car, dry, tape_heading_rad) at once (no
+blind GO sprint, motor stopped); racing then starts with the same Car, steered around this
+config's servo centre (RecenteredCar), on the straight before C1 (first straight length
+unknown). The racing launch (--launch-s, default 0.5 s here) replaces the sprint: max duty,
+no corner detection, first turning by the line stage's heading with the wheels along the
+tape, then holding the right-wall reading; the right sensor is pinged twice per left ping.
+Then normal course driving. Racing options are checked before the line stage starts.
 
 Hardware comes from the existing team code (not redefined here):
     motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 85 deg
@@ -26,6 +27,7 @@ Not validated on the real car.
 import argparse
 import csv
 import json
+import math
 import subprocess
 import time
 from dataclasses import asdict, replace
@@ -149,6 +151,14 @@ def git_sha():
 
 
 LAUNCH_PING_PATTERN = ("right", "right", "left")
+LAUNCH_TURN_MAX_RAD = math.radians(30)   # larger line-stage headings are not trusted
+
+
+def launch_turn(tape_heading_rad):
+    """Launch turn (left positive) from the line stage's tape heading (positive: tape leans right)."""
+    if tape_heading_rad is None or not math.isfinite(tape_heading_rad):
+        return 0.0
+    return max(-LAUNCH_TURN_MAX_RAD, min(LAUNCH_TURN_MAX_RAD, -tape_heading_rad))
 
 # Sanity window for --servo-center: wider than any centre used so far (85..94), narrow enough
 # to catch a typo such as 9.1 or 910.
@@ -205,13 +215,14 @@ def preflight(args):
     return cfg
 
 
-def run(args, car=None, line_dry=None) -> str:
+def run(args, car=None, line_dry=None, tape_heading_rad=None) -> str:
     """Race. car: the open Car from the line stage (on_green hand-off), not closed here."""
     cfg = build_config(args)
     controller = SideSonarController(cfg, start_corner=args.start_corner,
                                      finish_after_corners=len(cfg.course.order) * args.laps if args.laps else None,
                                      finish_straight_s=args.finish_straight_s,
-                                     first_straight_m=args.first_straight_m, launch_s=args.launch_s)
+                                     first_straight_m=args.first_straight_m, launch_s=args.launch_s,
+                                     launch_turn_rad=launch_turn(tape_heading_rad))
     from racing.fusion.params import HardwareParams
     from racing.fusion.sonar import UltrasonicReader
     own_car = car is None
@@ -232,6 +243,7 @@ def run(args, car=None, line_dry=None) -> str:
     (folder / "meta.json").write_text(json.dumps({
         "tool": "side_sonar.run", "dry": dry, "args": vars(args), "git_sha": git_sha(),
         "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s, "from_line": not own_car,
+        "tape_heading_deg": None if tape_heading_rad is None else math.degrees(tape_heading_rad),
         "validated_on_car": False}, indent=1, default=str))
     print("log:", folder, "dry:", dry, "servo centre:", cfg.servo.center_deg, "deg", flush=True)
 
@@ -251,8 +263,8 @@ def run(args, car=None, line_dry=None) -> str:
             car = RecenteredCar(car, line, cfg.servo)
         GPIO.setmode(GPIO.BCM)
         sonar = UltrasonicReader(GPIO, {"left": hw.left_pins, "right": hw.right_pins}, hw, cfg.sensors.max_range_m)
-        car.steer(0.0)
         if own_car:
+            car.steer(0.0)                        # a handed Car keeps the line stage's wheel angle
             car.drive(0)
             if args.start_delay > 0:              # after GO: start at once
                 time.sleep(args.start_delay)
@@ -372,7 +384,8 @@ def main(argv=None, line_main=None):
     if line_main is None:
         from racing.course.line_tracing import main as line_main
     ends = []
-    line_main(argv=line_argv(args), on_green=lambda car, dry: ends.append(run(args, car, dry)))
+    line_main(argv=line_argv(args),
+              on_green=lambda car, dry, heading=None: ends.append(run(args, car, dry, heading)))
     if not ends:
         print("line stage ended without GO: no racing", flush=True)
 

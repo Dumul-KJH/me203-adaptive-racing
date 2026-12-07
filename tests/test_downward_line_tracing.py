@@ -792,7 +792,7 @@ class DownwardLineTracingTest(unittest.TestCase):
         green_only[:40, 20:100] = (0, 255, 0)
         seen = []
 
-        def on_green(car, dry):
+        def on_green(car, dry, tape_heading_rad):
             seen.append((car.speed, car.angle, dry, car.motor_timer))
 
         with tempfile.TemporaryDirectory() as directory:
@@ -807,6 +807,39 @@ class DownwardLineTracingTest(unittest.TestCase):
         # once, on the first GO frame: no sprint, motor stopped (servo not yet commanded this frame)
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0][0], 0.0)
+
+    def test_red_stop_cuts_early_sets_wheels_along_tape_and_hands_heading_to_racing(self):
+        tilted = self.tape(70, 0.15)                     # tape leans left going up: heading < 0
+        faint = tilted.copy()
+        faint[:10, 125:140] = (0, 0, 255)                # 150 px: RED_STOP_FRAC <= red < LIGHT_MIN_FRAC
+        red = tilted.copy()
+        red[:40, 100:160] = (0, 0, 255)
+        green = np.full_like(tilted, 30)
+        green[:40, 20:100] = (0, 255, 0)
+        frames = [tilted] * 8 + [faint] * 2 + [red] * 4 + [green] * 4
+        seen = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            images = root / "images"
+            images.mkdir()
+            for index, frame in enumerate(frames):
+                self.assertTrue(cv2.imwrite(str(images / f"{index:02}.png"), frame))
+            with (patch.object(line_tracing, "__file__", str(root / "line_tracing.py")),
+                  redirect_stdout(io.StringIO())):
+                line_tracing.main(argv=["--images", str(images), "--curve-follow", "--lens-to-rear-axle-mm", "243"],
+                                  on_green=lambda car, dry, h: seen.append(h))
+            log_path, = root.glob("logs/*/log.csv")
+            with log_path.open(newline="") as log:
+                rows = list(csv.DictReader(log))
+        self.assertTrue(line_tracing.RED_STOP_FRAC <= float(rows[8]["red"]) < line_tracing.LIGHT_MIN_FRAC)
+        self.assertEqual((rows[8]["state"], float(rows[8]["speed"])), ("FOLLOW", 0.0))   # motor cut at once
+        self.assertEqual(rows[9]["state"], "STOP")                                        # before 3 % red
+        heading = math.atan(-0.15)
+        self.assertEqual(len(seen), 1)
+        self.assertAlmostEqual(seen[0], heading, delta=math.radians(2))
+        stop_angle = float(rows[12]["angle"])
+        self.assertLess(stop_angle, line_tracing.SERVO_CENTER)                           # wheels turned left
+        self.assertTrue(all(float(r["speed"]) == 0.0 for r in rows[8:]))
 
     def test_recovery_resumes_forward_on_stable_clipped_tape_after_settle(self):
         full = self.tape(50)

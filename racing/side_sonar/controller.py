@@ -133,15 +133,21 @@ class SideTracker:
 class SideSonarController:
     def __init__(self, config: SideSonarConfig = SideSonarConfig(), start_corner: int = 1,
                  finish_after_corners: Optional[int] = None, finish_straight_s: float = 0.0,
-                 first_straight_m: Optional[float] = None, launch_s: float = 0.0):
+                 first_straight_m: Optional[float] = None, launch_s: float = 0.0,
+                 launch_turn_rad: float = 0.0):
         """start_corner: the first corner ahead (1..6). first_straight_m: rough distance
         from the start to that corner. Default None: unknown (the race starts after
         line tracing at no fixed point), so the first straight uses no dead-reckoned
         distance: no TIMEOUT gating and approach duty until the first corner.
         launch_s: drive at max_duty for this long from the first step (start after the
-        green light), unless a corner is entered first. Steering then holds the first
-        right-wall reading (the line-stage alignment may be off, and the lane centre of
-        the hand-off point is not known); normal lane keeping follows."""
+        green light), with no corner detection (the hand-off point at the traffic light
+        has no usable left wall: 2026-12-08 run entered C1 at 0.12 s). Steering:
+          1. launch_turn_rad (left positive): heading error left by the line stage, which
+             set the wheels along the tape at the red light. Keep that wheel angle
+             (curvature tan(|turn|) / wheelbase) until the dead-reckoned turn reaches it.
+          2. Then hold the right-wall reading taken at that moment (the lane centre at
+             the hand-off point is not known).
+        Normal course driving follows."""
         problems = config.problems()
         if problems:
             raise ValueError("; ".join(problems))
@@ -159,6 +165,10 @@ class SideSonarController:
         self.launch_s = launch_s
         self.launched = False                    # a corner was entered: launch over
         self.launch_right_m = None               # right wall distance held during launch
+        if abs(launch_turn_rad) > math.radians(45):
+            raise ValueError("launch_turn_rad must be within +/-45 deg")
+        self.launch_turn_rad = launch_turn_rad
+        self.launch_turned = 0.0                 # dead-reckoned |turn| so far in the launch
         self.lateral_from_launch = False         # lateral_history holds launch values
         self.finish_after_corners = finish_after_corners
         self.finish_straight_s = finish_straight_s
@@ -333,6 +343,8 @@ class SideSonarController:
             self.speed_est = self.cfg.speed.step(self.speed_est, self.last_duty, dt)
             if self.mode == STRAIGHT:
                 self.straight_distance += self.speed_est * dt
+                if self.launching(now_s):
+                    self.launch_turned += abs(self.last_curvature) * self.speed_est * dt
             elif self.mode == CORNER:
                 self.corner_turn += abs(self.last_curvature) * self.speed_est * dt
         self.last_step_s = now_s
@@ -408,6 +420,8 @@ class SideSonarController:
         t = self.t
         since = self.last_exit_s
         lateral = self.lateral_estimate(now_s)
+        if self.launching(now_s):
+            return self._launch_step(now_s)
         if now_s - self.last_exit_s >= t.min_straight_s:
             expected = self._expected()
             opened = {}
@@ -446,20 +460,14 @@ class SideSonarController:
                     return self._stop(now_s, "unexplained_opening")
             else:
                 self.open_since_s = None
-        launch = self.launching(now_s)
-        if launch:
-            lateral = self._launch_lateral(now_s)
-        if launch != self.lateral_from_launch:
+        if self.lateral_from_launch:
             self.lateral_history.clear()         # the two references differ: no rate across the switch
-            self.lateral_from_launch = launch
+            self.lateral_from_launch = False
         if lateral is None:
             self.lateral_history.clear()
-            duty = t.max_duty if launch else t.corner_duty
-            return self._decision(duty, 0.0, now_s, reason="launch" if launch else "no_wall", lateral=None)
+            return self._decision(t.corner_duty, 0.0, now_s, reason="no_wall", lateral=None)
         curvature, rate = self._lane_curvature(now_s, lateral)
-        if launch:
-            duty = t.max_duty
-        elif now_s - self.last_exit_s < t.exit_hold_s or self.open_since_s:
+        if now_s - self.last_exit_s < t.exit_hold_s or self.open_since_s:
             duty = t.corner_duty
         elif (self._approaching() or abs(lateral - t.straight_offset_m) > t.settle_error_m
               or abs(rate) > t.settle_rate_mps):
@@ -475,6 +483,22 @@ class SideSonarController:
         if self.started_s is None:
             return self.launch_s > 0
         return now_s - self.started_s < self.launch_s
+
+    def _launch_step(self, now_s: float) -> Decision:
+        """Max duty; first the heading turn left by the line stage, then hold the right wall."""
+        t = self.t
+        remaining = abs(self.launch_turn_rad) - self.launch_turned
+        if remaining > 0:
+            curvature = math.copysign(math.tan(abs(self.launch_turn_rad)) / self.map.wheelbase_m,
+                                      self.launch_turn_rad)
+            return self._decision(t.max_duty, curvature, now_s, reason="launch_turn")
+        lateral = self._launch_lateral(now_s)
+        self.lateral_from_launch = True
+        if lateral is None:
+            self.lateral_history.clear()
+            return self._decision(t.max_duty, 0.0, now_s, reason="launch", lateral=None)
+        curvature, _ = self._lane_curvature(now_s, lateral)
+        return self._decision(t.max_duty, curvature, now_s, reason="launch_hold", lateral=lateral)
 
     def _launch_lateral(self, now_s: float) -> Optional[float]:
         """Lateral (positive left) that keeps the first right-wall reading of the launch."""

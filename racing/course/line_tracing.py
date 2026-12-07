@@ -19,8 +19,10 @@ Use --recover-line in practice with clear space behind the car for one short rev
 Camera frames default to a 180-degree rotation for the downward mount.
 Image folders default to normal orientation because saved debug images are already corrected.
 Racing hand-off: main(argv, on_green) is called by racing.side_sonar.run --from-line.
-    On green the motor is stopped (no GO sprint), the camera is closed and on_green(car, dry)
-    is called; the racing code takes over the same Car (its launch replaces the sprint).
+    The red stop cuts the motor on the first red frame (RED_STOP_FRAC). Without --center the
+    wheels are then set along the tape (last tape heading). On green the motor is stopped
+    (no GO sprint), the camera is closed and on_green(car, dry, tape_heading_rad) is called;
+    the racing code takes over the same Car (its launch replaces the sprint).
     This file closes the Car when on_green returns. Without on_green, GO sprints as before.
 
 Coordinate / sign conventions (image frame, processing resolution 160x120):
@@ -113,6 +115,10 @@ LEFT_TEST_RADIUS_M, RIGHT_TEST_RADIUS_M = 1.095 / 2, 0.930 / 2
 # ---- Traffic light (thresholds checked on Lab 8 red/green images) ----
 USE_LIGHT = True
 LIGHT_MIN_FRAC = 0.03            # red/green covering >= 3% of the image counts as a light
+RED_STOP_FRAC = 0.005            # [CALIB] red stop: cut the motor on the first frame at this fraction, stop on
+                                 #         LIGHT_CONFIRM frames (2026-12-08 overshot the light; red was exactly 0
+                                 #         in FOLLOW before the light in the 12/07 runs, first frames 0.007/0.051)
+STOP_HEADING_MAX_AGE_S = 0.5     # tape heading older than this is not used to set the wheels at the red stop
 LIGHT_CONFIRM = 2                # consecutive frames needed before changing state
 STOP_ROW = 0.0                   # [CALIB] stop when the bottom of the red area reaches this fraction of image height
                                  #         0.0 = stop as soon as seen. Use red_bot read with --dry at the stop line
@@ -978,6 +984,14 @@ class CurveExitAssist:
         return CURVE_EXIT_MAX_TRIM * straight_weight * time_weight
 
 
+def wheels_along_tape(last_heading, now, curve_steering):
+    """Steer that points the front wheels along the tape (wheel angle = tape heading), or None."""
+    if last_heading is None or curve_steering is None or now - last_heading[0] > STOP_HEADING_MAX_AGE_S:
+        return None
+    steer, _ = curve_steering.steer_for_angle(last_heading[1])
+    return float(np.clip(steer, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT))
+
+
 def speed_for(steer):
     return SPEED_STRAIGHT - (SPEED_STRAIGHT - SPEED_CURVE) * min(abs(steer), 1.0)
 
@@ -1138,7 +1152,7 @@ def annotate(small, line, light, state, steer, angle, speed, path=None, alignmen
 # =====================================================================
 
 def main(argv=None, on_green=None):
-    """argv: options (default sys.argv). on_green(car, dry): racing hand-off after the GO sprint."""
+    """argv: options (default sys.argv). on_green(car, dry, tape_heading_rad): racing hand-off on green."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true", help="do not drive the motors (calibration)")
     ap.add_argument("--images", help="offline test on an image folder instead of the camera (implies --dry)")
@@ -1234,6 +1248,10 @@ def main(argv=None, on_green=None):
 
     state = "START" if start_straight_s > 0 else "FOLLOW"
     red_cnt = green_cnt = 0
+    red_stop_cnt = 0
+    last_heading = None                  # (time, tape heading rad) from the left tape edge
+    stop_steer = None
+    stop_heading = None                  # tape heading at the red stop, handed to racing
     steer = 0.0
     line_streak = 0
     t_prev = None
@@ -1241,6 +1259,7 @@ def main(argv=None, on_green=None):
     go_t = None
     frame_i = 0
     alignment = TapeAlignment() if args.center else None
+    wheels_at_tape = on_green is not None and alignment is None   # racing after, no alignment maneuver
     recovery = LineRecovery() if args.recover_line else None
     last_command_speed = 0.0
     hand_off = False
@@ -1277,14 +1296,18 @@ def main(argv=None, on_green=None):
                 "red": 0.0, "green": 0.0, "red_bot": -1.0, "green_bot": -1.0, "color_mask": None}
             line = detect_line(small, light["color_mask"])
             alignment_edge = (detect_alignment_edge(small, light["color_mask"], args.center_body_distance_cm)
-                              if alignment is not None and (state == "FOLLOW" or state.startswith("CENTER_"))
+                              if ((alignment is not None or wheels_at_tape)
+                                  and (state == "FOLLOW" or state.startswith("CENTER_")))
                               else None)
             heading = alignment_edge.heading_rad if alignment_edge is not None else None
+            if heading is not None and state == "FOLLOW":
+                last_heading = (now, heading)
             proc_ms = (time.perf_counter() - p0) * 1e3
 
             red_cnt = red_cnt + 1 if light["red"] >= LIGHT_MIN_FRAC else 0
+            red_stop_cnt = red_stop_cnt + 1 if light["red"] >= RED_STOP_FRAC else 0
             green_cnt = green_cnt + 1 if light["green"] >= LIGHT_MIN_FRAC else 0
-            signal_seen = red_cnt > 0 or green_cnt > 0
+            signal_seen = red_stop_cnt > 0 or green_cnt > 0
 
             pulse_s = None
             path = None
@@ -1300,15 +1323,24 @@ def main(argv=None, on_green=None):
                     state = "FOLLOW"
                     print(f"[{now:5.2f}s] start straight done -> FOLLOW")
             elif state == "FOLLOW" or recovering:
-                if red_cnt >= LIGHT_CONFIRM and light["red_bot"] >= STOP_ROW:
+                if red_stop_cnt >= LIGHT_CONFIRM and light["red_bot"] >= STOP_ROW:
                     state = "STOP"
                     print(f"[{now:5.2f}s] red light -> STOP")
+                    stop_heading = (last_heading[1] if last_heading is not None
+                                    and now - last_heading[0] <= STOP_HEADING_MAX_AGE_S else None)
+                    if wheels_at_tape:
+                        stop_steer = wheels_along_tape(last_heading, now, curve_steering)
+                        if stop_steer is not None:
+                            print(f"[{now:5.2f}s] wheels along the tape: heading "
+                                  f"{math.degrees(last_heading[1]):+.1f} deg, steer {stop_steer:+.2f}")
                     if alignment is not None:
                         stop_time = now if offline else time.monotonic() - t_start
                         alignment.start(stop_time, light["red_bot"])
                         state = alignment.state
                 elif state == "FOLLOW" and green_cnt >= LIGHT_CONFIRM and light["green_bot"] >= STOP_ROW:
                     state, go_t = "GO", now
+                    stop_heading = (last_heading[1] if last_heading is not None
+                                    and now - last_heading[0] <= STOP_HEADING_MAX_AGE_S else None)
                     print(f"[{now:5.2f}s] green light (already green on arrival) -> GO")
             elif state in ("STOP", "ALIGN_ABORT") and green_cnt >= LIGHT_CONFIRM:
                 state, go_t = "GO", now
@@ -1386,6 +1418,8 @@ def main(argv=None, on_green=None):
                     ctrl.reset()
                     curve_exit.reset()
                     steer, speed = 0.0, 0.0
+                if red_stop_cnt > 0:
+                    speed = 0.0          # first red frame: coast while the stop is confirmed
                 if recovery is not None:
                     if speed > 0 and not line["edge"]:
                         offset = path.front_offset_m * 1000 if path is not None else line["lateral_mm"]
@@ -1397,6 +1431,8 @@ def main(argv=None, on_green=None):
                             print(f"[{now:5.2f}s] line lost -> {state}")
             elif state in ("STOP", "ALIGN_ABORT"):
                 speed = 0.0
+                if stop_steer is not None:
+                    steer = stop_steer
             elif state == "START":
                 # Wheels straight first, then a short blind straight off the start line.
                 steer = 0.0
@@ -1486,7 +1522,7 @@ def main(argv=None, on_green=None):
             if args.show:
                 cv2.destroyAllWindows()
             log_f.flush()
-            on_green(car, dry)
+            on_green(car, dry, stop_heading)
     except KeyboardInterrupt:
         print("\nCtrl+C -> stop")
     finally:

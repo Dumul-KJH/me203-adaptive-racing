@@ -237,14 +237,33 @@ class CornerTest(unittest.TestCase):
         self.assertFalse(c.launching(drv.t))
         self.assertLess(drv.last.curvature, 0.0)
 
-    def test_launch_ends_at_the_first_corner(self):
-        c = SideSonarController(CFG, launch_s=2.0)
+    def test_no_corner_during_launch(self):
+        # 2026-12-08: at the traffic light the left side is open; the launch entered C1 at 0.12 s.
+        c = SideSonarController(CFG, launch_s=0.5)
         drv = Driver(c)
-        drv.run(4, *straight_ranges(-0.03))
         right = straight_ranges(-0.03)[1]
-        drv.run(30, "timeout", right)
+        drv.run(12, 0.9, right)                          # 0.43 s, left open the whole time
+        self.assertEqual(c.mode, STRAIGHT)
+        self.assertEqual(drv.last.duty_pct, CFG.tuning.max_duty)
+        drv.run(20, 0.9, right)                          # after the launch: normal corner logic
         self.assertEqual(c.mode, CORNER)
-        self.assertLess(drv.last.duty_pct, CFG.tuning.max_duty)
+
+    def test_launch_first_turns_by_the_line_stage_heading_then_holds_the_right_wall(self):
+        turn = math.radians(16)                          # tape 16 deg left of the car at the red light
+        c = SideSonarController(CFG, launch_s=0.5, launch_turn_rad=turn)
+        drv = Driver(c)
+        left, right = straight_ranges(-0.03)
+        d = drv.feed(left, right)
+        wheelbase = CFG.vehicle.wheelbase_m
+        self.assertAlmostEqual(d.curvature, math.tan(turn) / wheelbase)      # wheels along the tape
+        self.assertEqual((d.duty_pct, d.reason), (CFG.tuning.max_duty, "launch_turn"))
+        while drv.last.reason == "launch_turn":
+            drv.feed(left, right)
+        self.assertGreaterEqual(c.launch_turned, turn)
+        self.assertLess(drv.t, 0.5)
+        self.assertEqual(drv.last.reason, "launch_hold")
+        with self.assertRaises(ValueError):
+            SideSonarController(CFG, launch_turn_rad=math.radians(50))
 
     def test_far_echo_on_expected_side_enters_after_one_reading(self):
         c, drv = self.straight()
@@ -810,6 +829,24 @@ class FromLineTest(unittest.TestCase):
         self.assertEqual(len(folders), 1)
         self.assertTrue(json.loads((folders[0] / "meta.json").read_text())["from_line"])
         self.assertTrue((folders[0] / "laps.json").exists())
+
+    def test_line_stage_heading_starts_the_launch_with_a_turn(self):
+        from racing.side_sonar.run import launch_turn, main
+        seen = {}
+
+        def fake_line_main(argv, on_green):
+            car = self.FakeLineCar(True)
+            on_green(car, True, math.radians(-16))        # tape 16 deg left of the car
+            seen["car"] = car
+
+        main(["--from-line", "--max-run-s", "0.1", "--log-dir", self.tmp.name], line_main=fake_line_main)
+        self.assertLess(seen["car"].angles[0], CFG.servo.center_deg)      # first command: turn left
+        import json
+        from pathlib import Path
+        folder, = Path(self.tmp.name).iterdir()
+        self.assertAlmostEqual(json.loads((folder / "meta.json").read_text())["tape_heading_deg"], -16)
+        self.assertEqual(launch_turn(None), 0.0)
+        self.assertAlmostEqual(launch_turn(math.radians(-50)), math.radians(30))
 
     def test_dry_mismatch_is_refused(self):
         from racing.side_sonar.run import run
