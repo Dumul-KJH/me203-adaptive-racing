@@ -176,3 +176,56 @@ class V2Tests(unittest.TestCase):
         with patch.object(c,'_fallback',return_value=ControlCommand(.25,.2)):
             for i in range(5):c.step(z(1+i*.096,l=.6,f=.8-.05*i,r=.17),1+i*.096,30,.2)
         self.assertFalse(c.special);self.assertEqual(c.corner_index,5)
+
+
+    def test_invalid_pose_never_declares_corner_exit(self):
+        import numpy as np
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True
+        c.pair_count=3;c.opening_seen=True
+        c.est=S(observed=10,latest_valid=1.,veto='model_inconsistent',
+                weights=np.array([.8,.2]),cells=np.array([[0]*9+[1],[0]*9+[-1]]),
+                active=np.array([True,True]),propagate=lambda *a:None,
+                update=lambda *a:None,representative=lambda:np.array([.3,.7,1.6,.38,.45]))
+        c.corner_started=.5
+        with patch.object(c,'_fallback',return_value=ControlCommand(.25,0.)):
+            c.step(z(1),1,30,0.)
+        self.assertIsNotNone(c.est);self.assertEqual(c.corner_index,0)
+        self.assertFalse(c.debug['fit_valid'])
+        self.assertNotEqual(c.debug['fallback_reason'],'local_corner_exit')
+
+    def test_seed_tick_only_updates_latest_distinct_echo(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True
+        c._seed(1.,30,0.)
+        obs=SensorData(sample(.93,.17),sample(.96,.8),sample(.99,.17))
+        with patch.object(c.est,'update',wraps=c.est.update) as update,patch.object(c,'_fallback',return_value=ControlCommand(.25,0.)):
+            c.step(obs,1.,30,0.)
+            self.assertEqual(update.call_count,1);self.assertEqual(update.call_args.args[0],2)
+            c.step(obs,1.02,30,0.)
+            self.assertEqual(update.call_count,1)
+
+    def test_opening_preview_requires_genuine_echo_and_cannot_override_stop(self):
+        for distance,base_pwm,expected in ((.65,.30,True),(None,.30,False),(.65,0.,False)):
+            c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True
+            with patch.object(c,'_fallback',return_value=ControlCommand(base_pwm,0.)):
+                c.step(z(1.,l=.18,r=.17),1.,30,0.)
+                cmd=c.step(z(1.096,l=distance,r=.17),1.096,30,0.)
+            self.assertEqual(bool(c.debug.get('opening_preview')),expected)
+            self.assertLessEqual(cmd.motor_pwm,base_pwm+1e-9)
+            if expected:self.assertGreater(cmd.steering_rad,0)
+
+    def test_opposite_avoidance_does_not_count_as_s_exit(self):
+        c=V2Control(self.p,self.sp,self.pace,30);c.entry.normal_started=True
+        c.pending_sonar_turn=1;c.fallback.inner._turn_dir=-1
+        with patch.object(c.fallback,'step',return_value=ControlCommand(.25,-.2)):
+            c._fallback(z(1),1,30,-.2)
+        self.assertEqual(c.pending_sonar_turn,1)
+        self.assertFalse(c.turn_progress)
+        c.fallback.inner._turn_dir=0;c.pair_count=3
+        with patch.object(c.fallback,'step',return_value=ControlCommand(.25,0.)):
+            c._fallback(z(1.1),1.1,30,0.)
+        self.assertEqual(c.corner_index,1);self.assertTrue(c.debug['sonar_exit_confirmed'])
+
+    def test_seed_templates_are_independent(self):
+        from racing.simulation.local_m3_estimator import initial_cells
+        a=initial_cells();before=a[0,0];a[0,0]=123.
+        self.assertEqual(initial_cells()[0,0],before)

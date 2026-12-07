@@ -14,7 +14,7 @@ from racing.field.segment_hybrid_trial import FieldController
 from racing.field.segment_runtime import EntryRacelineShadow
 from racing.field.segment_hybrid import HybridControl
 from racing.field.supervisor import SupervisorStop
-from racing.simulation.local_m3_estimator import LocalEstimator
+from racing.simulation.local_m3_estimator import LocalEstimator, initial_cells
 from racing.simulation.local_corner_paths import curve
 from racing.simulation.local_clearance_compare import pp
 
@@ -45,17 +45,25 @@ class V2Control:
         self.fallback=self.field.normal
         self.guard=V2Safety(Nominal(p),replace(self.sp),pace)
         self.q=curve();self.tree=cKDTree(self.q[:2].T);self.arc=np.r_[0,np.cumsum(np.hypot(np.diff(self.q[0]),np.diff(self.q[1])))]
+        initial_cells()  # Precompute the template before motor output.
+        self.est_echo_stamp=-math.inf;self.fit_lost_since=None;self.opening_used=-math.inf
+        self.left_sample=None;self.centered_at=-math.inf;self.preview_until=-math.inf
+        self.opening_seen=False;self.turn_progress=False;self.last_exit_at=-math.inf
         self.est=None;self.history=[];self.front_history=[];self.last=None;self.last_stamps={};self.pair_count=0;self.right_count=0
         self.pair_stamp=None;self.right_stamp=None;self.special=False;self.corner_started=None;self.cooldown=0.;self.local_last=False;self.completed_local=False;self.corner_index=0;self.pending_sonar_turn=0;self.left_return_count=0;self.left_return_stamps=None;self.debug={}
-    def _seed(self,now,duty,wheel):
+    def _seed(self,now,duty,wheel,opening=False):
         e=LocalEstimator(.5,'prior',1)
+        if opening:
+            # Actual opening is a new local registration cue. Cover the
+            # approach-to-turn-in interval, not a forced single pose.
+            e.cells[:,0]=np.interp(e.cells[:,0],[-.70,-.625,-.55,-.475,-.40],[-.40,-.30,-.20,-.10,0.])
         # M3 origin is relative monotonic time. Seed previous capture window
         # with bounded motion from actual mapped outputs, not assumed rest.
         e.cells[:,8]=np.interp(duty,[0,25,30,80,100],[0,.26,.317,1.1,1.45])*e.cells[:,5]
         e.cells[:,7]=wheel;ds=-.12*e.cells[:,8];dh=ds*np.tan(wheel)/.18
         e.cells[:,0]+=ds*np.cos(e.cells[:,2]+dh/2);e.cells[:,1]+=ds*np.sin(e.cells[:,2]+dh/2);e.cells[:,2]+=dh
         e.now=now-.12;e.snapshots=deque([(e.now,e.cells.copy())]);e.propagate(now,duty,wheel)
-        self.est=e;self.corner_started=now
+        self.est=e;self.corner_started=now;self.est_echo_stamp=-math.inf;self.fit_lost_since=None
     def _fallback(self,z,now,duty,wheel):
         f=self.fallback
         if self.local_last:
@@ -68,11 +76,22 @@ class V2Control:
         # A logical turn loss (including C6) remains a stop when no local fit
         # supports motion. It is not caught and turned into a blind turn.
         command=f.step(z,TrackState(now),now)
+        self.debug.update(sonar_mode=str(f.debug.mode),sonar_pace_reason=str(getattr(f.debug,'pace_reason','')))
         turn=f.inner._turn_dir
-        if turn:self.pending_sonar_turn=turn
+        self.debug['sonar_turn_dir']=int(turn)
+        if turn:
+            # A short opposite avoidance latch is not evidence of a new S turn.
+            # Only count a right turn as topology after distinct opening cues.
+            if turn==1 or self.special:
+                self.pending_sonar_turn=turn;self.turn_progress=True
         elif self.pending_sonar_turn and self.pair_count>=3 and not f.debug.near_wall:
             self.corner_index=5 if self.pending_sonar_turn<0 else (self.corner_index+1)%6
             self.pending_sonar_turn=0
+            # A real sonar-confirmed return supersedes an inconsistent pose.
+            self.est=None;self.fit_lost_since=None;self.cooldown=now+.25
+            self.front_history=[];self.preview_until=-math.inf
+            self.opening_seen=False;self.turn_progress=False;self.last_exit_at=now
+            self.debug['sonar_exit_confirmed']=True
         return command
     def step(self,z,now,previous_duty=0.,previous_wheel=0.):
         begin=time.perf_counter();dt=.032 if self.last is None else now-self.last
@@ -92,24 +111,47 @@ class V2Control:
             self.debug.update(state=state,fallback_reason=reason,target_pwm=100*cmd.motor_pwm,target_steering=cmd.steering_rad,compute_ms=(time.perf_counter()-begin)*1000)
             return cmd
         l,f,r=z.left,z.front,z.right
+        # Reuse D2's existing bounded inner-wall taper in the sonar branch;
+        # pacing and all raw contact/near/timeout gates stay unchanged.
+        if not self.fallback.inner.c.corner_flow:
+            self.fallback.inner.c=replace(self.fallback.inner.c,corner_flow=True)
         for name in ('left','front','right'):
             if now-getattr(z,name).captured_at_s>self.sp.stale_s:raise SupervisorStop('V2_STALE_'+name.upper())
         paired=all(a.fresh(now,.18) and .09<=a.distance_m<=.30 for a in (l,r)) and abs(l.captured_at_s-r.captured_at_s)<=.10
         stamps=(l.captured_at_s,r.captured_at_s)
         if self.pair_stamp is None or all(a>b for a,b in zip(stamps,self.pair_stamp)):
             self.pair_count=self.pair_count+1 if paired else 0;self.pair_stamp=stamps
-        right_open=r.fresh(now,.18) and r.distance_m>.35 and l.fresh(now,.18) and .09<l.distance_m<.30
+        if not paired:self.pair_count=0
+        # Track a recent genuinely centred corridor and a DISTINCT new inside
+        # echo. A timeout alone cannot authorize anticipatory steering.
+        if (paired and .12<=l.distance_m<=.25 and .12<=r.distance_m<=.25
+                and abs(l.distance_m-r.distance_m)<.07):self.centered_at=now
+        opening_event=False
+        if self.left_sample is None or l.captured_at_s>self.left_sample.captured_at_s:
+            old=self.left_sample;self.left_sample=l
+            opening_event=(old is not None and old.status==RangeStatus.OK and .12<=old.distance_m<=.25
+                           and .04<=l.captured_at_s-old.captured_at_s<=.15
+                           and l.fresh(now,.12) and .23<=l.distance_m<=1.
+                           and l.distance_m-old.distance_m>=.05 and now-self.centered_at<=.30
+                           and r.fresh(now,.12) and .135<=r.distance_m<=.24
+                           and f.fresh(now,.12) and f.distance_m>.55
+                           and now-self.last_exit_at>.45 and not self.turn_progress)
+        right_open=r.fresh(now,.18) and r.distance_m>.35 and l.fresh(now,.18) and .12<=l.distance_m<.30
         if self.right_stamp is None or r.captured_at_s>self.right_stamp:
             self.right_count=self.right_count+1 if right_open else 0;self.right_stamp=r.captured_at_s
         if self.right_count>=2:
-            self.special=True;self.corner_index=4;self.est=None
-        if self.special and self.pair_count>=3:self.special=False;self.corner_index=5;self.cooldown=now+.20;self.pending_sonar_turn=0
+            self.special=True;self.corner_index=4;self.est=None;self.preview_until=-math.inf
+        if self.special and self.pair_count>=3:
+            self.special=False;self.corner_index=5;self.cooldown=now+.20;self.pending_sonar_turn=0
+            self.opening_seen=False;self.turn_progress=False;self.last_exit_at=now
         if f.fresh(now,.18) and (not self.front_history or f.captured_at_s>self.front_history[-1][0]):self.front_history.append((f.captured_at_s,f.distance_m))
         self.front_history=[a for a in self.front_history if now-a[0]<=.35]
-        closing=False
+        closing=False;approach_closing=False
         if len(self.front_history)>=3:
             a,b=self.front_history[0],self.front_history[-1]
             closing=b[0]>a[0] and (b[1]-a[1])/(b[0]-a[0])<-.15
+            recent=self.front_history[-3:]
+            approach_closing=closing and a[1]-b[1]>=.10 and all(v[1]<u[1]-.01 for u,v in zip(recent,recent[1:]))
         left_open=(0<=now-l.captured_at_s<=.18 and (l.status==RangeStatus.TIMEOUT or l.fresh(now,.18) and l.distance_m>.35))
         # After an observed right opening, fresh opposite opening + closing
         # front can identify the next left approach even without three centred
@@ -122,20 +164,50 @@ class V2Control:
         elif not next_left:self.left_return_count=0;self.left_return_stamps=None
         if self.left_return_count>=2:
             self.special=False;self.corner_index=5;self.cooldown=now;self.pending_sonar_turn=0
-        cue=(self.corner_index not in (3,4) and not self.special and now>=self.cooldown and f.fresh(now,.18) and .35<f.distance_m<.95 and (closing or left_open) and r.fresh(now,.18) and .09<r.distance_m<.30)
-        if self.est is None and cue:self._seed(now,previous_duty,previous_wheel)
+            self.opening_seen=False;self.turn_progress=False
+        cue=(self.corner_index not in (3,4) and not self.special and now>=self.cooldown and f.fresh(now,.18) and .35<f.distance_m<.95 and (approach_closing or left_open) and r.fresh(now,.18) and .09<r.distance_m<.30)
+        normal_left=self.corner_index not in (3,4) and not self.special
+        # Ignore a front-only false start once a new centred pair and a
+        # prolonged inconsistent fit confirm we have not entered a turn.
+        if (self.est is not None and self.fit_lost_since is not None
+                and now-self.fit_lost_since>=.25 and paired and self.pair_count>=3
+                and not self.turn_progress and not self.opening_seen and not left_open and not opening_event):
+            self.est=None;self.fit_lost_since=None;self.cooldown=now+.10
+            self.debug['approach_fit_reset']=True
+        if left_open and normal_left and self.centered_at>=now-.45:self.opening_seen=True
+        # Re-acquire once on a new measured opening after a failed approach
+        # fit; never reset a good fit or re-seed during a retained turn.
+        if (normal_left and opening_event and now>=self.cooldown
+                and not self.fallback.inner._turn_dir and abs(previous_wheel)<.25):
+            self.preview_until=now+.18
+            if l.distance_m>.35:self.opening_seen=True
+            if (self.est is None or (self.fit_lost_since is not None and now-self.fit_lost_since>=.18)) and now-self.opening_used>.65:
+                self._seed(now,previous_duty,previous_wheel,opening=True)
+                self.opening_used=now;self.debug['opening_reseed']=True
+        if self.est is None and cue and now>=self.cooldown and not self.turn_progress:
+            self._seed(now,previous_duty,previous_wheel,opening=bool(left_open))
         reason='straight_or_S_sonar';local=None
         if self.est is not None:
             e=self.est;e.propagate(now,previous_duty,previous_wheel)
-            for n in sorted(('left','front','right'),key=lambda n:getattr(z,n).captured_at_s):
-                a=getattr(z,n);e.update(('left','front','right').index(n),a.captured_at_s,a.status.value,a.distance_m)
+            # The physical loop reads exactly one sensor per tick. Consume
+            # only the newest distinct capture, including at initial seed;
+            # no burst of three expensive ray fits on the first moving tick.
+            j,a=max(enumerate((l,f,r)),key=lambda item:item[1].captured_at_s)
+            if a.captured_at_s>self.est_echo_stamp:
+                self.est_echo_stamp=a.captured_at_s
+                e.update(j,a.captured_at_s,a.status.value,a.distance_m)
             pose=e.representative();mass=float(e.weights[e.cells[:,9]==1].sum())
             fraction=float(e.active.sum())/len(e.cells)
             confidence=max(0.,min(1.,(1.-fraction)*mass))
             self.debug.update(corner_detected=True,pose=pose[:3].tolist(),confidence=confidence,direction_mass=mass,support=int(e.active.sum()))
             valid=(e.observed>=4 and now-e.latest_valid<=.18 and not e.veto and mass>=.65 and fraction<.85 and np.isfinite(pose).all() and -.85<pose[0]<.85 and -.20<pose[1]<1.4 and -.25<pose[2]<1.95)
-            if pose[2]>1.15 and pose[1]>.35 and self.pair_count>=3:
+            self.fit_lost_since=None if valid else (now if self.fit_lost_since is None else self.fit_lost_since)
+            self.debug.update(fit_valid=bool(valid),est_veto=str(e.veto),est_observed=int(e.observed))
+            # Do not promote a propagated mean from a lost ensemble to an
+            # exit; the sonar fallback can independently confirm the turn.
+            if valid and (self.opening_seen or self.turn_progress) and pose[2]>1.15 and pose[1]>.35 and self.pair_count>=3:
                 self.est=None;self.completed_local=True;self.corner_index=(self.corner_index+1)%6;self.pending_sonar_turn=0;self.cooldown=now+.25;reason='local_corner_exit';self.front_history=[]
+                self.opening_seen=False;self.turn_progress=False;self.last_exit_at=now;self.preview_until=-math.inf
             elif valid:
                 angle=pp(pose,self.q,self.tree,self.arc)
                 duty=float(self.pace.corner_pct)
@@ -147,7 +219,18 @@ class V2Control:
             if self.est is not None and now-self.corner_started>8.:
                 self.est=None;local=None;reason='local_corner_expired';self.cooldown=now+.25
         if local is None:cmd=self._fallback(z,now,previous_duty,previous_wheel)
-        else:cmd=local;self.local_last=True;self.pending_sonar_turn=0
+        else:cmd=local;self.local_last=True
+        # Bounded preview only on a recently measured widening. It cannot
+        # restart a stopped command, bypass any safety veto, or assert a
+        # completed turn. The outer wall and real front return must remain
+        # usable. The normal steering rate limit still applies below.
+        if (local is None and normal_left and now<self.preview_until and cmd.motor_pwm>0
+                and self.fallback.inner._turn_dir==0 and not self.fallback.debug.near_wall
+                and not self.turn_progress and l.fresh(now,.12) and l.distance_m>=.23
+                and r.fresh(now,.12) and .135<=r.distance_m<=.24
+                and f.fresh(now,.12) and f.distance_m>max(.55,self.pace.budget(max(previous_duty,40.))[1]+.15)):
+            cmd=ControlCommand(min(cmd.motor_pwm,.40),max(cmd.steering_rad,.15))
+            self.debug['opening_preview']=True
         # Preserve D1 near-side avoidance before raw contact/fault/clearance gates.
         if all(a.fresh(now,.18) and a.distance_m<.09 for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
         if l.fresh(now,.18) and l.distance_m<.09:cmd=ControlCommand(min(cmd.motor_pwm,.25),min(cmd.steering_rad,-.7*self.p.vehicle.max_steering_rad))

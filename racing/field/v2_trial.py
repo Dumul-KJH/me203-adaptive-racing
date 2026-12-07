@@ -152,7 +152,9 @@ def run(hw,rec,p,hwparams,sp,smap,pace,entry,seconds):
             n=NAMES[step%3];samples[n]=sonar.read(n);now=hw.clock();z=SensorData(*(samples[n] for n in NAMES))
             if last is not None and not 0<now-last<=.15:raise SupervisorStop('V2_LOOP_GAP')
             last=now;begin=time.perf_counter();cmd=c.step(z,now,previous_duty,previous_wheel);elapsed=(time.perf_counter()-begin)*1000.
-            if elapsed>50. or hw.clock()-now>.05:raise SupervisorStop('V2_COMPUTE_OVERRUN')
+            if elapsed>50. or hw.clock()-now>.05:
+                rec.event('v2_compute_overrun',dict(elapsed_ms=elapsed,wall_ms=(hw.clock()-now)*1000,debug=c.debug))
+                raise SupervisorStop('V2_COMPUTE_OVERRUN')
             if not 0<=cmd.motor_pwm<=hwparams.max_duty/100. or not math.isfinite(cmd.steering_rad):raise SupervisorStop('V2_COMMAND_INVALID')
             steer,duty=adapter(cmd,p.vehicle.max_steering_rad);wheel,_=smap.wheel_angle(steer)
             if wheel is None or not math.isfinite(wheel):raise SupervisorStop('V2_MAPPING_INVALID')

@@ -5,19 +5,25 @@ Truth is never an input to this estimator.
 """
 from collections import deque
 import itertools,math,time
+from functools import lru_cache
 import numpy as np
 from racing.simulation.local_corner_geometry import predict, MOUNTS
 from racing.simulation.c2_temporal import rays
 from racing.simulation.local_clearance_compare import advance
 
 
-def initial_cells():
+@lru_cache(maxsize=1)
+def _initial_cells():
     # x,y,h,R,W,speed scale,steering lag,wheel state,velocity state,direction
     return np.array([[x,y,h,r,w,scale,lag,0.,0.,direction]
         for x,y,h in itertools.product((-.70,-.625,-.55,-.475,-.40),(-.04,0,.04),(-.08,0,.08))
         for r,w in ((.36,.42),(.38,.45),(.40,.48))
         for scale,lag in itertools.product((.8,1.,1.2),(.04,.15)) for direction in (1.,-1.)])
 
+
+def initial_cells():
+    # Each estimator owns its state; the immutable template is built once.
+    return _initial_cells().copy()
 
 def expected(cells):
     out=np.empty((len(cells),3))
