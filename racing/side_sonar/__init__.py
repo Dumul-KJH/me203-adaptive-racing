@@ -2,7 +2,7 @@
 
 Modules:
     config      vehicle, sensor, servo, course and tuning parameters
-    steering    curvature <-> Car.steer mapping around SERVO_CENTER 93.4 deg
+    steering    curvature <-> Car.steer mapping around SERVO_CENTER 93.2 deg
     controller  hardware-free controller (straight tracking, corner state machine, safety stops)
     track       nominal course geometry for offline simulation
     sim         offline closed-loop simulation (ray-cast sonar, kinematic bicycle)

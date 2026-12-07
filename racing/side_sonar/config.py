@@ -44,11 +44,12 @@ class ServoMap:
     """Car.steer(u): servo = center + direction * range * u, clipped to the limits.
 
     u < 0 turns left, u > 0 turns right (12/03 circle tests). Full-lock radii were
-    measured on 2026-12-07 at 30 % duty with the 93.4 deg centre (one run per side).
+    measured on 2026-12-07 at 30 % duty with the 93.4 deg centre (one run per side);
+    the centre is now 93.2 deg, which moves full lock by 0.2 deg (ignored).
     Between centre and full lock the wheel angle is ASSUMED proportional to the
     servo deflection; this has not been measured.
     """
-    center_deg: float = 93.4              # measured 2026-12-07: 94 drifted slightly right
+    center_deg: float = 93.2              # operator 2026-12-07: 93.2 (94 drifted right, then 93.4)
     range_deg: float = 45.0               # code constant STEER_RANGE
     direction: int = 1                    # code constant STEER_DIR
     limit_deg: Tuple[float, float] = (45.0, 135.0)   # code constant SERVO_LIMIT

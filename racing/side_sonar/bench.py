@@ -1,4 +1,4 @@
-"""Bench measurements for side-sonar racing (servo centre 93.4 deg).
+"""Bench measurements for side-sonar racing (servo centre 93.2 deg).
 
     # E3: servo response. Wheels OFF the floor. The motor is held at duty 0.
     python3 -m racing.side_sonar.bench servo            # dry: prints the schedule only

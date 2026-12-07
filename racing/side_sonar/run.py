@@ -4,7 +4,7 @@
     python3 -m racing.side_sonar.run --drive --laps 3
 
 Hardware comes from the existing team code (not redefined here):
-    motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 93.4 deg
+    motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 93.2 deg
     ultrasonics    racing.fusion.sonar.UltrasonicReader, left (5, 6) and right (17, 27) only
 Dry mode never drives the motor or the servo. --drive is required for motion.
 
@@ -50,6 +50,30 @@ def build_config(args) -> SideSonarConfig:
     return cfg
 
 
+# Model boundary (12/07 sweep, duties 80/60/85): 0/36 failures up to a 15 ms step, C5
+# collisions from 20 ms. A slower real loop needs lower corner duties (70/50/80 holds to 20 ms).
+LOOP_PERIOD_LIMIT_S = 0.015
+
+
+def loop_period_summary(times):
+    """Median and 95th-percentile step period of the control loop (seconds)."""
+    steps = sorted(b - a for a, b in zip(times, times[1:]))
+    if not steps:
+        return None
+    pick = lambda q: steps[min(len(steps) - 1, int(q * len(steps)))]
+    return {"steps": len(steps), "median_s": pick(0.5), "p95_s": pick(0.95), "max_s": steps[-1]}
+
+
+def loop_period_message(summary, limit_s=LOOP_PERIOD_LIMIT_S):
+    if summary is None:
+        return "loop period: no steps"
+    text = (f"loop period: median {summary['median_s'] * 1000:.1f} ms, p95 {summary['p95_s'] * 1000:.1f} ms, "
+            f"max {summary['max_s'] * 1000:.1f} ms over {summary['steps']} steps")
+    if summary["median_s"] > limit_s:
+        text += f"  WARNING: above {limit_s * 1000:.0f} ms, lower the corner duties (sim: 70/50/80)"
+    return text
+
+
 def git_sha():
     try:
         return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2).stdout.strip()
@@ -92,6 +116,7 @@ def run(args) -> str:
 
     import RPi.GPIO as GPIO
     car = sonar = None
+    step_times = []
     end = "exception"
     log_file = (folder / "control.csv").open("w", newline="")
     writer = csv.DictWriter(log_file, fieldnames=CSV_FIELDS)
@@ -114,6 +139,7 @@ def run(args) -> str:
             sample = sonar.read(name)
             latest[name] = sample
             now = time.monotonic()
+            step_times.append(now)
             d = controller.step(now, latest["left"], latest["right"])
             servo = car.steer(d.steer)
             car.drive(d.duty_pct if d.mode != STOP else 0)
@@ -147,6 +173,7 @@ def run(args) -> str:
                 car.close()        # also calls GPIO.cleanup() for a real (not dry) car
             if sonar is not None and dry:
                 sonar.close()
+    print(loop_period_message(loop_period_summary(step_times)), flush=True)
     print("end:", end, "corners:", controller.corners_done, "log:", folder, flush=True)
     return end
 
@@ -167,7 +194,7 @@ def parse_args(argv=None):
     ap.add_argument("--corner-duty", type=float, default=None, help="C1, C2, C3, C6 duty")
     ap.add_argument("--s-duty", type=float, default=None, help="C4 and C5 (S bend) duty")
     ap.add_argument("--max-duty", type=float, default=None)
-    ap.add_argument("--servo-center", type=float, default=None, help="default 93.4 deg (config)")
+    ap.add_argument("--servo-center", type=float, default=None, help="default 93.2 deg (config)")
     ap.add_argument("--ping-interval", type=float, default=0.010,
                     help="minimum time between pings (s); E1 2026-12-07: 0.010 with L/R alternation is clean")
     ap.add_argument("--log-dir", default="logs/side_sonar")

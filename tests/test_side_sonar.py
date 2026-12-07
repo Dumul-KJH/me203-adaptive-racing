@@ -10,7 +10,8 @@ from dataclasses import replace
 from racing.interfaces import RangeSample, RangeStatus
 from racing.side_sonar.config import SIN60, SideSonarConfig, Tuning
 from racing.side_sonar.controller import CORNER, STOP, STRAIGHT, SideSonarController, SideTracker
-from racing.side_sonar.run import build_config, check_line_constants, parse_args
+from racing.side_sonar.run import (build_config, check_line_constants, loop_period_message, loop_period_summary,
+                                   parse_args)
 from racing.side_sonar.sim import SimOptions, simulate
 from racing.side_sonar.steering import SteeringMap
 from racing.side_sonar.track import CourseGeometry
@@ -66,7 +67,7 @@ class SteeringMapTest(unittest.TestCase):
 
     def test_centre_is_93_4(self):
         self.assertEqual(self.m.curvature_to_steer(0.0), 0.0)
-        self.assertAlmostEqual(self.m.steer_to_servo(0.0), 93.4)
+        self.assertAlmostEqual(self.m.steer_to_servo(0.0), 93.2)
 
     def test_full_lock_matches_measured_radii(self):
         left = self.m.curvature_to_steer(10.0)
@@ -368,7 +369,7 @@ class RunnerTest(unittest.TestCase):
         cfg = build_config(parse_args(["--corner-duty", "45", "--s-duty", "28", "--straight-duty", "80"]))
         self.assertEqual(cfg.tuning.corner_duty_by_corner, (45, 45, 45, 28, 28, 45))
         self.assertEqual(cfg.tuning.straight_duty, 80)
-        self.assertEqual(build_config(parse_args([])).servo.center_deg, 93.4)
+        self.assertEqual(build_config(parse_args([])).servo.center_deg, 93.2)
 
     def test_line_constant_check(self):
         good = types.SimpleNamespace(STEER_DIR=1, SERVO_LIMIT=(45, 135))
@@ -378,6 +379,14 @@ class RunnerTest(unittest.TestCase):
 
     def test_dry_is_default(self):
         self.assertFalse(parse_args([]).drive)
+
+    def test_loop_period_summary_and_warning(self):
+        self.assertIsNone(loop_period_summary([1.0]))
+        fast = loop_period_summary([i * 0.010 for i in range(101)])
+        self.assertAlmostEqual(fast["median_s"], 0.010, places=6)
+        self.assertNotIn("WARNING", loop_period_message(fast))
+        slow = loop_period_summary([i * 0.022 for i in range(51)])
+        self.assertIn("WARNING", loop_period_message(slow))
 
 
 
@@ -389,7 +398,7 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(len(sched), 2 * len(SERVO_STEPS))
         self.assertEqual([s[0] for s in sched[:3]], [0.0, 1.0, 2.0])
         servos = {round(s[3], 1) for s in sched}
-        self.assertEqual(servos, {93.4, 124.9, 61.9, 48.4, 134.8})
+        self.assertEqual(servos, {93.2, 124.7, 61.7, 48.2, 134.6})
         self.assertTrue(all(45 <= s[3] <= 135 for s in sched))
 
     def test_dry_servo_run_writes_log(self):
