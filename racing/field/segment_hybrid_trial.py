@@ -206,8 +206,8 @@ def main(argv=None):
     pace=plan_type(straight_pct=args.straight,corner_pct=args.corner,
         speed30_mps=float(row["speed_mps"]),cycle_s=float(data["ultrasonic"]["cycle_period_s"]),
         read_p95_s=float(data["ultrasonic"]["read_ms_p95"])/1000.,
-        early_turn_enabled=1,early_turn_v2_enabled=int(high_segment),
-        exit_flow_enabled=int(high_segment),adaptive_exit_enabled=int(high_segment))
+        early_turn_enabled=1,early_turn_v2_enabled=0,
+        exit_flow_enabled=0,adaptive_exit_enabled=0)
     hwparams=replace(hwparams,max_duty=args.straight)
     shadow=None
     if args.mode=="segment":
