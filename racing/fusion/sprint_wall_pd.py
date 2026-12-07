@@ -7,43 +7,43 @@ from racing.fusion.params import FusionParams, HardwareParams
 from racing.interfaces import ControlCommand, RangeStatus, TrackState
 
 # Tune the sprint profile here. Distances are metres and angles are radians.
-LAUNCH_S = 1.0
-LAUNCH_PWM = 1.0
-NORMAL_PWM = 0.50
-NEAR_WALL_PWM = 0.35
-STRAIGHT_PWM = 1.0
+LAUNCH_S = 1.0  # 늘리면 출발 직진이 길어짐
+LAUNCH_PWM = 1.0  # 올리면 출발이 강해짐
+NORMAL_PWM = 0.50  # 올리면 기본 주행이 빨라짐
+NEAR_WALL_PWM = 0.35  # 올리면 벽 근처에서 덜 감속함
+STRAIGHT_PWM = 1.0  # 올리면 정렬된 직선의 출력이 커짐
 
-WALL_KP = 3.0
-WALL_KI = 0.8
-WALL_KD = 0.25
-WALL_I_LIMIT_RAD = 0.06
-MAX_INTEGRAL_DT_S = 0.25
-WALL_D_FILTER_S = 0.05
-STEER_RATE_RAD_S = 8.0
+WALL_KP = 3.0  # 올리면 횡오차를 더 강하게 바로 보정함
+WALL_KI = 0.8  # 올리면 지속된 편향을 더 빨리 보정함
+WALL_KD = 0.25  # 올리면 오차 변화에 더 민감해짐
+WALL_I_LIMIT_RAD = 0.06  # 올리면 누적 보정이 더 크게 남을 수 있음
+MAX_INTEGRAL_DT_S = 0.25  # 늘리면 더 긴 제어 공백 뒤에도 적분을 유지함
+WALL_D_FILTER_S = 0.05  # 늘리면 D항이 더 부드럽고 늦게 반응함
+STEER_RATE_RAD_S = 8.0  # 올리면 바퀴가 목표각으로 더 빠르게 움직임
 
-SIDE_NEAR_M = 0.08
-SIDE_AVOID_STEER_FRACTION = 0.65
-FRONT_SLOW_M = 0.60
-FRONT_STOP_M = 0.20
-I_FRONT_MIN_M = 0.45
-STRAIGHT_FRONT_MIN_M = 1.0
-STRAIGHT_OFFSET_MAX_M = 0.02
-STRAIGHT_STEER_MAX_RAD = 0.10
-STRAIGHT_CONFIRM_SAMPLES = 2
+SIDE_NEAR_M = 0.08  # 늘리면 측면 회피와 감속이 일찍 시작됨
+SIDE_AVOID_STEER_FRACTION = 0.65  # 올리면 가까운 벽에서 더 강하게 멀어짐
+FRONT_SLOW_M = 0.60  # 늘리면 전방 감속을 더 일찍 시작함
+FRONT_STOP_M = 0.20  # 늘리면 앞벽에서 더 멀리 정지함
+I_FRONT_MIN_M = 0.45  # 늘리면 I항이 누적되는 전방 거리 조건이 엄격해짐
+STRAIGHT_FRONT_MIN_M = 1.0  # 늘리면 직선 부스트에 더 긴 전방 여유가 필요함
+STRAIGHT_OFFSET_MAX_M = 0.02  # 늘리면 중앙에서 더 치우쳐도 부스트가 켜질 수 있음
+STRAIGHT_STEER_MAX_RAD = 0.10  # 늘리면 더 크게 꺾은 상태에서도 부스트가 켜질 수 있음
+STRAIGHT_CONFIRM_SAMPLES = 2  # 늘리면 직선 부스트 확인이 늦어짐
 
 
-CORNER_ENABLED = 1
-CORNER_FRONT_M = 0.85
-CORNER_OPEN_GAP_M = 0.08
-CORNER_OUTER_MAX_M = 0.30
-CORNER_STEER_FRACTION = 0.85
-CORNER_OUTER_REF_M = 0.15
-CORNER_OUTER_KP = 1.0
-CORNER_PWM = 0.35
-CORNER_EXIT_FRONT_M = 0.65
-CORNER_EXIT_BALANCE_M = 0.08
-CORNER_CONFIRM_SAMPLES = 2
-CORNER_HOLD_S = 0.25
+CORNER_ENABLED = 1  # 0이면 기존 PID, 1이면 코너 기본 조향을 사용함
+CORNER_FRONT_M = 0.85  # 늘리면 측면 열림이 있을 때 더 일찍 코너로 인정함
+CORNER_OPEN_GAP_M = 0.08  # 늘리면 안쪽과 바깥쪽 측정값의 차이가 더 커야 함
+CORNER_OUTER_MAX_M = 0.30  # 늘리면 멀리 읽힌 바깥 벽도 코너 근거로 사용함
+CORNER_STEER_FRACTION = 0.85  # 올리면 코너 기본 조향각이 더 커짐
+CORNER_OUTER_REF_M = 0.15  # 늘리면 바깥 벽에서 더 떨어지는 방향으로 보정함
+CORNER_OUTER_KP = 1.0  # 올리면 코너에서 바깥 벽 거리 보정이 강해짐
+CORNER_PWM = 0.35  # 올리면 코너 모터 출력 목표가 커짐
+CORNER_EXIT_FRONT_M = 0.65  # 늘리면 회전을 풀기 전에 더 긴 전방 여유가 필요함
+CORNER_EXIT_BALANCE_M = 0.08  # 늘리면 좌우 벽이 덜 균형적이어도 탈출을 인정함
+CORNER_CONFIRM_SAMPLES = 2  # 늘리면 코너 진입·탈출이 늦지만 단발 튐에 덜 민감함
+CORNER_HOLD_S = 0.25  # 늘리면 탈출 판정 전 회전 유지 시간이 길어짐
 
 
 TUNING_HELP = {
