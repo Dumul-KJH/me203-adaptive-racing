@@ -167,6 +167,7 @@ def simulate(cfg: SideSonarConfig = SideSonarConfig(), geometry: CourseGeometry 
     by_label = {}
     last_s, progress = s0, 0.0
     wheel = 0.0
+    servo = 0.0            # rate-limited servo position (wheel angle units)
     latest = {"left": None, "right": None}
     pending = []
     names = ("left", "right")
@@ -197,11 +198,13 @@ def simulate(cfg: SideSonarConfig = SideSonarConfig(), geometry: CourseGeometry 
                               lateral=decision.lateral_m, corner=decision.corner))
         if decision.mode == STOP and car.speed <= 1e-6:
             break
-        # Servo: rate limit then first-order lag towards the commanded wheel angle.
+        # Servo: the servo position moves toward the command at the rate limit; the wheel
+        # follows it with a first-order lag (same structure as the E3 fit). Limiting the
+        # rate relative to the lagged wheel would make the effective rate depend on dt.
         target = smap.steer_to_wheel(decision.steer)
         wheel_rate = math.radians(opts.servo_rate_deg_s) * smap.left_wheel_max / math.radians(smap.left_dev_max)
-        step_target = wheel + max(-wheel_rate * dt, min(wheel_rate * dt, target - wheel))
-        wheel += (step_target - wheel) * (1 - math.exp(-dt / max(opts.steer_lag_s, 1e-6)))
+        servo += max(-wheel_rate * dt, min(wheel_rate * dt, target - servo))
+        wheel += (servo - wheel) * (1 - math.exp(-dt / max(opts.steer_lag_s, 1e-6)))
         # Simple grip limit: the path curvature cannot exceed grip / v^2 (understeer).
         if car.speed > 0.05 and abs(wheel) > 1e-9:
             grip_curvature = opts.lateral_grip_mps2 / car.speed ** 2
