@@ -75,6 +75,7 @@ class AngledCalibration:
     early_turn_v2_enabled: bool = False
     # Hybrid only: known first corner is left; preserve near-wall avoidance.
     first_left_only: bool = False
+    segment_s_exit: bool = False
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -146,6 +147,11 @@ class AngledController:
         self._last_near_front_at = None
         self._front_left_assist = False
         self._first_left_complete = False
+        self._last_right_completed_at = -math.inf
+        self._segment_c6 = False
+        self._segment_c6_clear_count = 0
+        self._segment_c6_clear_stamp = None
+        self._segment_c6_relaxed = False
         self._reset_turn()
         self._pd_mode = None
         self._pd_stamps = None
@@ -587,6 +593,13 @@ class AngledController:
                 turn=0
         if turn and (not old or turn == old or (ro if turn == -1 else lo)):
             if turn != old:
+                if old==-1 and now_s-self._turn_started>=.60:
+                    self._last_right_completed_at=now_s
+                self._segment_c6=(c.segment_s_exit and turn==1 and
+                                  0<=now_s-self._last_right_completed_at<=4.)
+                self._segment_c6_clear_count=0
+                self._segment_c6_clear_stamp=None
+                self._segment_c6_relaxed=False
                 self._reset_turn()
                 self._turn_dir, self._turn_started = turn, now_s
                 # C2 may acquire front assist halfway through the bend.
@@ -615,6 +628,8 @@ class AngledController:
             if paired:
                 if self._exit_observed("pair",(sensors.left.captured_at_s,
                                                sensors.right.captured_at_s)):
+                    if active==-1 and now_s-self._turn_started>=.60:
+                        self._last_right_completed_at=now_s
                     if active == 1 and now_s-self._turn_started >= .60:
                         self._first_left_complete = True
                     self._reset_turn()
@@ -703,6 +718,29 @@ class AngledController:
                 if gap is not None and gap <= c.corner_full_lock_gap_m:
                     corner_fraction = 1.
                 goal = turn*corner_fraction*limit
+                # C6 follows a confirmed sustained right turn (C5).
+                # A returning left echo arrives too late to prevent the
+                # observed inside-wall approach. Require two distinct
+                # genuinely clear front/outer observations before easing.
+                if (self._segment_c6 and turn==1 and
+                        now_s-self._turn_started>=.55 and outer is not None):
+                    fstamp=f.captured_at_s
+                    valid=(f.fresh(now_s,c.max_age_s) and front is not None and
+                           front>.75 and outer>=.24 and
+                           sensors.right.fresh(now_s,c.max_age_s))
+                    stamps=(fstamp,sensors.right.captured_at_s)
+                    if not valid:
+                        self._segment_c6_clear_count=0
+                    elif (self._segment_c6_clear_stamp is None or
+                          all(a>b for a,b in zip(stamps,self._segment_c6_clear_stamp))):
+                        self._segment_c6_clear_count+=1
+                        self._segment_c6_clear_stamp=stamps
+                    if self._segment_c6_clear_count>=2:
+                        self._segment_c6_relaxed=True
+                    if (self._segment_c6_relaxed and outer>=.23 and
+                            f.fresh(now_s,c.max_age_s) and front is not None and front>.65
+                            and gap is not None and gap>c.corner_full_lock_gap_m):
+                        goal=min(goal,.66*limit)
             mode = "ANGLED_CORNER"
             d.turn_dir, d.turn_source = turn, "ultrasonic"
         if not turn and lead:
