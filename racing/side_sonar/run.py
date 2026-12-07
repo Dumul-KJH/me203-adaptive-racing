@@ -41,6 +41,29 @@ CSV_FIELDS = ("t_s", "sensor", "status", "distance_m", "left_m", "right_m", "mod
               "duty_pct", "steer", "servo_deg", "curvature", "lateral_m", "speed_est_mps", "event", "reason")
 
 
+# Supply voltages accepted by --battery-v (12 V: the setup everything was tuned on, d9a8222).
+BATTERY_V_RANGE = (11.0, 14.0)
+TUNED_V = 12.0
+
+
+def with_battery(cfg: SideSonarConfig, battery_v) -> SideSonarConfig:
+    """Adapt a config tuned at TUNED_V to battery_v.
+
+    The motor sees the mean voltage duty x supply. Corner, S and approach duties keep the
+    speed they had at 12 V (duty x 12 / battery_v); straight_duty and max_duty stay as given
+    (the extra voltage is for the straights). The speed model is told the supply.
+    """
+    if battery_v is None or battery_v == TUNED_V:
+        return cfg
+    k = TUNED_V / battery_v
+    t = cfg.tuning
+    tuning = replace(
+        t, corner_duty=t.corner_duty * k, approach_duty=t.approach_duty * k,
+        corner_duty_by_corner=(None if t.corner_duty_by_corner is None
+                               else tuple(d * k for d in t.corner_duty_by_corner)))
+    return replace(cfg, tuning=tuning, speed=replace(cfg.speed, battery_v=battery_v))
+
+
 def build_config(args) -> SideSonarConfig:
     cfg = SideSonarConfig()
     t = cfg.tuning
@@ -66,6 +89,7 @@ def build_config(args) -> SideSonarConfig:
         changes.update({k: tuple(v) if isinstance(v, list) else v for k, v in extra.items()})
     if changes:
         cfg = replace(cfg, tuning=replace(t, **changes))
+    cfg = with_battery(cfg, getattr(args, "battery_v", None))
     return with_servo_center(cfg, args.servo_center)
 
 
@@ -197,6 +221,8 @@ class RecenteredCar:
 
     def __init__(self, car, line, servo):
         self.car = car
+        if hasattr(car, "duty_scale"):
+            car.duty_scale = 1.0        # racing duties are already adapted to the supply (with_battery)
         self.scale = (servo.direction * servo.range_deg) / (line.STEER_DIR * line.STEER_RANGE)
         self.shift = (servo.center_deg - line.SERVO_CENTER) / (line.STEER_DIR * line.STEER_RANGE)
 
@@ -252,6 +278,10 @@ def run(args, car=None, line_dry=None, tape_heading_rad=None) -> str:
         "tape_heading_deg": None if tape_heading_rad is None else math.degrees(tape_heading_rad),
         "validated_on_car": False}, indent=1, default=str))
     print("log:", folder, "dry:", dry, "servo centre:", cfg.servo.center_deg, "deg", flush=True)
+    t = cfg.tuning
+    print(f"supply {cfg.speed.battery_v:g} V: duty straight {t.straight_duty:.1f} approach {t.approach_duty:.1f} "
+          f"corners {', '.join(f'{d:.1f}' for d in (t.corner_duty_by_corner or (t.corner_duty,)))} "
+          f"max {t.max_duty:.1f}", flush=True)
 
     import RPi.GPIO as GPIO
     sonar = None
@@ -357,6 +387,9 @@ def parse_args(argv=None):
     ap.add_argument("--corner-duty", type=float, default=None, help="C1, C2, C3, C6 duty")
     ap.add_argument("--s-duty", type=float, default=None, help="C4 and C5 (S bend) duty")
     ap.add_argument("--max-duty", type=float, default=None)
+    ap.add_argument("--battery-v", type=float, default=13.0,
+                    help="motor supply (V), default 13. Corner, S and approach duties are given as at "
+                         "12 V and scaled by 12/V; straight and max duty are not. 12 = the 12 V setup (d9a8222)")
     ap.add_argument("--servo-center", type=float, default=None,
                     help="straight-ahead servo angle (deg), default 85 (config); allowed 80..100")
     ap.add_argument("--ping-interval", type=float, default=0.010,
@@ -377,14 +410,17 @@ def parse_args(argv=None):
         ap.error("launch-s must be 0..2 s")
     if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:
         ap.error("laps >= 0, max-run-s > 0 and ping-interval > 0 required")
+    if not BATTERY_V_RANGE[0] <= args.battery_v <= BATTERY_V_RANGE[1]:
+        ap.error("battery-v must be within %g..%g V" % BATTERY_V_RANGE)
     if args.servo_center is not None and not SERVO_CENTER_RANGE[0] <= args.servo_center <= SERVO_CENTER_RANGE[1]:
         ap.error("servo-center must be within %g..%g deg" % SERVO_CENTER_RANGE)
     return args
 
 
 def line_argv(args):
-    """Arguments for line_tracing.main: dry unless --drive, then the pass-through."""
-    return ([] if args.drive else ["--dry"]) + list(args.line_args)
+    """Arguments for line_tracing.main: dry unless --drive, the supply, then the pass-through."""
+    return (([] if args.drive else ["--dry"]) + ["--battery-v", f"{args.battery_v:g}"]
+            + list(args.line_args))
 
 
 def main(argv=None, line_main=None):

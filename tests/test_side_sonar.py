@@ -589,10 +589,30 @@ class SweepTest(unittest.TestCase):
 
 class RunnerTest(unittest.TestCase):
     def test_duty_overrides(self):
-        cfg = build_config(parse_args(["--corner-duty", "45", "--s-duty", "28", "--straight-duty", "80"]))
+        cfg = build_config(parse_args(["--corner-duty", "45", "--s-duty", "28", "--straight-duty", "80",
+                                       "--battery-v", "12"]))
         self.assertEqual(cfg.tuning.corner_duty_by_corner, (45, 45, 45, 28, 28, 45))
         self.assertEqual(cfg.tuning.straight_duty, 80)
+        self.assertEqual(cfg, build_config(parse_args(["--corner-duty", "45", "--s-duty", "28",
+                                                       "--straight-duty", "80", "--battery-v", "12"])))
         self.assertEqual(build_config(parse_args([])).servo.center_deg, 85.0)
+
+    def test_12v_is_the_backup_and_13v_keeps_corner_speeds(self):
+        argv = ["--straight-duty", "100", "--approach-duty", "100", "--corner-duty", "100", "--s-duty", "80"]
+        v12 = build_config(parse_args(argv + ["--battery-v", "12"]))
+        v13 = build_config(parse_args(argv))                              # default 13 V
+        self.assertEqual(v12.speed, CFG.speed)                            # untouched 12 V setup
+        self.assertEqual(v12.tuning.corner_duty_by_corner, (100, 100, 100, 80, 80, 100))
+        k = 12 / 13
+        for d12, d13 in zip(v12.tuning.corner_duty_by_corner, v13.tuning.corner_duty_by_corner):
+            self.assertAlmostEqual(d13, d12 * k)                          # same mean motor voltage
+        self.assertAlmostEqual(v13.tuning.approach_duty, 100 * k)
+        self.assertEqual((v13.tuning.straight_duty, v13.tuning.max_duty), (100, 100))   # straights use 13 V
+        self.assertAlmostEqual(v13.speed.steady_speed(80 * k), v12.speed.steady_speed(80))
+        self.assertGreater(v13.speed.steady_speed(100), v12.speed.steady_speed(100))
+        SideSonarController(v13)                                          # valid config
+        with self.assertRaises(SystemExit):
+            parse_args(["--battery-v", "24"])
 
     def test_line_constant_check(self):
         good = types.SimpleNamespace(STEER_DIR=1, SERVO_LIMIT=(45, 135))
@@ -759,6 +779,7 @@ class FromLineTest(unittest.TestCase):
         class FakeLineCar:                          # line_tracing.Car: module-constant centre
             def __init__(self, dry):
                 self.dry, self.closed, self.angles = dry, False, []
+                self.duty_scale = 12 / 13                   # line stage at 13 V
 
             def steer(self, s):
                 angle = max(45, min(135, 94 + 45 * s))
@@ -818,8 +839,9 @@ class FromLineTest(unittest.TestCase):
     def test_line_args_pass_through_only_with_from_line(self):
         from racing.side_sonar.run import line_argv
         args = parse_args(["--from-line", "--curve-outside-cm", "2.0"])
-        self.assertEqual(line_argv(args), ["--dry", "--curve-outside-cm", "2.0"])
-        self.assertEqual(line_argv(parse_args(["--from-line", "--drive"])), [])
+        self.assertEqual(line_argv(args), ["--dry", "--battery-v", "13", "--curve-outside-cm", "2.0"])
+        self.assertEqual(line_argv(parse_args(["--from-line", "--drive", "--battery-v", "12"])),
+                         ["--battery-v", "12"])
         with self.assertRaises(SystemExit):
             parse_args(["--curve-outside-cm", "2.0"])
 
@@ -844,8 +866,9 @@ class FromLineTest(unittest.TestCase):
 
         main(["--from-line", "--max-run-s", "0.15", "--log-dir", self.tmp.name], line_main=fake_line_main)
         car = seen["car"]
-        self.assertEqual(seen["argv"], ["--dry"])
+        self.assertEqual(seen["argv"], ["--dry", "--battery-v", "13"])
         self.assertEqual(car.angles[0], CFG.servo.center_deg)    # steered around 85, not 94
+        self.assertEqual(car.duty_scale, 1.0)                    # racing duties are not scaled twice
         drives = [d for e, *d in self.events if e == "drive"]
         self.assertEqual(drives[1], [CFG.tuning.max_duty])       # launch right after green
         pings = [e[1] for e in self.events if e[0] == "ping"]

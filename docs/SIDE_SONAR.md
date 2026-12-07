@@ -151,7 +151,7 @@ E2 이전 속도 모델(100% = 1.45 m/s, 일정 감속 3 m/s²)의 현재 기본
 ## 라인트레이싱 → 레이싱 연결 (`--from-line`)
 
 ```bash
-python3 -m racing.side_sonar.run --drive --from-line --curve-follow --recover-line --lens-to-rear-axle-mm 243 --save-every 0 --straight-duty 100 --approach-duty 100 --corner-duty 100 --s-duty 70
+python3 -m racing.side_sonar.run --drive --from-line --curve-follow --recover-line --lens-to-rear-axle-mm 243 --save-every 0 --straight-duty 100 --approach-duty 100 --corner-duty 100 --s-duty 80
 ```
 
 동작 순서는 다음과 같다.
@@ -182,6 +182,27 @@ python3 -m racing.side_sonar.run --drive --from-line --curve-follow --recover-li
 단독 실행(`--from-line` 없음)은 이전처럼 `line_tracing_low_mount.Car`를 85° 중심으로 직접 연다.
 
 **확인 범위:** 가짜 GPIO, 센서, Car로 넘겨받는 부분(출발 구간 핑 순서, 기울기 전달 포함)과, 이미지 폴더 재생으로 B 코드의 빨간불 조기 정지, 바퀴 방향 맞추기, 초록불에서 `on_green` 호출만 테스트했다. 실차에서 라인 → 녹색 → 레이싱 전체를 돌려 본 적은 없다.
+
+## 전원 전압 (13 V, 12 V 백업)
+
+**12 V 백업:** 12 V로 맞춘 마지막 버전은 커밋 `d9a8222`이다(원격 브랜치 `claude/trusting-shannon-703q29`에 push됨). 돌아가는 방법은 두 가지다.
+- 지금 코드에서 `--battery-v 12`: 모든 보정이 꺼져 `d9a8222`와 같은 duty와 속도 모델로 돈다.
+- 코드 자체를 되돌리기: Pi에서 `git checkout d9a8222`.
+
+**13 V 보정 (`--battery-v`, 기본 13):** 모터에 걸리는 평균 전압은 duty × 전원 전압이다. 그래서 12 V에서 맞춘 속도를 그대로 쓰려는 곳은 duty에 12/13(0.923)을 곱한다.
+- **레이싱:**
+  - 코너, S, 접근(approach) duty는 "12 V 기준 값"으로 입력한다. 실제로는 12/13을 곱한다(예: `--corner-duty 100 --s-duty 80`은 실제 92.3 / 73.8).
+  - 직선(`--straight-duty`)과 `max_duty`(출발 구간)는 곱하지 않는다. 직선에서만 13 V 이득을 쓴다.
+  - 속도 모델에도 전압을 알려 준다. 13 V 100%는 12 V 측정 직선을 108.3%까지 연장한 1.38 m/s로 본다(측정 아님). 코너 진입 감속 시간과 출발 회전 추정이 이 값을 쓴다.
+  - 시작할 때 `supply 13 V: duty ...`로 실제 duty를 출력한다.
+- **라인트레이싱:**
+  - `Car.drive`가 모든 모터 duty에 12/13을 곱한다. 라인 추종, 정지, 출발 직진이 12 V 때와 같은 평균 전압을 받는다.
+  - 로그의 `speed` 열은 12 V 기준 값 그대로다.
+  - `--from-line`이면 레이싱의 `--battery-v`가 라인 단계로 전달되고, 넘겨받을 때 레이싱 쪽 배율은 1로 되돌린다.
+- **확인하지 않은 것:**
+  - 13 V에서 실제 속도, 감속, 코너 미끄럼은 재지 않았다.
+  - 평균 전압이 같으면 속도가 같다는 가정은 PWM 주파수와 모터 특성에 따라 조금 어긋날 수 있다.
+  - 서보와 초음파 전원이 이 전압과 분리되어 있는지는 확인하지 않았다.
 
 ## 미확인 사항
 

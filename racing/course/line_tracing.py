@@ -70,6 +70,10 @@ FOLLOW_RECOVERY_OFFSET = 0.15    # Fully prioritize lateral recovery at about 4.
 FOLLOW_OPPOSING_HEADING_RATIO = 0.35
 
 # ---- Speed (motor PWM duty %) ----
+# All speeds below were tuned on a 12 V supply. Car.drive scales the PWM duty by TUNED_V / --battery-v
+# so the motor sees the same mean voltage (duty x supply) as at 12 V. Logs keep the 12 V-equivalent value.
+TUNED_V = 12.0
+BATTERY_V_RANGE = (11.0, 14.0)
 SPEED_STRAIGHT = 28              # [CALIB] reduced from 34% to lower stopping coast
 SPEED_CURVE = 25                 # [CALIB] reduced from 30% to slow corners and coasting
 SPEED_GO = 100                   # full motor PWM duty (hardware max 100%) when leaving on green
@@ -1003,9 +1007,15 @@ def speed_for(steer):
 # 4. Hardware (GPIO is not imported in dry mode)
 # =====================================================================
 
+def motor_duty(speed, duty_scale):
+    """PWM duty (0..100) for a signed 12 V-equivalent speed."""
+    return float(min(100.0, abs(speed) * duty_scale))
+
+
 class Car:
-    def __init__(self, dry):
+    def __init__(self, dry, duty_scale=1.0):
         self.dry = dry
+        self.duty_scale = duty_scale    # TUNED_V / supply; the racing hand-off sets 1.0
         self.angle = None
         self.speed = 0.0
         self.motor_lock = threading.Lock()
@@ -1043,7 +1053,7 @@ class Car:
                 return
             if self.speed:
                 self.GPIO.output(DIR_PIN, self.GPIO.HIGH if self.speed > 0 else self.GPIO.LOW)
-            self.motor.ChangeDutyCycle(abs(self.speed))
+            self.motor.ChangeDutyCycle(motor_duty(self.speed, self.duty_scale))
             if self.speed and pulse_s is not None:
                 self.motor_timer = threading.Timer(pulse_s, self.end_pulse)
                 self.motor_timer.daemon = True
@@ -1166,6 +1176,9 @@ def main(argv=None, on_green=None):
     ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
     ap.add_argument("--no-light", action="store_true", help="ignore the traffic light (line tracing only)")
     ap.add_argument("--no-wait", action="store_true", help="start immediately without Enter")
+    ap.add_argument("--battery-v", type=float, default=13.0,
+                    help=f"motor supply (V), default 13; speeds are tuned at {TUNED_V:g} V and scaled by "
+                         f"{TUNED_V:g}/V (12 = no scaling)")
     ap.add_argument("--start-straight-s", type=float,
                     help=f"after centring the wheels for {START_SETTLE_S:g} s, drive straight this long before "
                          f"line following (default {START_STRAIGHT_S:g} on the car, 0 for --images; 0 = off)")
@@ -1183,6 +1196,8 @@ def main(argv=None, on_green=None):
     args = ap.parse_args(argv)
     if not math.isfinite(args.center_body_distance_cm) or args.center_body_distance_cm <= 0:
         ap.error("--center-body-distance-cm must be positive")
+    if not BATTERY_V_RANGE[0] <= args.battery_v <= BATTERY_V_RANGE[1]:
+        ap.error("--battery-v must be within %g..%g V" % BATTERY_V_RANGE)
     if args.center and args.no_light:
         ap.error("--center requires the traffic-light stage")
 
@@ -1246,7 +1261,8 @@ def main(argv=None, on_green=None):
                   "straight_trim_deg"])
 
     src = ImageFolder(args.images) if offline else PiCam()
-    car = Car(dry)
+    car = Car(dry, TUNED_V / args.battery_v)
+    print(f"Supply {args.battery_v:g} V: motor duty x {car.duty_scale:.3f} (speeds tuned at {TUNED_V:g} V)")
     ctrl = LineController()
     curve_exit = CurveExitAssist()
 

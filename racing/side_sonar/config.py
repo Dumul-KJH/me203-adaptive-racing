@@ -233,6 +233,10 @@ class SpeedModel:
     with a time constant of about 0.24 s. At duty 0 it decays with about 0.15 s
     (coast distance ~ speed x 0.15 s, ~19 cm from 1.27 m/s). Stop positions were read
     from oblique photos (+/- 5 cm). Below 60 % the line is an extrapolation.
+
+    battery_v: supply now; the speeds above were measured at measured_v. The motor sees
+    the mean voltage duty x supply, so a duty at battery_v behaves like duty x battery_v /
+    measured_v at measured_v (above 100 % that is the same linear extrapolation, not measured).
     """
     duty_a: float = 60.0
     speed_a_mps: float = 0.795
@@ -241,10 +245,13 @@ class SpeedModel:
     accel_tau_s: float = 0.24
     coast_tau_s: float = 0.15             # duty 0, and assumed for any lower duty
     stop_mps: float = 0.02                # at duty 0 the car is treated as stopped below this
+    measured_v: float = 12.0              # supply during the E2 measurement above
+    battery_v: float = 12.0               # supply now (side_sonar.run --battery-v sets it)
 
     def steady_speed(self, duty_pct: float) -> float:
         if duty_pct <= 0:
             return 0.0
+        duty_pct = duty_pct * self.battery_v / self.measured_v      # equivalent duty at measured_v
         slope = (self.speed_b_mps - self.speed_a_mps) / (self.duty_b - self.duty_a)
         return max(0.0, self.speed_a_mps + slope * (duty_pct - self.duty_a))
 

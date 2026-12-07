@@ -4,7 +4,7 @@ import io
 import math
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -807,6 +807,28 @@ class DownwardLineTracingTest(unittest.TestCase):
         # once, on the first GO frame: no sprint, motor stopped (servo not yet commanded this frame)
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0][0], 0.0)
+
+    def test_supply_voltage_scales_the_motor_duty_to_the_12v_mean_voltage(self):
+        self.assertAlmostEqual(line_tracing.motor_duty(-28, 12 / 13), 28 * 12 / 13)
+        self.assertEqual(line_tracing.motor_duty(100, 1.0), 100.0)
+        self.assertEqual(line_tracing.motor_duty(100, 1.1), 100.0)
+        seen = []
+        green = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
+        green[:40, 20:100] = (0, 255, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            images = root / "images"
+            images.mkdir()
+            for index in range(6):
+                self.assertTrue(cv2.imwrite(str(images / f"{index:02}.png"), green))
+            with (patch.object(line_tracing, "__file__", str(root / "line_tracing.py")),
+                  redirect_stdout(io.StringIO())):
+                for volts, scale in (("13", 12 / 13), ("12", 1.0)):
+                    line_tracing.main(argv=["--images", str(images), "--battery-v", volts],
+                                      on_green=lambda car, dry, h: seen.append(car.duty_scale))
+                    self.assertAlmostEqual(seen[-1], scale)
+                with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                    line_tracing.main(argv=["--images", str(images), "--battery-v", "24"])
 
     def test_red_stop_cuts_early_sets_wheels_along_tape_and_hands_heading_to_racing(self):
         tilted = self.tape(70, 0.15)                     # tape leans left going up: heading < 0
