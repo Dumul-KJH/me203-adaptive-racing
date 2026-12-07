@@ -707,6 +707,25 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertTrue(all(float(r["speed"]) == 100.0 and float(r["steer"]) == 0.0 for r in go_rows))
         self.assertAlmostEqual(float(go_rows[-1]["t"]) - float(go_rows[0]["t"]), 0.5, delta=0.05)
 
+    def test_start_centres_the_wheels_then_drives_straight_before_following(self):
+        blank = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
+        rows = self.run_tracing([blank] * 40, "--start-straight-s", "0.5")
+        settle = line_tracing.START_SETTLE_S
+        start = [r for r in rows if r["state"] == "START"]
+        self.assertTrue(all(float(r["steer"]) == 0.0 for r in start))
+        self.assertTrue(all(float(r["speed"]) == 0.0 for r in start if float(r["t"]) < settle))
+        moving = [r for r in start if float(r["t"]) >= settle]
+        self.assertTrue(moving)
+        self.assertTrue(all(float(r["speed"]) == line_tracing.SPEED_START for r in moving))
+        self.assertAlmostEqual(float(moving[-1]["t"]) - float(moving[0]["t"]), 0.5, delta=0.05)
+        follow = next(i for i, r in enumerate(rows) if r["state"] == "FOLLOW")
+        self.assertTrue(all(r["state"] == "FOLLOW" for r in rows[follow:]))
+        self.assertEqual(float(rows[follow]["speed"]), 0.0)       # no tape in view: FOLLOW waits
+
+    def test_start_straight_is_off_for_image_replay_by_default(self):
+        blank = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
+        self.assertEqual(self.run_tracing([blank])[0]["state"], "FOLLOW")
+
     def test_green_hands_the_running_car_to_on_green(self):
         green_only = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
         green_only[:40, 20:100] = (0, 255, 0)

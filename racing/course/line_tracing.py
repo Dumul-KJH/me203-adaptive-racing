@@ -118,6 +118,11 @@ STOP_ROW = 0.0                   # [CALIB] stop when the bottom of the red area 
                                  #         0.0 = stop as soon as seen. Use red_bot read with --dry at the stop line
 GO_DRIVE_S = 0.5                 # drive straight at max speed this long after green
 
+# ---- Start line (tape not visible from the start position) ----
+START_SETTLE_S = 0.3             # [CALIB] wheels to SERVO_CENTER, motor off, before the first move
+START_STRAIGHT_S = 0.5           # then drive straight blind this long before line following
+SPEED_START = SPEED_STRAIGHT
+
 # ---- Downward camera geometry ----
 CAMERA_HEIGHT_MM = 59.0          # Floor to lens centre, measured vertically
 LENS_AHEAD_OF_BODY_MM = 24.0      # Body front to lens centre, measured forward
@@ -1082,7 +1087,7 @@ def annotate(small, line, light, state, steer, angle, speed, path=None, alignmen
     return vis
 
 # =====================================================================
-# 7. Main loop (states: FOLLOW -> STOP -> GO)
+# 7. Main loop (states: START -> FOLLOW -> STOP -> GO)
 # =====================================================================
 
 def main(argv=None, on_green=None):
@@ -1096,6 +1101,9 @@ def main(argv=None, on_green=None):
     ap.add_argument("--save-every", type=int, default=0, help="save an annotated image every N frames")
     ap.add_argument("--no-light", action="store_true", help="ignore the traffic light (line tracing only)")
     ap.add_argument("--no-wait", action="store_true", help="start immediately without Enter")
+    ap.add_argument("--start-straight-s", type=float,
+                    help=f"after centring the wheels for {START_SETTLE_S:g} s, drive straight this long before "
+                         f"line following (default {START_STRAIGHT_S:g} on the car, 0 for --images; 0 = off)")
     ap.add_argument("--curve-follow", action="store_true", help="aim the body front along the fitted tape path")
     ap.add_argument("--recover-line", action="store_true",
                     help="practice with clear space behind the car: allow one short reverse per tape loss")
@@ -1114,6 +1122,11 @@ def main(argv=None, on_green=None):
         ap.error("--center requires the traffic-light stage")
 
     offline = args.images is not None
+    start_straight_s = args.start_straight_s
+    if start_straight_s is None:
+        start_straight_s = 0.0 if offline else START_STRAIGHT_S
+    if not 0 <= start_straight_s <= 2:
+        ap.error("--start-straight-s must be 0..2 s")
     camera_orientation = args.camera_orientation or ("normal" if offline else "rotate-180")
     dry = args.dry or offline
     curve_steering = None
@@ -1172,7 +1185,7 @@ def main(argv=None, on_green=None):
     ctrl = LineController()
     curve_exit = CurveExitAssist()
 
-    state = "FOLLOW"
+    state = "START" if start_straight_s > 0 else "FOLLOW"
     red_cnt = green_cnt = 0
     steer = 0.0
     line_streak = 0
@@ -1235,7 +1248,11 @@ def main(argv=None, on_green=None):
 
             # ---- State transitions ----
             recovering = state.startswith("RECOVERY_") and state != "RECOVERY_FAILED"
-            if state == "FOLLOW" or recovering:
+            if state == "START":
+                if now >= START_SETTLE_S + start_straight_s:
+                    state = "FOLLOW"
+                    print(f"[{now:5.2f}s] start straight done -> FOLLOW")
+            elif state == "FOLLOW" or recovering:
                 if red_cnt >= LIGHT_CONFIRM and light["red_bot"] >= STOP_ROW:
                     state = "STOP"
                     print(f"[{now:5.2f}s] red light -> STOP")
@@ -1333,6 +1350,15 @@ def main(argv=None, on_green=None):
                             print(f"[{now:5.2f}s] line lost -> {state}")
             elif state in ("STOP", "ALIGN_ABORT"):
                 speed = 0.0
+            elif state == "START":
+                # Wheels straight first, then a short blind straight off the start line.
+                steer = 0.0
+                speed = 0.0 if now < START_SETTLE_S else SPEED_START
+                # Count tape frames meanwhile so FOLLOW can take over on its first frame.
+                if line["found"] and not line["edge"] and (not args.curve_follow or fit_visible_path(line) is not None):
+                    line_streak += 1
+                else:
+                    line_streak = 0
             else:  # GO
                 steer, speed = 0.0, SPEED_GO
                 if now - go_t > GO_DRIVE_S:
