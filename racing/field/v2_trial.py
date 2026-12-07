@@ -75,10 +75,10 @@ class PreflightSensorError(ValueError):
     """Retryable sensor-only check; never authorizes motor output."""
 
 
-def _preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair):
+def _preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair,probe=None):
     if hw.car is not None:raise ValueError('preflight must not open a motor/servo')
     z={n:RangeSample(hw.clock(),RangeStatus.MISSING) for n in NAMES};stamps={};valid={n:0 for n in NAMES};reads={n:0 for n in NAMES};max_ms=0.;i=0
-    controller=V2Control(p,sp,pace,entry)
+    controller=V2Control(p,sp,pace,entry) if probe is None else None
     # Mapping validation has no servo/motor call.
     for angle in (-.25,0.,.25):
         servo,_=smap.to_car_steer(angle,p.vehicle.max_steering_rad,False);wheel,_=smap.wheel_angle(servo)
@@ -114,25 +114,31 @@ def _preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair):
         read(NAMES[i%3]);i+=1
     now=hw.clock();check(now)
     # Exercise M3 hot path with real inputs, motor OFF. No fabricated clearance.
-    controller._seed(now,0.,0.)
-    for k in range(6):
-        n=NAMES[k%3];q,t=read(n);e=controller.est
-        begin=time.perf_counter();e.propagate(t,0.,0.);e.update(k%3,q.captured_at_s,q.status.value,q.distance_m)
-        from racing.simulation.local_clearance_compare import pp
-        pp(e.representative(),controller.q,controller.tree,controller.arc)
-        max_ms=max(max_ms,(time.perf_counter()-begin)*1000.)
+    if probe is not None:
+        for k in range(6):
+            read(NAMES[k%3]);begin=time.perf_counter()
+            probe(SensorData(*(z[n] for n in NAMES)),hw.clock())
+            max_ms=max(max_ms,(time.perf_counter()-begin)*1000.)
+    else:
+        controller._seed(now,0.,0.)
+        for k in range(6):
+            n=NAMES[k%3];q,t=read(n);e=controller.est
+            begin=time.perf_counter();e.propagate(t,0.,0.);e.update(k%3,q.captured_at_s,q.status.value,q.distance_m)
+            from racing.simulation.local_clearance_compare import pp
+            pp(e.representative(),controller.q,controller.tree,controller.arc)
+            max_ms=max(max_ms,(time.perf_counter()-begin)*1000.)
     if max_ms>32.:raise ValueError(f'preflight estimator exceeds 32ms budget on this machine: max={max_ms:.2f}ms')
     now=hw.clock();check(now)
     return dict(passed=True,motor_opened=hw.car is not None,profile_reserve_m=pace.budget(pace.straight_pct)[1],estimator_max_ms=max_ms,echo_counts=valid,race_start_checked=require_start_pair,latest=snapshot(now))
 
 
-def preflight(hw,p,sp,smap,pace,entry,seconds=2.,require_start_pair=True):
+def preflight(hw,p,sp,smap,pace,entry,seconds=2.,require_start_pair=True,probe=None):
     # Bounded stationary recheck, NOT an override. Discard the failed window
     # and require an entirely new passing window; persistent faults block GO.
     failures=[]
     for attempt in range(1,4):
         try:
-            result=_preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair)
+            result=_preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair) if probe is None else _preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair,probe)
             return dict(result,attempts=attempt,previous_sensor_failures=failures)
         except PreflightSensorError as exc:
             failures.append(str(exc))
@@ -140,8 +146,8 @@ def preflight(hw,p,sp,smap,pace,entry,seconds=2.,require_start_pair=True):
             if attempt==3:raise PreflightSensorError('preflight failed after 3 attempts; motor unopened; '+str(exc)) from exc
 
 
-def run(hw,rec,p,hwparams,sp,smap,pace,entry,seconds):
-    c=V2Control(p,sp,pace,entry);adapter=CommandAdapter(smap,hwparams,rec,False)
+def run(hw,rec,p,hwparams,sp,smap,pace,entry,seconds,controller_factory=None,controller_name="v2"):
+    c=(controller_factory or V2Control)(p,sp,pace,entry);adapter=CommandAdapter(smap,hwparams,rec,False)
     car=RecordingCarProxy(hw.car,rec,servo_duty_fn(hw.fake)) if hw.car is not None else None
     watchdog=OutputWatchdog(car) if car is not None and not car.dry and not hw.fake else None
     if watchdog is not None:watchdog.start()
@@ -164,10 +170,10 @@ def run(hw,rec,p,hwparams,sp,smap,pace,entry,seconds):
                 car.steer(steer)
                 if duty>0:car.drive(duty)
             previous_duty=duty if car is not None and not car.dry else 0.;previous_wheel=wheel if car is not None and not car.dry else 0.
-            rec.log('control',controller='v2',step=step,now_s=now,mode=c.debug.get('state','ENTRY'),stop_reason=c.debug.get('safety_reason',''),motor_pwm=cmd.motor_pwm,steering_rad=cmd.steering_rad,compute_ms=elapsed,detail=json.dumps(dict(**c.debug,applied_duty=previous_duty,mapped_wheel_rad=previous_wheel),allow_nan=False),**sensor_columns(z))
+            rec.log('control',controller=controller_name,step=step,now_s=now,mode=c.debug.get('state','ENTRY'),stop_reason=c.debug.get('safety_reason',''),motor_pwm=cmd.motor_pwm,steering_rad=cmd.steering_rad,compute_ms=elapsed,detail=json.dumps(dict(**c.debug,applied_duty=previous_duty,mapped_wheel_rad=previous_wheel),allow_nan=False),**sensor_columns(z))
             step+=1
     except SupervisorStop as exc:
-        end=exc.reason;rec.event('v2_terminal',dict(reason=end,previous_duty=previous_duty,**sensor_columns(z)))
+        end=exc.reason;rec.event(controller_name+'_terminal',dict(reason=end,previous_duty=previous_duty,**sensor_columns(z),**({'debug':c.debug} if controller_name!='v2' else {})))
     except KeyboardInterrupt:end='ctrl-c'
     except BaseException as exc:
         end='exception:'+type(exc).__name__;rec.event('v2_exception',repr(exc));raise

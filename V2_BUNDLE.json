@@ -12,6 +12,7 @@
     "docs/V2_QUICKSTART.md": "3826322c7d0215270c82c50d92850b8c19a7a83614d51cf127917cfa1cb27807",
     "docs/V3_M1.md": "5bdc8d4ba840cd19f6f5134fc74ccb2af810b5625b29a995eeb1cd1e050a6e99",
     "docs/V3_M1_report.json": "61b50eca1c7c53fa940c1fa83ef7d1aee396b236004fb6ba6560621ce8748c0b",
+    "docs/V3_PID_QUICKSTART.md": "040cb42a2a9851c1928caa52c2cfcbe3c7ed64892a6da8ca7f7e84ee6e373e9f",
     "racing/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "racing/control/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "racing/control/config.py": "91ec661d0f4c3cf68530f3acb83490cab4b36b3e9ba2bf3736b9d69e48148947",
@@ -72,7 +73,9 @@
     "racing/field/test_day_review.py": "a7ac5287d3bf776e9ab899fbf39222a130e4b0ce7a7c8e8789ea379d0867dcf3",
     "racing/field/test_run_audit.py": "f179607f5dc8ef5f9be4714b61f15ac1acbb6f76978dccb39048f33ea478801e",
     "racing/field/v2_control.py": "342a1b13ce69164390abbc82cd91ba8b0ca6721f1d2f51bdc77140c1b4ff719a",
-    "racing/field/v2_trial.py": "b338515e7e68246c7e64de6110ddd716aa6049ea0bd4e9458c6db849959c272c",
+    "racing/field/v2_trial.py": "78151f9243efa10e5e1d6002431f940ca151b1daeb8ef8a43f54ccf1994b8de9",
+    "racing/field/v3_pid_control.py": "87eb8bc1e7b87c2634f4e04d1a70ef5ae8899d4c971752e2d452ccc388547887",
+    "racing/field/v3_pid_trial.py": "22ec36aa34952920c8047c5cdd14304da8e651bc540f00649ed9a696c498b37e",
     "racing/fusion/__init__.py": "dc7ba257cd6b1842962c7b92228b8f83289e29e520ef47a4ab9279d7e66db233",
     "racing/fusion/boundary.py": "4ea7a8165e526fd12fe30b3b7fc9bf47c420a764e7e06312860be4adb6c4240d",
     "racing/fusion/camera_model.py": "f8c4238bb82d9139ef5bd6fe71d3303345eaa815d42631b3e91393b318ed94cf",
@@ -222,7 +225,8 @@
     "tests/test_test_day_review.py": "dd5ab5b9e3cb73b3f8feb64ddcac5838796a1215b97928af550a74c0bdd3d755",
     "tests/test_track_topology.py": "bea0de882fae987ab5ff0dfd9950937f7e4622740e5de326d40be70586a5811e",
     "tests/test_v2_field.py": "f3e98f21e9f51a3552b098a84ed15cf3c6596c1ddee94af6e94ac9086e5283cb",
-    "tests/test_v3_course.py": "87c6fc65ceec08be56de531ed313ffb4936f7bbbf007f34522fca4fbc90c26f8"
+    "tests/test_v3_course.py": "87c6fc65ceec08be56de531ed313ffb4936f7bbbf007f34522fca4fbc90c26f8",
+    "tests/test_v3_pid.py": "b2ad4d861a19c1f57646989c7dd59f73a3d26a1fd113acf1ba34e2cc62181c6c"
   },
   "profiles": {
     "V2-FIRST": [

@@ -1,0 +1,63 @@
+# V3 Course-Memory PID trial (experimental)
+
+Standalone three-sonar race, no racing camera, no global pose/particle filter.
+The V3 default targets are entry 50%, straight 100%, corner 80%; the target is
+not an assertion of physical safety. The existing steering map, independent
+front/side gates, 0.5 s actual-duty history, watchdog, and Ctrl-C cleanup are
+reused. All output remains bounded by existing actuator caps. Initial motor-off
+preflight checks real sensors/mapping and PID arithmetic (not moving performance).
+
+The D1 narrow entrance and sonar turn detector are reused. After entrance,
+independent PID/FF commands replace its 25–30% nominal pace. A valid paired
+corridor uses PD (I defaults to 0); new distinct pairs drive derivative/integral.
+A turn uses the observed direction, per-corner FF, and bounded outer-wall PID;
+returning inner echoes taper FF. Memory hints C1–C4 left, C5 right, C6 left;
+observed right turn resynchronizes C5. A memory hint alone never starts a turn.
+An optional lead horizon projects genuine widening inner range with fresh
+outer/front evidence. Index is advisory, not a verified lap or position.
+Unknown outer geometry is capped at low pace; front timeout cannot authorize
+high speed. This is not a certified collision-free path tracker.
+
+30% coast 0.37 mm, 100% reported 3.7 mm, 80% provisional 3.7 mm;
+actual high-duty speed/deceleration bounds remain unverified. Measure on a
+clear controlled area first. Only use the normal start pose, empty track,
+and operator ready to cut motor power. First test below full output at the
+previously tested FAST caps or lower, stopping immediately on unstable motion.
+Do not interpret a previous V2 completion record as proof for V3.
+
+```bash
+cd ~/Desktop/me203-v2
+# preserve existing local work; switch only with clean working tree
+git fetch origin
+git switch -c feat/v3-course-planning --track origin/feat/v3-course-planning
+python3 scripts/verify_v2_bundle.py
+FIRST=logs/field/20261207_214310_v2-V21-FIRST-01
+FAST=logs/field/20261207_215755_v2-V22-FAST-01
+OPENBLAS_NUM_THREADS=1 python3 -m racing.field.v3_pid_trial \
+  --entry 50 --straight 80 --corner 60 --drive --accept-estimated \
+  --measurements "$MEAS" --evidence "$FIRST" --seconds 8 --label PID-CHECK
+# only after satisfactory lower-cap and measured high-duty stopping tests:
+OPENBLAS_NUM_THREADS=1 python3 -m racing.field.v3_pid_trial \
+  --entry 50 --straight 100 --corner 80 --drive --accept-estimated \
+  --measurements "$MEAS" --evidence "$FAST" --seconds 120 --label PID-MAX
+```
+The evidence paths are existing operator-reported V2 completions for this
+measurement digest. The V3 CLI requires the same evidence and estimates flag
+for high caps as V2. CLI overrides tune JSON values; `--turn-lead` is the
+inner-ray lookahead horizon in seconds. The nominal straight/arc caps are
+independent of Kp/Ki/Kd. `--front-margin` has a 0.04 m lower bound and cannot
+change the raw emergency gate. `--steer-rate` is in rad/s, at most 6.
+Example tune JSON (`--tune /path/to/file.json`):
+
+```json
+{"kp":2.0,"ki":0.0,"kd":0.15,"turn_frac":0.8,"exit_frac":0.4,
+ "turn_lead":0.15,"corner_overrides":{"C2":{"turn_frac":0.75},"C6":{"exit_frac":0.35}}}
+```
+
+Tune one parameter at a time. At first use common defaults; use per-corner
+settings only when observed sequence is consistent. The log contains state,
+corner hint, expected/observed direction, preview, PID/FF, target PWM, front cap,
+requested and mapped output, front bound and safety threshold. Use the printed
+run path for tar archive. No automated lap timing. Keep the V2.2 fallback
+branch intact. Fixed-observation replay and synthetic tests cannot prove
+physical completion or stability.
