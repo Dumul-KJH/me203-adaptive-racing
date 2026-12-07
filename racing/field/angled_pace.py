@@ -863,6 +863,8 @@ class PacedSupervisor(AngledSupervisor):
         # Never use just the newly requested lower duty as current speed.
         recent=max([30.,self._applied_pct]+[d for _,d in self._history])
         self._pace_recent_pct=recent
+        if isinstance(p,SegmentFastPacePlan):
+            self.inner._segment_recent_duty=recent
         self._pace_budget(recent)
         if self._side_recheck is not None:
             self._clear_exit_flow()
