@@ -5,9 +5,9 @@ from types import SimpleNamespace as S
 from dataclasses import replace
 from unittest.mock import patch
 from racing.interfaces import RangeSample,RangeStatus,SensorData,ControlCommand
-from racing.field.v2_control import V2Control,V2Safety,Nominal,PROFILES
+from racing.field.v2_control import V2Control,V2Safety,Nominal,PROFILES,LeftExitTaper
 from racing.field.v2_trial import preflight,run,resolve,record_completion,make_on_green,OutputWatchdog
-from racing.field.angled_race import resolve_m1,AngledTuning
+from racing.field.angled_race import resolve_m1,AngledTuning,AngledCalibration
 from racing.field.angled_pace import corrected_copy,SegmentFastPacePlan
 from racing.field.hardware import open_hardware
 from racing.field.supervisor import SupervisorStop
@@ -229,3 +229,50 @@ class V2Tests(unittest.TestCase):
         from racing.simulation.local_m3_estimator import initial_cells
         a=initial_cells();before=a[0,0];a[0,0]=123.
         self.assertEqual(initial_cells()[0,0],before)
+
+
+    def test_exit_taper_requires_distinct_clear_echoes_and_only_reduces_curvature(self):
+        taper=LeftExitTaper();base=ControlCommand(.5,.31);cal=AngledCalibration()
+        results=[]
+        for i in range(8):
+            now=1.+i*.096
+            result,relief=taper.apply(base,z(now,l=.60,f=.88,r=.21),now,.5,cal,True)
+            results.append(relief)
+            self.assertEqual(result.motor_pwm,base.motor_pwm)
+            self.assertGreaterEqual(result.steering_rad,0.)
+            self.assertLessEqual(result.steering_rad,base.steering_rad)
+        self.assertEqual(results[:2],[0.,0.])
+        self.assertGreater(results[-1],.3)
+        self.assertLessEqual(results[-1],.4)
+
+    def test_exit_taper_rejects_no_opening_or_repeated_echo(self):
+        base=ControlCommand(.5,.31);cal=AngledCalibration()
+        for left in (None,.17):
+            taper=LeftExitTaper()
+            for i in range(8):
+                now=1.+i*.096
+                cmd,relief=taper.apply(base,z(now,l=left,f=.88,r=.21),now,.5,cal,True)
+                self.assertEqual((cmd,relief),(base,0.))
+        taper=LeftExitTaper()
+        taper.apply(base,z(1.,l=.60,r=.21),1.,.5,cal,True)
+        obs=z(1.096,l=.60,r=.21)
+        for i in range(4):
+            self.assertEqual(taper.apply(base,obs,1.096+i*.01,.5,cal,True),(base,0.))
+
+    def test_exit_taper_revokes_on_near_stale_front_or_outer_closing_and_s_handoff(self):
+        base=ControlCommand(.5,.31);cal=AngledCalibration()
+        for kind in ('near','front','outer','stale','disabled','stop','reverse','new_turn'):
+            taper=LeftExitTaper()
+            for i in range(6):
+                now=1.+i*.096
+                taper.apply(base,z(now,l=.60,r=.21),now,.5,cal,True)
+            now+=.096;cmd=base;obs=z(now,l=.60,r=.21);ok=True;enabled=True;started=.5
+            if kind=='near':obs=z(now,l=.08,r=.21)
+            elif kind=='front':ok=False
+            elif kind=='outer':obs=z(now,l=.60,r=.18)
+            elif kind=='stale':obs=SensorData(sample(now,.60),sample(now-.19,.9),sample(now,.21))
+            elif kind=='disabled':enabled=False
+            elif kind=='stop':cmd=ControlCommand(0.,.31)
+            elif kind=='reverse':cmd=ControlCommand(.25,-.25)
+            elif kind=='new_turn':started=now-.1
+            self.assertEqual(taper.apply(cmd,obs,now,started,cal,ok,enabled),(cmd,0.))

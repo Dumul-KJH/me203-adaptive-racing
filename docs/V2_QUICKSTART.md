@@ -179,3 +179,14 @@ Motor-off fake preflight에서 servo/motor 미개방, mapping 왕복, distinct e
 예외/Ctrl+C/계산 초과/PWM0, watchdog latch, raw contact/front budget, C6 wide local fit 및 fit 없는 정지,
 S자 fallback, line callback 동일 Car 전달, 완료 evidence gate를 검증했다. 실제 Pi preflight와 실차 완주는 미확인이다.
 기존 전체 테스트의 알려진2개 실패 파일과 기존 D1/V6 코드는 이번에 수정하지 않았다. 전체 테스트 반복은 하지 않았다.
+
+## V2.1: ordinary left corner exit steering relief
+
+The three-lap baseline is preserved on `backup/v2-first-3lap` (`b7c4488`).
+V2.1 reduces nominal positive curvature only on a retained ordinary left turn,
+with a recent genuine wide inner echo, distinct clear front and outer echoes,
+and a bounded outer trend. It does not use timeout as clearance, alter the
+S handoff or local path command, increase PWM, confirm a turn exit, or change
+raw contact/near/stale/watchdog gates. `exit_taper_relief` logs the curvature
+reduction (0 to 0.40). Test FIRST at the same caps before any speed upgrade.
+Replay on previous observations is command comparison, not closed-loop proof.

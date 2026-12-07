@@ -8,7 +8,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from racing.interfaces import ControlCommand,STOP_REQUEST,TrackState,RangeStatus
 from racing.fusion.controller import StepDebug
-from racing.field.angled_race import AngledCalibration,AngledSupervisor,AngledController
+from racing.field.angled_race import AngledCalibration,AngledSupervisor,AngledController,nominal_outer_clearance
 from racing.field.angled_pace import PacedSupervisor
 from racing.field.segment_hybrid_trial import FieldController
 from racing.field.segment_runtime import EntryRacelineShadow
@@ -36,6 +36,60 @@ class V2Safety(PacedSupervisor):
         self.inner.debug=d
         return AngledSupervisor.step(self,z,TrackState(now),now)
 
+class LeftExitTaper:
+    """Bounded nominal steering relief; not an exit detector or safety gate.
+
+    Only ordinary retained left bends, distinct real outer/front evidence,
+    and a previously seen genuine wide inner echo. A timeout is never range.
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.key=None;self.wide_at=-math.inf;self.outer=None;self.slope=None
+        self.stamps=None;self.count=0;self.armed_at=None
+
+    def apply(self,cmd,z,now,started,cal,front_ok,enabled=True):
+        if not enabled or started is None or cmd.motor_pwm<=0 or cmd.steering_rad<=0:
+            self.reset();return cmd,0.
+        if self.key!=started:
+            self.reset();self.key=started
+        l,f,r=z.left,z.front,z.right
+        if l.fresh(now,.18) and .35<=l.distance_m<=1.:
+            self.wide_at=max(self.wide_at,l.captured_at_s)
+        if self.outer is None or r.captured_at_s>self.outer.captured_at_s:
+            old=self.outer;self.outer=r
+            dt=0. if old is None else r.captured_at_s-old.captured_at_s
+            self.slope=(min(0.,(r.distance_m-old.distance_m)/dt)
+                        if old is not None and old.status==r.status==RangeStatus.OK
+                        and .04<=dt<=.15 else None)
+        inner_ok=(l.fresh(now,.18) and l.distance_m>=.10 or
+                  l.status==RangeStatus.TIMEOUT and 0<=now-l.captured_at_s<=.18)
+        eligible=(now-started>=.35 and now-self.wide_at<=.65 and inner_ok
+                  and f.fresh(now,.12) and f.distance_m>.70 and front_ok
+                  and r.fresh(now,.12) and .18<=r.distance_m<=.30 and self.slope is not None
+                  and abs(f.captured_at_s-r.captured_at_s)<=.10)
+        if eligible:
+            predicted=r.distance_m+self.slope*(.14+now-r.captured_at_s)
+            gap=nominal_outer_clearance(predicted,cal) if predicted>=.155 else None
+            eligible=gap is not None and gap>.085
+        if not eligible:
+            self.stamps=None;self.count=0;self.armed_at=None
+            return cmd,0.
+        stamps=(f.captured_at_s,r.captured_at_s)
+        if self.stamps is None or all(a>b for a,b in zip(stamps,self.stamps)):
+            self.stamps=stamps;self.count+=1
+        if self.count<2:return cmd,0.
+        if self.armed_at is None:self.armed_at=now
+        # Smoothly reduce, never reverse or strengthen left steering. Do not
+        # increase duty or declare exit; actual return and safety remain in D1.
+        ramp=min(1.,(now-self.armed_at+.032)/.22)
+        reserve=min(1.,max(0.,(predicted-.155)/.055))
+        relief=.40*ramp*reserve
+        angle=math.atan(math.tan(cmd.steering_rad)*(1.-relief))
+        return ControlCommand(cmd.motor_pwm,angle),relief
+
+
 class V2Control:
     def __init__(self,p,sp,pace,entry_cap):
         self.p=p;self.pace=pace;self.sp=replace(sp,side_contact_m=max(.05,sp.side_contact_m))
@@ -43,6 +97,7 @@ class V2Control:
         self.shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=entry_cap,straight_cap=pace.straight_pct,corner_cap=pace.corner_pct,field_pace=pace)
         self.entry=HybridControl(self.field,self.shadow,pace,p.vehicle.max_steering_rad,segment_only=True)
         self.fallback=self.field.normal
+        self.exit_taper=LeftExitTaper()
         self.guard=V2Safety(Nominal(p),replace(self.sp),pace)
         self.q=curve();self.tree=cKDTree(self.q[:2].T);self.arc=np.r_[0,np.cumsum(np.hypot(np.diff(self.q[0]),np.diff(self.q[1])))]
         initial_cells()  # Precompute the template before motor output.
@@ -231,6 +286,15 @@ class V2Control:
                 and f.fresh(now,.12) and f.distance_m>max(.55,self.pace.budget(max(previous_duty,40.))[1]+.15)):
             cmd=ControlCommand(min(cmd.motor_pwm,.40),max(cmd.steering_rad,.15))
             self.debug['opening_preview']=True
+        # Ordinary left arc: reduce steering BEFORE the returning inner echo.
+        # Do not touch S handoff, local path commands or a near-wall override.
+        active=self.fallback.inner
+        recent=max(30.,previous_duty,100.*cmd.motor_pwm,*[d for _,d in self.history])
+        cmd,relief=self.exit_taper.apply(cmd,z,now,active._turn_started,active.c,
+            self.fallback._eligible_front(f,now,recent,.15),
+            enabled=(local is None and normal_left and active._turn_dir==1
+                     and self.fallback.debug.mode=='ANGLED_CORNER' and not self.fallback.debug.near_wall))
+        if relief:self.debug['exit_taper_relief']=relief
         # Preserve D1 near-side avoidance before raw contact/fault/clearance gates.
         if all(a.fresh(now,.18) and a.distance_m<.09 for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
         if l.fresh(now,.18) and l.distance_m<.09:cmd=ControlCommand(min(cmd.motor_pwm,.25),min(cmd.steering_rad,-.7*self.p.vehicle.max_steering_rad))
