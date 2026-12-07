@@ -71,6 +71,36 @@ class V2Tests(unittest.TestCase):
         try:r=preflight(hw,self.p,self.sp,self.smap,self.pace,30,.4)
         finally:hw.close()
         self.assertTrue(r['passed']);self.assertFalse(r['motor_opened'])
+    def test_preflight_isolated_invalid_rechecks_full_window(self):
+        hw=open_hardware(True,dry=True,motor=False,sensors=('left','front','right'),camera=False,hw=self.hw,max_range_m=1.)
+        hw.world.front_m=.95;original=hw.sonar.read;calls=[]
+        def read(name):
+            q=original(name);calls.append(name)
+            return RangeSample(q.captured_at_s,RangeStatus.INVALID) if len(calls)==1 else q
+        try:
+            with patch.object(hw.sonar,'read',side_effect=read):r=preflight(hw,self.p,self.sp,self.smap,self.pace,30,.4)
+            self.assertEqual(r['attempts'],2);self.assertFalse(r['motor_opened']);self.assertEqual(len(r['previous_sensor_failures']),1)
+            self.assertTrue(all(v>=2 for v in r['echo_counts'].values()))
+        finally:hw.close()
+
+    def test_preflight_persistent_invalid_or_bad_pose_blocks(self):
+        for bad in ('invalid','wide','near','front'):
+            hw=open_hardware(True,dry=True,motor=False,sensors=('left','front','right'),camera=False,hw=self.hw,max_range_m=1.)
+            hw.world.front_m=.95;original=hw.sonar.read
+            def read(name):
+                q=original(name)
+                if bad=='front' and name=='front':return RangeSample(q.captured_at_s,RangeStatus.OK,.05)
+                if name!='left':return q
+                if bad=='invalid':return RangeSample(q.captured_at_s,RangeStatus.INVALID)
+                if bad=='wide':return RangeSample(q.captured_at_s,RangeStatus.OK,.5)
+                if bad=='near':return RangeSample(q.captured_at_s,RangeStatus.OK,.02)
+                return q
+            try:
+                with patch.object(hw.sonar,'read',side_effect=read):
+                    with self.assertRaisesRegex(ValueError,'failed after 3 attempts'):preflight(hw,self.p,self.sp,self.smap,self.pace,30,.4)
+                self.assertIsNone(hw.car)
+            finally:hw.close()
+
     def test_exception_ctrl_c_and_compute_overrun_zero_output(self):
         for exc in (KeyboardInterrupt(),RuntimeError('test'),SupervisorStop('test')):
             hw=open_hardware(True,dry=False,motor=True,sensors=('left','front','right'),camera=False,hw=self.hw,max_range_m=1.);rec=Recorder(hw.clock)

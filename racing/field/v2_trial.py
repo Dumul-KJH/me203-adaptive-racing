@@ -71,38 +71,74 @@ def record_completion(folder,laps):
     out.write_text(json.dumps(dict(profile=config['profile'],laps=laps,measurements_sha256=config['measurements_sha256'],operator_reported=True,automatically_verified=False),indent=2))
     return out
 
-def preflight(hw,p,sp,smap,pace,entry,seconds=2.,require_start_pair=True):
+class PreflightSensorError(ValueError):
+    """Retryable sensor-only check; never authorizes motor output."""
+
+
+def _preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair):
     if hw.car is not None:raise ValueError('preflight must not open a motor/servo')
-    z={n:RangeSample(hw.clock(),RangeStatus.MISSING) for n in NAMES};stamps={};valid={n:0 for n in NAMES};reads={n:0 for n in NAMES};max_ms=0.;start=hw.clock();i=0
+    z={n:RangeSample(hw.clock(),RangeStatus.MISSING) for n in NAMES};stamps={};valid={n:0 for n in NAMES};reads={n:0 for n in NAMES};max_ms=0.;i=0
     controller=V2Control(p,sp,pace,entry)
     # Mapping validation has no servo/motor call.
     for angle in (-.25,0.,.25):
         servo,_=smap.to_car_steer(angle,p.vehicle.max_steering_rad,False);wheel,_=smap.wheel_angle(servo)
         if wheel is None or abs(wheel-angle)>.025:raise ValueError('steering mapping round trip failed')
-    while hw.clock()-start<seconds:
-        n=NAMES[i%3];sample=hw.sonar.read(n);now=hw.clock();old=stamps.get(n,-math.inf)
+    reserve=pace.budget(max(30.,pace.straight_pct))[1]+.02
+    def snapshot(now):
+        return {n:dict(status=z[n].status.value,distance_m=z[n].distance_m,age_s=round(now-z[n].captured_at_s,4),reads=reads[n],valid=valid[n]) for n in NAMES}
+    def reject(reason,now):
+        raise PreflightSensorError(reason+'; '+json.dumps(snapshot(now),allow_nan=False))
+    def read(n):
+        sample=hw.sonar.read(n);now=hw.clock();old=stamps.get(n,-math.inf)
         if sample.captured_at_s>now or sample.captured_at_s<old:raise ValueError('preflight echo clock invalid')
         stamps[n]=sample.captured_at_s;z[n]=sample
         if sample.captured_at_s>old:
             reads[n]+=1
             if sample.fresh(now,.18):valid[n]+=1
-        if sample.status in (RangeStatus.INVALID,RangeStatus.MISSING):raise ValueError('preflight sensor fault: '+n)
-        i+=1
-    now=hw.clock();sensors=SensorData(*(z[n] for n in NAMES))
-    if not all(reads[n]>=2 and 0<=now-z[n].captured_at_s<=.18 for n in NAMES):raise ValueError('preflight sensor stream not fresh/distinct')
-    if require_start_pair and not all(valid[n]>=2 and z[n].fresh(now,.18) for n in NAMES):raise ValueError('preflight requires distinct current genuine echoes from all sensors')
-    if require_start_pair and any(not .024<=z[n].distance_m<=.30 for n in ('left','right')):raise ValueError('preflight starting-pose pair not ready')
-    if require_start_pair and z['front'].distance_m<=pace.budget(max(30.,pace.straight_pct))[1]+.02:raise ValueError('preflight front clearance insufficient for profile reserve')
+        if sample.status in (RangeStatus.INVALID,RangeStatus.MISSING):reject('preflight sensor fault: '+n,now)
+        # A real near return cannot be averaged away, even during motor-off warmup.
+        if require_start_pair and sample.status==RangeStatus.OK:
+            if n in ('left','right') and sample.distance_m<.024:reject('preflight near side: '+n,now)
+            if n=='front' and sample.distance_m<=reserve:reject('preflight front clearance insufficient for profile reserve',now)
+        return sample,now
+    def check(now):
+        if not all(reads[n]>=2 and 0<=now-z[n].captured_at_s<=.18 for n in NAMES):reject('preflight sensor stream not fresh/distinct',now)
+        if require_start_pair:
+            if not all(valid[n]>=2 and z[n].fresh(now,.18) for n in NAMES):reject('preflight requires distinct current genuine echoes from all sensors',now)
+            if any(not .024<=z[n].distance_m<=.30 for n in ('left','right')):reject('preflight starting-pose pair not ready',now)
+            if abs(z['left'].captured_at_s-z['right'].captured_at_s)>.10:reject('preflight starting-pose pair timing not ready',now)
+            if z['front'].distance_m<=reserve:reject('preflight front clearance insufficient for profile reserve',now)
+    # Start the observation window AFTER expensive controller setup.
+    start=hw.clock()
+    while hw.clock()-start<seconds:
+        read(NAMES[i%3]);i+=1
+    now=hw.clock();check(now)
     # Exercise M3 hot path with real inputs, motor OFF. No fabricated clearance.
     controller._seed(now,0.,0.)
     for k in range(6):
-        n=NAMES[k%3];z[n]=hw.sonar.read(n);t=hw.clock();e=controller.est
-        begin=time.perf_counter();e.propagate(t,0.,0.);q=z[n];e.update(k%3,q.captured_at_s,q.status.value,q.distance_m)
+        n=NAMES[k%3];q,t=read(n);e=controller.est
+        begin=time.perf_counter();e.propagate(t,0.,0.);e.update(k%3,q.captured_at_s,q.status.value,q.distance_m)
         from racing.simulation.local_clearance_compare import pp
         pp(e.representative(),controller.q,controller.tree,controller.arc)
         max_ms=max(max_ms,(time.perf_counter()-begin)*1000.)
     if max_ms>32.:raise ValueError('preflight estimator exceeds 32ms budget on this machine')
-    return dict(passed=True,motor_opened=hw.car is not None,profile_reserve_m=pace.budget(pace.straight_pct)[1],estimator_max_ms=max_ms,echo_counts=valid,race_start_checked=require_start_pair)
+    now=hw.clock();check(now)
+    return dict(passed=True,motor_opened=hw.car is not None,profile_reserve_m=pace.budget(pace.straight_pct)[1],estimator_max_ms=max_ms,echo_counts=valid,race_start_checked=require_start_pair,latest=snapshot(now))
+
+
+def preflight(hw,p,sp,smap,pace,entry,seconds=2.,require_start_pair=True):
+    # Bounded stationary recheck, NOT an override. Discard the failed window
+    # and require an entirely new passing window; persistent faults block GO.
+    failures=[]
+    for attempt in range(1,4):
+        try:
+            result=_preflight_once(hw,p,sp,smap,pace,entry,seconds,require_start_pair)
+            return dict(result,attempts=attempt,previous_sensor_failures=failures)
+        except PreflightSensorError as exc:
+            failures.append(str(exc))
+            print(f'PREFLIGHT_RECHECK {attempt}/3: {exc}',flush=True)
+            if attempt==3:raise PreflightSensorError('preflight failed after 3 attempts; motor unopened; '+str(exc)) from exc
+
 
 def run(hw,rec,p,hwparams,sp,smap,pace,entry,seconds):
     c=V2Control(p,sp,pace,entry);adapter=CommandAdapter(smap,hwparams,rec,False)

@@ -51,7 +51,7 @@ OPENBLAS_NUM_THREADS=1 python3 -m racing.field.v2_trial \
 preflight는 motor=False/camera=False로 센서만 열고 실제 servo 출력은 하지 않는다.
 조향 mapping 왕복/현 하드웨어 상수 일치, 실제 echo와 timestamp, 출발 pair, front reserve,
 M3 inference 실제 실행 시간을 검사한다. PC 성공을 Pi 통과로 대신하지 않는다.
-실패하면 출력이 열리지 않는다. 메시지에 나온 배선/측정파일/servo 상수/계산시간을 먼저 해결한다.
+실패하면 출력이 열리지 않는다. 센서 검사 실패 시 모터 OFF 상태에서 최대 3회, 새 관측으로 전체 검사를 다시 수행한다. 마지막 상태·거리·age와 실패 이유를 출력하며, 지속 실패는 차단한다. clock/mapping/계산시간 실패는 즉시 차단한다. 배선/측정파일/servo 상수/계산시간을 먼저 해결한다.
 
 ## 첫 실차: 전체 레이싱 출발 위치
 
