@@ -121,6 +121,9 @@ class Tuning:
     # In the corner before the S bend, wait this long for the outer opening before
     # allowing a normal exit (fallback if the handover is never seen).
     s_handover_max_s: float = 2.5
+    # A following opposite corner counts as an S bend only if the straight before it
+    # (CoursePrior.straight_before_m) is at most this long (C4 -> C5, not C5 -> C6).
+    s_bend_max_straight_m: float = 0.20
     handover_curvature: float = 2.2       # minimum curvature right after the S handover
     handover_hold_s: float = 0.5
 

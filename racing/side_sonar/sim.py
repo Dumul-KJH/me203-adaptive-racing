@@ -39,7 +39,9 @@ class SimOptions:
     cone_half_angle_deg: float = 7.5
     cone_rays: int = 5
     min_incidence_cos: float = 0.25     # rays more grazing than this return no echo
-    steer_lag_s: float = 0.06
+    # E3 bench (2026-12-07, wheels off the floor, 240 fps video): the servo is close to a
+    # pure 400 deg/s rate limit. The lag stands in for the ~10 ms mean software-PWM delay.
+    steer_lag_s: float = 0.015
     servo_rate_deg_s: float = 400.0
     speed_per_pct: float = (1.45 - 0.317) / 70.0
     deadzone_pct: float = 30.0 - 0.317 / ((1.45 - 0.317) / 70.0)

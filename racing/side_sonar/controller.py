@@ -219,6 +219,14 @@ class SideSonarController:
             return t.corner_duty_by_corner[self.corner_number - 1]
         return t.corner_duty
 
+    def _s_bend_follows(self, direction: int) -> bool:
+        """True when the next corner turns the other way with (almost) no straight between."""
+        if self.next_index is None:
+            return False
+        following = (self.next_index + 1) % len(self.order)
+        return (self.order[following] == -direction
+                and self.cfg.course.straight_before_m[following] <= self.t.s_bend_max_straight_m)
+
     def _expected_straight_m(self) -> Optional[float]:
         if self.next_index is None:
             return None
@@ -358,7 +366,8 @@ class SideSonarController:
         if elapsed >= t.min_corner_s:
             # S bend: the outer wall of this corner opens into the inner side of the next one.
             follow = self._expected(1)
-            if ((follow is None or follow == -s)
+            s_bend = self._s_bend_follows(s)
+            if ((follow is None or s_bend)
                     and outer.streak(self._is_open, self.corner_started_s) >= t.open_samples
                     and self._fresh_wall(inner, now_s) is not None):
                 self._finish_corner()
@@ -367,7 +376,7 @@ class SideSonarController:
                 return self._corner_step(now_s, event)
             # Before an S bend the inner beam sees the next corner's outer wall early;
             # do not leave to a straight then, wait for the outer opening (handover).
-            s_bend_ahead = follow == -s and elapsed < t.s_handover_max_s
+            s_bend_ahead = s_bend and elapsed < t.s_handover_max_s
             if not s_bend_ahead and inner.streak(self._near, self.corner_started_s) >= t.exit_samples:
                 self._finish_corner()
                 self.mode = STRAIGHT

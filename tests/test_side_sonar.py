@@ -206,6 +206,20 @@ class CornerTest(unittest.TestCase):
         self.assertLessEqual(c.last_curvature, -CFG.tuning.handover_curvature + 1e-9)
         self.assertEqual(c.last_duty, CFG.tuning.corner_duty_by_corner[4])   # no braking in the S
 
+    def test_right_corner_before_long_straight_exits_normally(self):
+        # C5 (right) is followed by C6 (left) only after a long straight: not an S bend.
+        c, drv = self.straight(start_corner=4)
+        drv.run(2, 0.8, 0.12)
+        drv.run(14, 0.25, 0.10)
+        drv.run(4, 0.20, 0.8)
+        self.assertEqual(c.corner_number, 5)
+        drv.run(12, 0.12, 0.6)                          # inside C5: left is the outer side
+        self.assertEqual((c.mode, c.corner_number), (CORNER, 5))
+        drv.run(4, 0.15, 0.20)                          # right (inner) wall back = straight ahead
+        self.assertEqual(c.mode, STRAIGHT)
+        self.assertEqual(c.corners_done, 2)               # C4 and C5 since the start
+        self.assertEqual(drv.last.next_corner, 6)
+
     def test_corner_duty_per_corner(self):
         c, drv = self.straight(start_corner=4)
         drv.run(10, 0.8, 0.12)
