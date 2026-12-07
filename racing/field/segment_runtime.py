@@ -490,6 +490,8 @@ class EntryRacelineShadow:
         self.field_entry_open=False
         self.field_corner_ready=False
         self.advisory_only=False
+        self.hybrid_entry_stabilize=False
+        self.entry_recheck_since=None
         self.guard=ProposalSafety(replace(sp),p.vehicle.max_steering_rad,straight_cap,pace)
         self.seed=seed
         self.filter=None
@@ -546,12 +548,18 @@ class EntryRacelineShadow:
                     self.field_entry_open=True
                     self.narrow.inner.open_confirmed=True
                     self.narrow.sp.side_contact_m=max(.05,self.baseline.sp.side_contact_m)
-                    self.narrow.inner._right_reference=self.narrow.inner.c.right_ref_m
+                    if not self.hybrid_entry_stabilize:
+                        self.narrow.inner._right_reference=self.narrow.inner.c.right_ref_m
+                    else:
+                        # The entrance right-wall distance is not the full
+                        # width track reference until the pair returns.
+                        self.narrow.inner._pd_mode=None
                 if self.field_pace is not None and state.anchor_candidate and not self.field_corner_ready:
                     # Keep the independent supervisor and its real sensor
                     # history. Replace only the straight-only inner policy.
                     calibration=replace(AngledCalibration(),early_turn_enabled=True,
-                                        early_turn_v2_enabled=True)
+                                        early_turn_v2_enabled=True,
+                                        first_left_only=self.hybrid_entry_stabilize)
                     previous=active.inner
                     corner=AngledController(self.p,calibration=calibration)
                     corner._last_now=previous._last_now
@@ -568,10 +576,32 @@ class EntryRacelineShadow:
                 return stopped("unexpected_entry_turn_before_registration")
             if self.field_pace is not None and sensors.front.status in (RangeStatus.INVALID,RangeStatus.MISSING):
                 base=STOP_REQUEST
+            if self.hybrid_entry_stabilize and not self.field_corner_ready:
+                # Stop for one ambiguous wide pair; never continue on a
+                # fabricated wall. Only real far front and no raw contact
+                # qualify for bounded stationary re-acquisition.
+                raw=[sensors.left,sensors.right]
+                unknown=(active.debug.b_mode=='ENTRY_NARROW_UNKNOWN' and base.motor_pwm<=0
+                         and not active.debug.latched and not active.debug.stop_reason
+                         and sensors.front.fresh(now,.18) and sensors.front.distance_m>.55
+                         and all(q.fresh(now,.18) and q.distance_m>.30 for q in raw))
+                if unknown:
+                    if self.entry_recheck_since is None:self.entry_recheck_since=now
+                    self.entry_pace.observe_front(sensors.front,now)
+                    self.entry_pace.history=[(t,d) for t,d in self.entry_pace.history if now-t<=.50]+[(now,previous_duty)]
+                    self.entry_pace.last=now
+                    if now-self.entry_recheck_since<=.45:
+                        return ShadowStep(state.state,'entry_stationary_recheck',STOP_REQUEST,STOP_REQUEST)
+                    return stopped('entry_wall_recheck_expired')
+                if self.entry_recheck_since is not None:
+                    if base.motor_pwm<=0:
+                        return stopped('entry_wall_recheck_failed')
+                    self.entry_recheck_since=None
+                base=ControlCommand(min(.30,base.motor_pwm),base.steering_rad)
             base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate,
                                          narrow=is_narrow,allow_timeout=self.field_pace is not None and not self.field_corner_ready,
-                                         allow_boost=not self.field_corner_ready or (
-                                             active.debug.b_mode=='ANGLED_PAIR' and not active.debug.turn_dir
+                                         allow_boost=(not self.field_corner_ready and not self.hybrid_entry_stabilize) or (
+                                             self.field_corner_ready and active.debug.b_mode=='ANGLED_PAIR' and not active.debug.turn_dir
                                              and not active.debug.near_wall and not active.inner._lead_active))
             if self.entry_pace.stop_reason:
                 reason=self.entry_pace.stop_reason
