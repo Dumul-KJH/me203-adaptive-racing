@@ -19,7 +19,32 @@ HEADER = ("elapsed_s", "steer", "duty")
 STOP = (0.0, 0.0)
 
 
-def keyboard(host, repo, output, boost_duty):
+class CornerKey:
+    """Calibrated, one-shot low-duty left turn; Up is the dead-man key."""
+
+    def __init__(self, duration):
+        self.duration = duration
+        self.deadline = None
+        self.wait_for_release = False
+
+    def start(self, now, forward):
+        if self.duration and forward and self.deadline is None and not self.wait_for_release:
+            self.deadline = now + self.duration
+
+    def command(self, now, forward, steer, boost):
+        if not forward:
+            self.deadline = None
+            self.wait_for_release = False
+            return 0, steer, 0
+        if self.deadline is not None:
+            if now < self.deadline:
+                return 1, -1, 0
+            self.deadline = None
+            self.wait_for_release = True
+        return (0, 0, 0) if self.wait_for_release else (forward, steer, boost)
+
+
+def keyboard(host, repo, output, boost_duty, left90_seconds=None):
     import tkinter as tk
 
     command = (f"cd {shlex.quote(repo)} && python3 -m racing.fusion.teach_repeat "
@@ -29,12 +54,17 @@ def keyboard(host, repo, output, boost_duty):
         root = tk.Tk()
         root.title("ME203 teach and repeat")
         keys = set()
+        corner = CornerKey(left90_seconds)
         status = tk.StringVar(value="Click here to focus. Release ↑ to stop.")
         tk.Label(root, text="↑ forward   Ctrl+↑ boost   ←/→ steer   Esc finish",
                  padx=24, pady=20).pack()
+        if left90_seconds is not None:
+            tk.Label(root, text="Hold Up + press 1: left turn; release Up to cancel or rearm").pack()
         tk.Label(root, textvariable=status, pady=12).pack()
 
         def press(event):
+            if event.keysym == "1" and "1" not in keys:
+                corner.start(time.monotonic(), "Up" in keys)
             keys.add(event.keysym)
 
         def release(event):
@@ -47,6 +77,7 @@ def keyboard(host, repo, output, boost_duty):
             forward = int("Up" in keys)
             steer = int("Right" in keys) - int("Left" in keys)
             boost = int(bool(keys.intersection(("Control_L", "Control_R"))))
+            forward, steer, boost = corner.command(time.monotonic(), forward, steer, boost)
             try:
                 ssh.stdin.write(f"{forward} {steer} {boost}\n")
                 ssh.stdin.flush()
@@ -171,6 +202,8 @@ def main():
     keys.add_argument("--repo", default="me203-teach-repeat", help="Pi path relative to SSH home")
     keys.add_argument("--output", default="racing/fusion/logs/manual-three-laps.csv")
     keys.add_argument("--boost-duty", type=float, default=DEFAULT_BOOST_DUTY)
+    keys.add_argument("--left90-seconds", type=float,
+                      help="enable key 1 with the measured 30%% PWM left-turn time")
     for mode in ("record", "replay"):
         sub = modes.add_parser(mode)
         sub.add_argument("path", type=Path)
@@ -181,7 +214,9 @@ def main():
     if not LOW_DUTY <= args.boost_duty <= 100:
         parser.error("--boost-duty must be between 30 and 100 percent")
     if args.mode == "keyboard":
-        keyboard(args.host, args.repo, args.output, args.boost_duty)
+        if args.left90_seconds is not None and not 0.1 <= args.left90_seconds <= 5.0:
+            parser.error("--left90-seconds must be between 0.1 and 5")
+        keyboard(args.host, args.repo, args.output, args.boost_duty, args.left90_seconds)
         return
 
     if args.mode == "replay":
