@@ -355,6 +355,20 @@ class V23Tests(unittest.TestCase):
         self.assertGreater(pace.front_recheck_confirm_m(100),pace.budget(100)[1])
         with self.assertRaises(ValueError):replace(pace,coast100_user_m=.0025)
 
+    def test_profile_approach_horizon_and_unchanged_braking_budget(self):
+        for profile,straight,corner,expected in (
+                ('V2-DEBUG',None,None,.18),('V2-FIRST',None,None,.18),
+                ('V2-FAST',None,None,.18),('V2-MAX',None,None,.30),
+                ('V2-FAST',90,None,.30),('V2-FAST',None,70,.30)):
+            with self.subTest(profile=profile,straight=straight,corner=corner):
+                a=S(profile=profile,entry=None,straight=straight,corner=corner,
+                    measurements=MEAS,drive=False,pc_fake=True,accept_estimated=True,evidence=None)
+                _,_,_,_,pace,_,_=resolve(a)
+                self.assertEqual(pace.approach_horizon_s,expected)
+                for duty in (30,70,80,100):
+                    self.assertEqual(pace.budget(duty),replace(pace,approach_horizon_s=.30).budget(duty))
+                    self.assertEqual(pace.front_recheck_confirm_m(duty),.40)
+
     def test_max_approach_only_caps_and_uses_real_distinct_echoes(self):
         p=V23PacePlan(straight_pct=100,corner_pct=80)
         def cap(index,data=z(1),wheel=0.,**kw):

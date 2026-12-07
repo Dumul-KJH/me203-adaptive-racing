@@ -50,7 +50,7 @@ def resolve(args):
     data=corrected_copy(raw,confirmed_coast3p7=True)
     p,hw,sp,smap=resolve_m1(data,AngledTuning())
     row=next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)
-    pace=V23PacePlan(straight_pct=straight,corner_pct=corner,speed30_mps=row['speed_mps'],cycle_s=data['ultrasonic']['cycle_period_s'],read_p95_s=data['ultrasonic']['read_ms_p95']/1000.,early_turn_enabled=1,age_prediction=1)
+    pace=V23PacePlan(straight_pct=straight,corner_pct=corner,speed30_mps=row['speed_mps'],cycle_s=data['ultrasonic']['cycle_period_s'],read_p95_s=data['ultrasonic']['read_ms_p95']/1000.,early_turn_enabled=1,age_prediction=1,approach_horizon_s=.30 if args.profile=='V2-MAX' or straight>80 or corner>60 else .18)
     # The largest reserve must fit inside the measured reliable range.
     if pace.budget(straight)[1]+.15>=data['ultrasonic']['max_range_m']:raise ValueError('profile braking reserve exceeds usable sonar range')
     if straight>30 and args.drive and not args.accept_estimated:raise ValueError('high caps require --accept-estimated (speed/coast estimates unverified)')

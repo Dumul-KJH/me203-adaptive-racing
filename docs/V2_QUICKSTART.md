@@ -212,7 +212,10 @@ based on a PWM command alone.
 The stopped front recheck's arbitrary 0.52 m terminal threshold becomes
 max(0.40 m, current raw braking budget + 0.02 m) for V2.3 only; recovery still
 requires the existing genuine >0.55 m echoes, elapsed wait, and raw gates.
-The front approach horizon is 0.30 s. MAX caps the internal C3 approach hint
+V2.3.2 restores the front approach horizon to 0.18 s for DEBUG/FIRST/FAST,
+while MAX (or effective caps above 80% straight or 60% corner) retains 0.30 s.
+Only this preview setting changes; braking budgets, recheck and contact gates
+remain unchanged. MAX caps the internal C3 approach hint
 at 70% (not a guaranteed physical corner ID), and only allows >80% on
 clear centred paired fresh echoes with low steering and no opening/closing
 cue. The cap never increases PWM or bypasses safety. Side contact, watchdog,
