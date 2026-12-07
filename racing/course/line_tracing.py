@@ -94,12 +94,12 @@ CURVE_EXIT_RELEASE_RATIO = 0.8   # Leave the bend alone until the wheel request 
 STRAIGHT_WHEEL_DEADBAND_DEG = 1.25  # Initial wheel-angle tolerance for a centred straight.
 STRAIGHT_WHEEL_GAIN = 0.65         # Blend toward this gain when the tape is straight and centred.
 STRAIGHT_HEADING_MAX_DEG = 10.0    # Disable straight-line damping once heading error enters a bend.
-CURVE_OUTSIDE_OFFSET_MM = 9.0      # Ride slightly outside tape centre in moderate bends for a wider arc.
+CURVE_OUTSIDE_OFFSET_MM = 11.0     # Ride slightly outside tape centre in moderate bends for a wider arc.
 CURVE_WIDEN_MIN_WHEEL_DEG = 5.0    # Leave straight-line tracking unchanged below this wheel angle.
 CURVE_WIDEN_FULL_WHEEL_DEG = 10.0
 CURVE_WIDEN_CURVATURE_START = 2.0  # Fade out widening on tight apexes so recovery risk does not rise.
 CURVE_WIDEN_CURVATURE_MAX = 3.5
-CURVE_WIDEN_MAX_TRIM = 0.45        # Keep at least 55% of the turn angle so widening never straightens out a bend.
+CURVE_WIDEN_MAX_TRIM = 0.48        # Keep at least 52% of the turn angle so widening never straightens out a bend.
 # Measured rear-axle circle radii at steer -0.8 / +0.8 (see fusion/params.py).
 LEFT_TEST_RADIUS_M, RIGHT_TEST_RADIUS_M = 1.095 / 2, 0.930 / 2
 
@@ -140,8 +140,9 @@ ALIGN_RED_FRAC = 0.004           # Early red threshold during alignment return t
 ALIGN_MAX_TRIES = 4
 ALIGN_REVERSE_PWM = 28
 ALIGN_FORWARD_PWM = 27
-ALIGN_LATERAL_FULL_DEG = 4.0     # Allow full lateral centering once heading is within 4 deg.
-ALIGN_LATERAL_ZERO_DEG = 7.0     # Suppress opposing lateral offset above 7 deg so heading straightens first.
+ALIGN_LATERAL_FULL_DEG = 1.0     # Allow full gentle lateral centering only once heading is within 1 deg.
+ALIGN_LATERAL_ZERO_DEG = 3.0     # Prioritize heading alignment whenever |heading| >= 3 deg.
+ALIGN_LATERAL_STEER_MAX = 0.20   # Cap lateral steer so chasing the tape never twists a straight car back off heading.
 ALIGN_MIN_EDGE_SPAN = 0.35       # Require this span to estimate the tape at the body centre.
 ALIGN_MIN_SHORT_EDGE_SPAN = 0.20 # Recognize short lower edges without estimating body-centre offset.
 ALIGN_MAX_EDGE_RESIDUAL_PX = 2.0 # Initial image threshold at processing resolution
@@ -642,9 +643,10 @@ class TapeAlignment:
 
     @classmethod
     def correction_steer(cls, edge):
-        # Prioritize heading alignment: prevent lateral offset from cancelling heading correction when |heading| > 5 deg.
+        # Prioritize heading alignment whenever the left tape edge is visible; keep lateral pull gentle so
+        # forward passes do not twist an already-straight car back to the right while chasing the tape centre.
         heading = 3.0 * edge.heading_rad
-        lateral = 0.18 * edge.center_offset_cm
+        lateral = float(np.clip(0.08 * edge.center_offset_cm, -ALIGN_LATERAL_STEER_MAX, ALIGN_LATERAL_STEER_MAX))
         if heading * lateral < 0:
             lateral *= cls._opposing_lateral_weight(edge.heading_rad)
         return float(np.clip(heading + lateral, -ALIGN_FORWARD_STEER_LIMIT, ALIGN_FORWARD_STEER_LIMIT))
@@ -828,8 +830,8 @@ class CurveSteering:
             return wheel_angle
         wheel_weight = min(1.0, (wheel_deg - CURVE_WIDEN_MIN_WHEEL_DEG)
                            / max(1e-6, CURVE_WIDEN_FULL_WHEEL_DEG - CURVE_WIDEN_MIN_WHEEL_DEG))
-        curv = abs(path.curvature_inv_m)
-        curv_weight = max(0.0, min(1.0, (CURVE_WIDEN_CURVATURE_MAX - curv)
+        same_dir_curv = max(0.0, path.curvature_inv_m * direction)
+        curv_weight = max(0.0, min(1.0, (CURVE_WIDEN_CURVATURE_MAX - same_dir_curv)
                                    / max(1e-6, CURVE_WIDEN_CURVATURE_MAX - CURVE_WIDEN_CURVATURE_START)))
         weight = wheel_weight * curv_weight
         if weight <= 0.0:

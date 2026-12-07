@@ -355,11 +355,11 @@ class DownwardLineTracingTest(unittest.TestCase):
             lateral_only = line_tracing.AlignmentEdge(0.0, (60, 0), (60, 119), 1.5 * sign)
             self.assertGreater(sign * line_tracing.TapeAlignment.correction_steer(lateral_only), 0.0)
             self.assertLess(sign * line_tracing.TapeAlignment.reverse_correction_steer(lateral_only), 0.0)
-        # Once heading is already within +/-5 deg (e.g. -4.3 deg, +3.4 cm from run 20261206_233247),
-        # forward correction pulls right toward centre while reverse steer stays gentle so heading is not ruined.
+        # At -4.3 deg and +3.4 cm (e.g. run 20261207_195042 attempts 3-4), heading alignment takes priority
+        # over chasing the tape laterally so forward correction stays straightening instead of twisting right.
         nearly_straight_left = line_tracing.AlignmentEdge(math.radians(-4.3), (60, 0), (68, 119), 3.4)
-        self.assertGreater(line_tracing.TapeAlignment.correction_steer(nearly_straight_left), 0.20)
-        self.assertLessEqual(abs(line_tracing.TapeAlignment.reverse_correction_steer(nearly_straight_left)), 0.15)
+        self.assertLess(line_tracing.TapeAlignment.correction_steer(nearly_straight_left), -0.15)
+        self.assertLessEqual(abs(line_tracing.TapeAlignment.reverse_correction_steer(nearly_straight_left)), 0.35)
 
     def test_center_forward_stops_at_red_without_aborting_when_tape_ends(self):
         alignment = line_tracing.TapeAlignment()
@@ -669,13 +669,18 @@ class DownwardLineTracingTest(unittest.TestCase):
             widened = controller.widen_corner(moderate, wheel, False)
             self.assertGreater(widened * sign, 0)
             self.assertLess(abs(widened), abs(wheel))
+            # Unwinding curvature (opposite to turn direction, e.g. corner exit) still widens smoothly.
+            unwinding = line_tracing.VisibleTapePath(-0.003 * sign, 0.046, 0.014 * sign, -3.6 * sign, 0.0, np.empty(0))
+            unwound = controller.widen_corner(unwinding, wheel, False)
+            self.assertGreater(unwound * sign, 0)
+            self.assertLess(abs(unwound), abs(wheel))
             # Tight apex, clipped frame, short preview, or already outside the bend must not be widened.
             tight = line_tracing.VisibleTapePath(-0.003 * sign, 0.046, 0.014 * sign, 4.0 * sign, 0.0, np.empty(0))
             self.assertEqual(controller.widen_corner(tight, wheel, False), wheel)
             self.assertEqual(controller.widen_corner(moderate, wheel, True), wheel)
             short = line_tracing.VisibleTapePath(-0.003 * sign, 0.028, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
             self.assertEqual(controller.widen_corner(short, wheel, False), wheel)
-            already_out = line_tracing.VisibleTapePath(0.010 * sign, 0.046, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
+            already_out = line_tracing.VisibleTapePath(0.012 * sign, 0.046, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
             self.assertEqual(controller.widen_corner(already_out, wheel, False), wheel)
 
     def test_recovery_resumes_forward_on_stable_clipped_tape_after_settle(self):
