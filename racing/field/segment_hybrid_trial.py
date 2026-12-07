@@ -65,9 +65,9 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
     car=RecordingCarProxy(hw.car,rec,servo_duty_fn(hw.fake)) if hw.car is not None else None
     sonar=RecordingSonar(hw.sonar,rec)
     # Avoid full-lock substitution for mapped raceline wheel angle.
-    adapter=CommandAdapter(smap,hwparams,rec,mode!="raceline")
+    adapter=CommandAdapter(smap,hwparams,rec,mode not in ("raceline","segment"))
     base=FieldController(p,sp,pace,mode=="entry")
-    hybrid=HybridControl(base,shadow,pace,p.vehicle.max_steering_rad) if mode=="raceline" else None
+    hybrid=HybridControl(base,shadow,pace,p.vehicle.max_steering_rad,segment_only=mode=="segment") if mode in ("raceline","segment") else None
     now=hw.clock(); samples={n:RangeSample(now,RangeStatus.MISSING) for n in NAMES}
     previous_duty=previous_wheel=0.; last_tick=None; step=0; begin=now
     end="time_limit"; transitions=[]; last_state=None; shadow_failed=False
@@ -131,7 +131,9 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
                               hybrid_base_duty=hybrid.last_base_duty,
                               hybrid_map_cap=hybrid.last_map_cap,
                               hybrid_map_ms=hybrid.last_map_ms,
-                              hybrid_sonar_ms=hybrid.last_sonar_ms)
+                              hybrid_sonar_ms=hybrid.last_sonar_ms,
+                              segment_c6=getattr(hybrid.normal.inner,"_segment_c6",False),
+                              segment_c6_relaxed=getattr(hybrid.normal.inner,"_segment_c6_relaxed",False))
             if proposal is not None:
                 detail.update(shadow_state=proposal.state,shadow_reason=proposal.reason,
                               shadow_pwm=proposal.proposal.motor_pwm,shadow_steering=proposal.proposal.steering_rad,
@@ -169,7 +171,7 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
 
 def main(argv=None):
     ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mode",choices=("entry","baseline","raceline"),default="entry")
+    ap.add_argument("--mode",choices=("entry","baseline","raceline","segment"),default="entry")
     ap.add_argument("--drive",action="store_true")
     ap.add_argument("--pc-fake",action="store_true")
     ap.add_argument("--shadow",action="store_true",help="log new estimator without applying its commands")
@@ -185,7 +187,7 @@ def main(argv=None):
         ap.error("invalid time or duty profile")
     if args.mode=="entry" and (args.straight!=30 or args.corner!=25):
         ap.error("entry-only trials require 30/25")
-    if args.entry_cap>args.straight or (args.mode!="raceline" and args.entry_cap!=30):
+    if args.entry_cap>args.straight or (args.mode not in ("raceline","segment") and args.entry_cap!=30):
         ap.error("entry cap must fit raceline profile")
     if args.mode=="raceline" and args.straight>30 and not args.accept_estimated:
         ap.error("experimental high-speed raceline requires --accept-estimated")
@@ -201,7 +203,12 @@ def main(argv=None):
         early_turn_enabled=1,early_turn_v2_enabled=0,exit_flow_enabled=0,adaptive_exit_enabled=0)
     hwparams=replace(hwparams,max_duty=args.straight)
     shadow=None
-    if args.shadow or args.mode=="raceline":
+    if args.mode=="segment":
+        from racing.field.segment_runtime import EntryRacelineShadow
+        shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=args.entry_cap,
+                                  straight_cap=args.straight,corner_cap=args.corner,field_pace=pace)
+        print("Segment sonar mode: no map or particle filter",flush=True)
+    elif args.shadow or args.mode=="raceline":
         from racing.field.segment_runtime import EntryRacelineShadow
         from racing.simulation.segment_closed_loop import LocalMap, Reference
         from racing.simulation.measured_track import Dimensions
