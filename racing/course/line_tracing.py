@@ -66,7 +66,7 @@ FOLLOW_OPPOSING_HEADING_RATIO = 0.35
 # ---- Speed (motor PWM duty %) ----
 SPEED_STRAIGHT = 28              # [CALIB] reduced from 34% to lower stopping coast
 SPEED_CURVE = 25                 # [CALIB] reduced from 30% to slow corners and coasting
-SPEED_GO = 40                    # speed when leaving on green
+SPEED_GO = 100                   # full motor PWM duty (hardware max 100%) when leaving on green
 
 # ---- White tape detection ----
 PROC_W, PROC_H = 160, 120
@@ -100,6 +100,9 @@ CURVE_WIDEN_FULL_WHEEL_DEG = 10.0
 CURVE_WIDEN_CURVATURE_START = 2.0  # Fade out widening on tight apexes so recovery risk does not rise.
 CURVE_WIDEN_CURVATURE_MAX = 3.5
 CURVE_WIDEN_MAX_TRIM = 0.48        # Keep at least 52% of the turn angle so widening never straightens out a bend.
+CURVE_POST_RECOVERY_OUTSIDE_OFFSET_MM = 15.0  # Widen corners a bit more after the first reverse recovery.
+CURVE_POST_RECOVERY_MAX_TRIM = 0.60           # Keep at least 40% of the turn angle after recovery.
+CURVE_POST_RECOVERY_PREVIEW_RATIO = 0.50      # Stay widened closer to curve exit after recovery (vs 0.70 before).
 # Measured rear-axle circle radii at steer -0.8 / +0.8 (see fusion/params.py).
 LEFT_TEST_RADIUS_M, RIGHT_TEST_RADIUS_M = 1.095 / 2, 0.930 / 2
 
@@ -109,7 +112,7 @@ LIGHT_MIN_FRAC = 0.03            # red/green covering >= 3% of the image counts 
 LIGHT_CONFIRM = 2                # consecutive frames needed before changing state
 STOP_ROW = 0.0                   # [CALIB] stop when the bottom of the red area reaches this fraction of image height
                                  #         0.0 = stop as soon as seen. Use red_bot read with --dry at the stop line
-GO_DRIVE_S = 1.0                 # drive straight this long after green (placeholder until racing is linked)
+GO_DRIVE_S = 0.5                 # drive straight at max speed this long after green
 
 # ---- Downward camera geometry ----
 CAMERA_HEIGHT_MM = 59.0          # Floor to lens centre, measured vertically
@@ -817,16 +820,19 @@ class CurveSteering:
         softened = STRAIGHT_WHEEL_GAIN * remove_deadband(wheel_angle, math.radians(STRAIGHT_WHEEL_DEADBAND_DEG))
         return wheel_angle + weight * (softened - wheel_angle)
 
-    def widen_corner(self, path, wheel_angle, clipped):
+    def widen_corner(self, path, wheel_angle, clipped, after_recovery=False):
         """Take a slightly wider arc toward the outside of moderate bends with open preview."""
-        preview_mm = LENS_AHEAD_OF_BODY_MM + 0.7 * CAMERA_HALF_GROUND_DEPTH_MM
+        preview_ratio = CURVE_POST_RECOVERY_PREVIEW_RATIO if after_recovery else 0.7
+        outside_offset_mm = CURVE_POST_RECOVERY_OUTSIDE_OFFSET_MM if after_recovery else CURVE_OUTSIDE_OFFSET_MM
+        max_trim = CURVE_POST_RECOVERY_MAX_TRIM if after_recovery else CURVE_WIDEN_MAX_TRIM
+        preview_mm = LENS_AHEAD_OF_BODY_MM + preview_ratio * CAMERA_HALF_GROUND_DEPTH_MM
         wheel_deg = abs(math.degrees(wheel_angle))
         if (clipped or path.curvature_inv_m is None or path.preview_forward_m * 1000 < preview_mm
                 or wheel_deg <= CURVE_WIDEN_MIN_WHEEL_DEG):
             return wheel_angle
         direction = math.copysign(1.0, wheel_angle)
         outside_pos_mm = direction * path.front_offset_m * 1000
-        if outside_pos_mm >= CURVE_OUTSIDE_OFFSET_MM:
+        if outside_pos_mm >= outside_offset_mm:
             return wheel_angle
         wheel_weight = min(1.0, (wheel_deg - CURVE_WIDEN_MIN_WHEEL_DEG)
                            / max(1e-6, CURVE_WIDEN_FULL_WHEEL_DEG - CURVE_WIDEN_MIN_WHEEL_DEG))
@@ -837,11 +843,11 @@ class CurveSteering:
         if weight <= 0.0:
             return wheel_angle
         f = path.preview_forward_m
-        shifted_y = path.preview_right_m - direction * (weight * CURVE_OUTSIDE_OFFSET_MM / 1000)
+        shifted_y = path.preview_right_m - direction * (weight * outside_offset_mm / 1000)
         widened = math.atan2(2 * self.wheelbase_m * shifted_y, f * (2 * self.front_from_rear_m + f) + shifted_y * shifted_y)
         if abs(widened) >= abs(wheel_angle) and widened * wheel_angle > 0:
             return wheel_angle
-        min_keep = (1.0 - CURVE_WIDEN_MAX_TRIM) * abs(wheel_angle)
+        min_keep = (1.0 - max_trim) * abs(wheel_angle)
         kept = max(min_keep, widened * direction)
         return math.copysign(kept, wheel_angle)
 
@@ -1288,7 +1294,9 @@ def main():
                     if not steering_limited:
                         exit_wheel = requested_wheel * (1 - trim)
                         straight_wheel = curve_steering.soften_straight(path, requested_wheel, bool(line["edge"]))
-                        widen_wheel = curve_steering.widen_corner(path, requested_wheel, bool(line["edge"]))
+                        after_recovery = recovery is not None and recovery.attempts > 0
+                        widen_wheel = curve_steering.widen_corner(
+                            path, requested_wheel, bool(line["edge"]), after_recovery=after_recovery)
                         # Use the strongest single easing so straight, exit, and wider-corner trims do not compound.
                         wheel_target = min((exit_wheel, straight_wheel, widen_wheel), key=abs)
                         if wheel_target is straight_wheel:

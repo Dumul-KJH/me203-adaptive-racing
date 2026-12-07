@@ -682,6 +682,30 @@ class DownwardLineTracingTest(unittest.TestCase):
             self.assertEqual(controller.widen_corner(short, wheel, False), wheel)
             already_out = line_tracing.VisibleTapePath(0.012 * sign, 0.046, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
             self.assertEqual(controller.widen_corner(already_out, wheel, False), wheel)
+            # After the first reverse recovery, corners widen further while keeping tight-apex and outside guards.
+            post_rec = controller.widen_corner(moderate, wheel, False, after_recovery=True)
+            self.assertGreater(post_rec * sign, 0)
+            self.assertLess(abs(post_rec), abs(widened))
+            medium_preview = line_tracing.VisibleTapePath(-0.003 * sign, 0.036, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
+            med_wheel = controller.wheel_angle(medium_preview)
+            self.assertEqual(controller.widen_corner(medium_preview, med_wheel, False), med_wheel)
+            self.assertLess(abs(controller.widen_corner(medium_preview, med_wheel, False, after_recovery=True)),
+                            abs(med_wheel))
+            self.assertEqual(controller.widen_corner(tight, wheel, False, after_recovery=True), wheel)
+            self.assertEqual(controller.widen_corner(short, wheel, False, after_recovery=True), wheel)
+            far_out = line_tracing.VisibleTapePath(0.016 * sign, 0.046, 0.014 * sign, 1.0 * sign, 0.0, np.empty(0))
+            self.assertEqual(controller.widen_corner(far_out, wheel, False, after_recovery=True), wheel)
+
+    def test_go_phase_runs_at_max_pwm_for_half_second(self):
+        self.assertEqual(line_tracing.SPEED_GO, 100)
+        self.assertEqual(line_tracing.GO_DRIVE_S, 0.5)
+        green_only = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
+        green_only[:40, 20:100] = (0, 255, 0)
+        rows = self.run_tracing([green_only] * 30)
+        go_rows = [r for r in rows if r["state"] == "GO"]
+        self.assertTrue(go_rows)
+        self.assertTrue(all(float(r["speed"]) == 100.0 and float(r["steer"]) == 0.0 for r in go_rows))
+        self.assertAlmostEqual(float(go_rows[-1]["t"]) - float(go_rows[0]["t"]), 0.5, delta=0.05)
 
     def test_recovery_resumes_forward_on_stable_clipped_tape_after_settle(self):
         full = self.tape(50)
