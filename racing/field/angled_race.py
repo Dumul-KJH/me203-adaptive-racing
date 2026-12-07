@@ -76,6 +76,7 @@ class AngledCalibration:
     # Hybrid only: known first corner is left; preserve near-wall avoidance.
     first_left_only: bool = False
     segment_s_exit: bool = False
+    segment_fast_approach: bool = False
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -152,6 +153,13 @@ class AngledController:
         self._segment_c6_clear_count = 0
         self._segment_c6_clear_stamp = None
         self._segment_c6_relaxed = False
+        self._segment_pair_at=-math.inf
+        self._segment_pair_stamps=None
+        self._segment_pair_count=0
+        self._segment_preview_dir=0
+        self._segment_preview_until=-math.inf
+        self._segment_preview_stamp=-math.inf
+        self._segment_recent_duty=0.
         self._reset_turn()
         self._pd_mode = None
         self._pd_stamps = None
@@ -431,6 +439,61 @@ class AngledController:
         self._lead_until=-math.inf
         return self._opening_lead(sensors,now,l,r)
 
+    def _segment_opening_preview(self,sensors,now,l,r,front):
+        """Bounded steering preparation at the first opening, not a turn latch."""
+        c=self.c
+        if not c.segment_fast_approach or self._turn_dir:
+            self._segment_preview_dir=0
+            self._segment_pair_count=0
+            self._segment_pair_at=-math.inf
+            self._segment_pair_stamps=None
+            return 0,0.
+        a,b=sensors.left,sensors.right
+        paired=(l is not None and r is not None and
+                abs(l-c.left_ref_m)<=.035 and abs(r-c.right_ref_m)<=.035
+                and abs(a.captured_at_s-b.captured_at_s)<=.10)
+        if paired:
+            stamps=(a.captured_at_s,b.captured_at_s)
+            if self._segment_pair_stamps is None or all(x>y for x,y in zip(stamps,self._segment_pair_stamps)):
+                self._segment_pair_count+=1
+                self._segment_pair_stamps=stamps
+                if self._segment_pair_count>=2:self._segment_pair_at=now
+            self._segment_preview_dir=0
+            return 0,0.
+        self._segment_pair_count=0
+        f=sensors.front
+        if not (front is not None and front>.65 and
+                (f.fresh(now,.18) or (f.status==RangeStatus.TIMEOUT
+                 and self._last_front_ok is not None and self._last_front_ok.fresh(now,.18)))):
+            return 0,0.
+        for direction,inside,outside,outer,ir,orr in (
+                (1,'left','right',r,c.left_ref_m,c.right_ref_m),
+                (-1,'right','left',l,c.right_ref_m,c.left_ref_m)):
+            if direction<0 and c.first_left_only and not self._first_left_complete:continue
+            raw=getattr(sensors,inside)
+            out=getattr(sensors,outside)
+            old=self._lead_previous[inside]
+            wide=(raw.fresh(now,.12) and .45<raw.distance_m<=c.range_m)
+            missing=(raw.status==RangeStatus.TIMEOUT and 0<=now-raw.captured_at_s<=.12)
+            if not ((wide or missing) and outer is not None and .11<=outer<=.20
+                    and out.fresh(now,.12) and abs(raw.captured_at_s-out.captured_at_s)<=.10):
+                continue
+            if (self._segment_preview_dir==direction and now<=self._segment_preview_until):
+                return direction,.82
+            if not (self._segment_recent_duty>=60. and 0<=now-self._segment_pair_at<=.25
+                    and old is not None and old.status==RangeStatus.OK
+                    and abs(old.distance_m-ir)<=.035
+                    and .04<=raw.captured_at_s-old.captured_at_s<=.15
+                    and raw.captured_at_s>self._segment_preview_stamp):
+                continue
+            if missing and outer>orr-.009:
+                continue
+            self._segment_preview_dir=direction
+            self._segment_preview_stamp=raw.captured_at_s
+            self._segment_preview_until=now+.11
+            return direction,.82 if wide else .65
+        return 0,0.
+
     def step(self, sensors, track, now_s):
         c, t = self.c, self.t
         limit = self.p.vehicle.max_steering_rad
@@ -554,6 +617,11 @@ class AngledController:
                 now_s-self._last_near_front_at <= c.max_age_s):
             self._front_left_assist = True
         lead,lead_fraction=self._early_turn(sensors,now_s,l,r,front)
+        pre,pre_fraction=self._segment_opening_preview(sensors,now_s,l,r,front)
+        if pre and (not lead or lead==pre):
+            lead,lead_fraction=pre,max(lead_fraction,pre_fraction)
+            self._lead_active=pre
+            self._lead_source='segment_first_opening'
         turn = 0
         if self._front_left_assist:
             turn = 1
@@ -717,6 +785,9 @@ class AngledController:
                         self._turn_fraction*(1.-c.general_arc_relax_fraction*blend))
                 if gap is not None and gap <= c.corner_full_lock_gap_m:
                     corner_fraction = 1.
+                if (c.segment_fast_approach and not self._segment_c6 and
+                        outer is not None and outer<.14):
+                    corner_fraction=max(corner_fraction,.92+.08*clamp((.14-outer)/.04,0.,1.))
                 goal = turn*corner_fraction*limit
                 # C6 follows a confirmed sustained right turn (C5).
                 # A returning left echo arrives too late to prevent the
