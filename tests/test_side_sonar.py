@@ -229,6 +229,18 @@ class CornerTest(unittest.TestCase):
         drv.run(10, "timeout", right)
         self.assertEqual(c.mode, CORNER)                # TIMEOUT corner accepted at once
 
+    def test_single_near_far_reading_does_not_enter(self):
+        # Field 2026-12-08: one 0.365 m reading on a straight entered C2 early.
+        c, drv = self.straight()
+        right = straight_ranges(-0.03)[1]
+        drv.feed(0.365, right)
+        drv.feed(0.365, right)
+        left = straight_ranges(-0.03)[0]
+        drv.run(4, left, right)
+        self.assertEqual(c.mode, STRAIGHT)
+        drv.feed(0.75, right)                           # a real opening: one far echo
+        self.assertEqual(c.mode, CORNER)
+
     def test_unexpected_side_needs_more_evidence(self):
         c, drv = self.straight()                        # next corner C1 is a left
         left = straight_ranges(-0.03)[0]

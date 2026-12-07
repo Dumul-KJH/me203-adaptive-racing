@@ -398,7 +398,7 @@ class SideSonarController:
                 # One reading is enough only for a real far echo on the expected side;
                 # a lone TIMEOUT can be a dropped echo, so it needs the full count.
                 quick = (d == expected and latest is not None and latest.status == RangeStatus.OK
-                         and latest.captured_at_s >= since and self._is_open(latest))
+                         and latest.captured_at_s >= since and latest.distance_m > t.open_quick_m)
                 streak = tracker.streak(self._is_open, since)
                 if quick:
                     need = t.open_samples_expected

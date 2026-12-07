@@ -105,6 +105,10 @@ class Tuning:
     open_m: float = 0.36                  # inner reading beyond this (or TIMEOUT) = wall opened
     open_samples: int = 2                 # distinct consecutive "open" readings needed
     open_samples_expected: int = 1        # ... for a far OK echo on the expected side
+    # The one-sample entry needs an echo beyond this. Field 2026-12-08 (60 % lap): a lone
+    # 0.365 m reading on the C2 straight (wall at ~0.21 m) entered C2 ~0.34 m early; real
+    # openings started at 0.69 m (C1) and 0.75 m (C2). Nearer far readings need open_samples.
+    open_quick_m: float = 0.50
     # ... when the streak contains a TIMEOUT. Real openings start with a far OK echo (E5,
     # 5/5 corners); 4 x 20 ms rejects pairs of dropped echoes at high speed.
     open_samples_timeout: int = 4
