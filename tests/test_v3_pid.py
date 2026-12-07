@@ -1,7 +1,9 @@
 import unittest,math
+from types import SimpleNamespace
+from pathlib import Path
 from dataclasses import replace
-from racing.field.v3_pid_control import PIDTune,Feedback,CoursePID,FRONT_TERMINAL_CAP_M,STRAIGHT_FRONT_TERMINAL_CAP_M,race_front_terminal_m
-from racing.field.v2_trial import run
+from racing.field.v3_pid_control import PIDTune,Feedback,CoursePID,V3EntryPace,FRONT_TERMINAL_CAP_M,STRAIGHT_FRONT_TERMINAL_CAP_M,race_front_terminal_m
+from racing.field.v2_trial import run,resolve
 from racing.field.supervisor import SupervisorStop
 from racing.field.angled_pace import V23PacePlan
 from racing.interfaces import ControlCommand
@@ -143,6 +145,48 @@ class PIDTests(unittest.TestCase):
         c=CoursePID(self.p,self.sp,self.pace,50)
         for i in range(5):c.step(z(10+i*.096),10+i*.096)
         self.assertFalse(c.entry.normal_started);self.assertEqual(c.shadow.entry.state,'ENTRY_PAIR')
+    def test_opt_in_entry100_validation(self):
+        a=SimpleNamespace(profile='V2-MAX',entry=100,straight=100,corner=80,measurements=Path('tests/fixtures/v2_synthetic.json'),pc_fake=True,drive=False,accept_estimated=True,evidence=None)
+        with self.assertRaisesRegex(ValueError,'invalid duty caps'):resolve(a)
+        self.assertEqual(resolve(a,allow_entry100=True)[5],100)
+        a.straight=80
+        with self.assertRaisesRegex(ValueError,'invalid duty caps'):resolve(a,allow_entry100=True)
+        c=CoursePID(self.p,self.sp,self.pace,100)
+        self.assertTrue(c.shadow.v3_entry_boost)
+        self.assertEqual(c.shadow.entry_pace.cap,100)
+        old=CoursePID(self.p,self.sp,self.pace,50)
+        self.assertFalse(old.shadow.v3_entry_boost)
+    def test_verified_launch_ramps_and_keeps_braking(self):
+        e=V3EntryPace(self.pace);duty=0.
+        for i in range(10):
+            now=1.+.1*i
+            cmd=e.command(ControlCommand(.30,0.),z(now,l=.085,r=.092,f=.95),now,duty,False,narrow=True)
+            self.assertLessEqual(cmd.motor_pwm*100,max(30.,duty+15.00001))
+            duty=cmd.motor_pwm*100
+        self.assertAlmostEqual(duty,100.)
+        self.assertEqual(e.reason,'verified_launch')
+        e=V3EntryPace(self.pace)
+        for i in range(5):
+            now=1.+.1*i
+            cmd=e.command(ControlCommand(.30,0.),z(now,l=.035,r=.092,f=.95),now,30,False,narrow=True)
+            self.assertLessEqual(cmd.motor_pwm,.30)
+        e=V3EntryPace(self.pace)
+        self.assertEqual(e.command(ControlCommand(0.,0.),z(1),1,30,False,narrow=True).motor_pwm,0.)
+        e=V3EntryPace(self.pace)
+        self.assertEqual(e.command(ControlCommand(.3,0.),z(1,f=.10),1,100,False,narrow=True).motor_pwm,0.)
+        self.assertEqual(e.stop_reason,'entry_high_speed_clearance')
+        e=V3EntryPace(self.pace)
+        self.assertLessEqual(e.command(ControlCommand(.3,0.),z(1,f=None),1,30,False,narrow=True).motor_pwm,.30)
+    def test_entry100_integration_before_opening(self):
+        c=CoursePID(self.p,self.sp,self.pace,100);duty=wheel=0.
+        for i in range(15):
+            now=10.+i*.096
+            cmd=c.step(z(now,l=.085,r=.092,f=.95),now,duty,wheel)
+            duty=cmd.motor_pwm*100;wheel=cmd.steering_rad
+        self.assertEqual(c.shadow.entry.state,'ENTRY_PAIR')
+        self.assertFalse(c.entry.normal_started)
+        self.assertAlmostEqual(duty,100.)
+        self.assertEqual(c.debug['entry_pwm_reason'],'verified_launch')
     def test_no_turn_on_memory_alone(self):
         c=self.controller();c.corner=4;cmd=c.step(z(1,f=.85),1,40,0.)
         self.assertEqual(c.debug['observed_direction'],0);self.assertEqual(c.debug['lead'],0);self.assertAlmostEqual(cmd.steering_rad,0.,places=5)

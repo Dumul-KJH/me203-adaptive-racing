@@ -27,7 +27,7 @@ def main(argv=None):
         if not isinstance(opts,dict):raise ValueError('tune must be JSON object')
         for k in asdict(PIDTune()):
             if getattr(args,k,None) is not None:opts[k]=getattr(args,k)
-        tune=PIDTune(**opts);settings=resolve(args)
+        tune=PIDTune(**opts);settings=resolve(args,allow_entry100=True)
     except (ValueError,KeyError,TypeError,OSError) as exc:ap.error(str(exc))
     p,hwparams,sp,smap,pace,entry,raw=settings
     if not args.pc_fake:
@@ -46,7 +46,7 @@ def main(argv=None):
         hw=open_hardware(args.pc_fake,dry=True,motor=False,sensors=NAMES,camera=False,max_range_m=1.,hw=hwparams)
         if hw.fake:hw.world.front_m=.95
         result=preflight(hw,p,sp,smap,pace,entry,probe=check)
-        result['pid_probe_max_ms']=result.pop('estimator_max_ms');result['race_front_terminal_cap_m']=FRONT_TERMINAL_CAP_M;result['race_front_terminal_by_pwm_m']={str(d):race_front_terminal_m(pace,d) for d in range(30,101,10)};result['race_straight_front_terminal_cap_m']=STRAIGHT_FRONT_TERMINAL_CAP_M;result['race_straight_front_terminal_by_pwm_m']={str(d):race_front_terminal_m(pace,d,straight=True) for d in range(30,101,10)};result['race_side_avoid_m']=SIDE_AVOID_M;result['race_side_terminal_m']=SIDE_TERMINAL_M;result['race_pwm_caps']={'wall_uncertain':WALL_UNCERTAIN_CAP_PCT,'side_avoid':SIDE_AVOID_CAP_PCT,'approach':APPROACH_CAP_PCT,'fresh_timeout':'last_real_budget','unverified_front':30};result['coast_calibration_m']={'30':pace.coast30_user_m,'80_provisional':pace.coast80_user_m,'100':pace.coast100_user_m};print('PREFLIGHT:',json.dumps(result),flush=True)
+        result['entry_target_pct']=entry;result['entry_boost_mode']='verified_launch' if entry==100 else 'legacy_entry';result['pid_probe_max_ms']=result.pop('estimator_max_ms');result['race_front_terminal_cap_m']=FRONT_TERMINAL_CAP_M;result['race_front_terminal_by_pwm_m']={str(d):race_front_terminal_m(pace,d) for d in range(30,101,10)};result['race_straight_front_terminal_cap_m']=STRAIGHT_FRONT_TERMINAL_CAP_M;result['race_straight_front_terminal_by_pwm_m']={str(d):race_front_terminal_m(pace,d,straight=True) for d in range(30,101,10)};result['race_side_avoid_m']=SIDE_AVOID_M;result['race_side_terminal_m']=SIDE_TERMINAL_M;result['race_pwm_caps']={'wall_uncertain':WALL_UNCERTAIN_CAP_PCT,'side_avoid':SIDE_AVOID_CAP_PCT,'approach':APPROACH_CAP_PCT,'fresh_timeout':'last_real_budget','unverified_front':30};result['coast_calibration_m']={'30':pace.coast30_user_m,'80_provisional':pace.coast80_user_m,'100':pace.coast100_user_m};print('PREFLIGHT:',json.dumps(result),flush=True)
     finally:
         if hw is not None:hw.close()
     if args.preflight:return 0
@@ -58,7 +58,7 @@ def main(argv=None):
     try:
         hw=open_hardware(args.pc_fake,dry=not args.drive,motor=args.drive,sensors=NAMES,camera=False,max_range_m=1.,hw=hwparams)
         if hw.fake:hw.world.front_m=.95
-        rec=RunRecorder(folder,metadata=dict(tool='v3_pid_trial',profile=args.profile,dry=not args.drive,entry_cap=entry,race_front_terminal_cap_m=FRONT_TERMINAL_CAP_M,race_front_terminal_by_pwm_m={str(d):race_front_terminal_m(pace,d) for d in range(30,101,10)},race_straight_front_terminal_cap_m=STRAIGHT_FRONT_TERMINAL_CAP_M,race_straight_front_terminal_by_pwm_m={str(d):race_front_terminal_m(pace,d,straight=True) for d in range(30,101,10)},race_side_avoid_m=SIDE_AVOID_M,race_side_terminal_m=SIDE_TERMINAL_M,race_pwm_caps=dict(wall_uncertain=WALL_UNCERTAIN_CAP_PCT,side_avoid=SIDE_AVOID_CAP_PCT,approach=APPROACH_CAP_PCT,fresh_timeout='last_real_budget',unverified_front=30),pace=asdict(pace),tune=asdict(tune),measurements_sha256=digest(raw),measurements=raw,physical_completion_verified=False),clock=hw.clock,video=False)
+        rec=RunRecorder(folder,metadata=dict(tool='v3_pid_trial',profile=args.profile,dry=not args.drive,entry_cap=entry,entry_boost_mode='verified_launch' if entry==100 else 'legacy_entry',race_front_terminal_cap_m=FRONT_TERMINAL_CAP_M,race_front_terminal_by_pwm_m={str(d):race_front_terminal_m(pace,d) for d in range(30,101,10)},race_straight_front_terminal_cap_m=STRAIGHT_FRONT_TERMINAL_CAP_M,race_straight_front_terminal_by_pwm_m={str(d):race_front_terminal_m(pace,d,straight=True) for d in range(30,101,10)},race_side_avoid_m=SIDE_AVOID_M,race_side_terminal_m=SIDE_TERMINAL_M,race_pwm_caps=dict(wall_uncertain=WALL_UNCERTAIN_CAP_PCT,side_avoid=SIDE_AVOID_CAP_PCT,approach=APPROACH_CAP_PCT,fresh_timeout='last_real_budget',unverified_front=30),pace=asdict(pace),tune=asdict(tune),measurements_sha256=digest(raw),measurements=raw,physical_completion_verified=False),clock=hw.clock,video=False)
         print('LOG:',folder,flush=True);result=run(hw,rec,p,hwparams,sp,smap,pace,entry,args.seconds,controller_factory=factory,controller_name='v3pid')
     finally:
         try:

@@ -491,6 +491,7 @@ class EntryRacelineShadow:
         self.field_corner_ready=False
         self.advisory_only=False
         self.hybrid_entry_stabilize=False
+        self.v3_entry_boost=False  # opt-in by V3 only
         self.entry_recheck_since=None
         self.guard=ProposalSafety(replace(sp),p.vehicle.max_steering_rad,straight_cap,pace)
         self.seed=seed
@@ -600,7 +601,7 @@ class EntryRacelineShadow:
                 base=ControlCommand(min(.30,base.motor_pwm),base.steering_rad)
             base=self.entry_pace.command(base,sensors,now,previous_duty,state.anchor_candidate,
                                          narrow=is_narrow,allow_timeout=self.field_pace is not None and not self.field_corner_ready,
-                                         allow_boost=(not self.field_corner_ready and not self.hybrid_entry_stabilize) or (
+                                         allow_boost=(not self.field_corner_ready and (not self.hybrid_entry_stabilize or self.v3_entry_boost)) or (
                                              self.field_corner_ready and active.debug.b_mode=='ANGLED_PAIR' and not active.debug.turn_dir
                                              and not active.debug.near_wall and not active.inner._lead_active))
             if self.entry_pace.stop_reason:

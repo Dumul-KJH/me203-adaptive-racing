@@ -39,12 +39,12 @@ class OutputWatchdog:
 
 def digest(data):return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
 
-def resolve(args):
+def resolve(args, *, allow_entry100=False):
     caps=list(PROFILES[args.profile])
     for i,key in enumerate(('entry','straight','corner')):
         if getattr(args,key) is not None:caps[i]=getattr(args,key)
     entry,straight,corner=caps
-    if not (entry in (30,50,60,80) and 30<=straight<=100 and 25<=corner<=min(80,straight) and entry<=straight):raise ValueError('invalid duty caps')
+    if not (entry in ((30,50,60,80,100) if allow_entry100 else (30,50,60,80)) and 30<=straight<=100 and 25<=corner<=min(80,straight) and entry<=straight):raise ValueError('invalid duty caps')
     raw=json.loads(args.measurements.read_text())
     if raw.get('v2_synthetic_fixture') and not args.pc_fake:raise ValueError('synthetic fixture is PC fake only')
     data=corrected_copy(raw)

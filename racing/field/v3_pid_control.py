@@ -6,7 +6,7 @@ import math
 from racing.interfaces import ControlCommand, TrackState, RangeStatus
 from racing.field.angled_race import clamp
 from racing.field.segment_hybrid_trial import FieldController
-from racing.field.segment_runtime import EntryRacelineShadow
+from racing.field.segment_runtime import EntryRacelineShadow, EntryPace
 from racing.field.segment_hybrid import HybridControl, returned_pair
 from racing.field.v2_control import V2Safety, Nominal
 from racing.field.supervisor import SupervisorStop
@@ -86,11 +86,59 @@ class Feedback:
             self.error=error;self.stamps=stamps;self.at=at
         return clamp(tune.kp*self.error+tune.ki*self.i+tune.kd*self.d,-limit,limit)
 
+class V3EntryPace(EntryPace):
+    """Opt-in launch target 100; preserve stop gates and real-echo reserve.
+
+    Remove the legacy blanket narrow/open launch ceilings only when the
+    measured corridor is coherent. No boost from a timeout or base stop.
+    """
+    def __init__(self,pace):
+        super().__init__(80,pace)
+        if pace.straight_pct!=100:
+            raise ValueError('entry 100 requires straight 100')
+        self.cap=100
+        self.reason='initial'
+
+    def command(self,base,sensors,now,previous_duty,uncertain,narrow=False,allow_timeout=False,allow_boost=True):
+        dt=.032 if self.last is None else now-self.last
+        # Reuse the original recent-duty stop check; do not treat a miss as clearance.
+        guarded=super().command(base,sensors,now,previous_duty,uncertain,narrow=narrow,allow_timeout=False,allow_boost=False)
+        self.reason='baseline_or_no_boost'
+        if guarded.motor_pwm<=0 or not allow_boost or not 0<dt<=.15:
+            return guarded
+        l,f,r=sensors.left,sensors.front,sensors.right
+        if not (f.fresh(now,.12) and f.distance_m<=1. and abs(guarded.steering_rad)<=.12):
+            self.reason='front_or_steering_unverified';return guarded
+        paired=(all(s.fresh(now,.12) and .06<=s.distance_m<=.30 for s in (l,r))
+                and abs(l.captured_at_s-r.captured_at_s)<=.10
+                and abs(l.distance_m-r.distance_m+.0071)<=.02)
+        # In the open section require a real right wall; left opening alone
+        # is never evidence of front clearance or a reason to accelerate.
+        open_right=(not narrow and r.fresh(now,.12) and .105<=r.distance_m<=.30
+                    and 0<=now-l.captured_at_s<=.18
+                    and (l.status==RangeStatus.TIMEOUT or (l.fresh(now,.18) and .30<l.distance_m<=1.)))
+        if not (paired or open_right):
+            self.reason='side_geometry_unverified';return guarded
+        maximum=int(min(self.cap,self.pace.corner_pct)) if uncertain or f.distance_m<.70 else self.cap
+        recent=max(30.,previous_duty,*[d for _,d in self.history])
+        target=100*guarded.motor_pwm
+        for candidate in range(maximum,30,-5):
+            vmax,stop,credit=self.pace.budget(max(recent,candidate))
+            if f.distance_m>stop+vmax*max(0.,now-f.captured_at_s-credit)+.30:
+                target=max(target,float(candidate));break
+        target=min(target,max(100*guarded.motor_pwm,previous_duty+150*dt))
+        self.reason='verified_launch' if target>100*guarded.motor_pwm else 'approach_reserve'
+        return ControlCommand(target/100.,guarded.steering_rad)
+
+
 class CoursePID:
     def __init__(self,p,sp,pace,entry_cap,tune=None):
         self.p=p;self.pace=pace;self.tune=tune or PIDTune();self.limit=p.vehicle.max_steering_rad
         self.field=FieldController(p,replace(sp),pace)
-        self.shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=entry_cap,straight_cap=pace.straight_pct,corner_cap=pace.corner_pct,field_pace=pace)
+        self.shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=min(80,entry_cap),straight_cap=pace.straight_pct,corner_cap=pace.corner_pct,field_pace=pace)
+        if entry_cap==100:
+            self.shadow.entry_pace=V3EntryPace(pace)
+            self.shadow.v3_entry_boost=True
         self.entry=HybridControl(self.field,self.shadow,pace,self.limit,segment_only=True)
         self.detector=self.field.normal.inner
         self.guard=PIDFrontSafety(Nominal(p),replace(sp,side_contact_m=SIDE_TERMINAL_M),pace)
@@ -136,7 +184,7 @@ class CoursePID:
         self.guard._observe(z)
         if not self.entry.normal_started:
             cmd,state,reason,_=self.entry.step(z,now,previous_duty,previous_wheel)
-            self.debug=dict(state=state,reason=reason,corner_hint=1,target_pwm=cmd.motor_pwm*100)
+            self.debug=dict(state=state,reason=reason,corner_hint=1,target_pwm=cmd.motor_pwm*100,entry_pwm_reason=getattr(self.shadow.entry_pace,"reason","legacy_entry"))
             return cmd
         l,f,r=z.left,z.front,z.right;c=self.detector.c
         for n in ('left','front','right'):

@@ -104,3 +104,20 @@ at 30% or stops through the independent gate. Sensor faults, stale stop,
 no-wall stops, both-near stop, entry protection and watchdog remain unchanged.
 Preflight/config `race_pwm_caps` reports these policies. These are experimental
 changes, not demonstrated safe physical speeds.
+
+### Opt-in V3 launch target
+
+`--entry 100 --straight 100` enables V3-only verified launch pacing after
+external racing release and the existing initial sonar readiness gate.
+Legacy entry settings and V2 defaults remain unchanged. The fixed 30/50%
+entry ceiling is replaced by a 100% target with a 150 percentage-point/s
+ramp above the baseline moving duty. Boost requires a fresh real front
+echo, sufficient full stopping budget plus 30 cm approach reserve, and
+coherent balanced paired walls or verified open-side/right-wall geometry.
+The existing entry contact/fault/zero-command and recent-duty stop gates
+remain; uncertain geometry, front timeout, and near approaches cannot
+authorize full launch. At a corner/approach the target falls to the corner
+cap. `entry_target_pct`, `entry_boost_mode`, and `entry_pwm_reason` expose
+configuration and entry pacing. This is a target, not a safe-speed claim.
+Do not use full launch after a collision until lower-cap checks and
+measured high-speed braking/steering tests establish clearance.
