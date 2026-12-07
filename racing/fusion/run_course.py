@@ -223,6 +223,9 @@ def race(car, dry: bool, sonar, controller: FusionController, hw: HardwareParams
                                 else f"{key}={samples[key].status.value}" for key in SENSOR_ORDER)
                 echo(f"{text} cm | {mode} | steer={car_steer:+.2f} duty={duty:.0f}{' (dry)' if dry else ''}")
                 last_status = now
+            if getattr(controller, "terminal", False):
+                echo(mode)
+                break
     finally:
         car.drive(0)
         if recorder is not None:
@@ -238,7 +241,7 @@ def camera_problems(perception: PerceptionParams, boundary: BoundaryParams):
 def make_on_green(fusion: FusionParams, hw: HardwareParams, max_run_s: float, require_front: bool,
                   log_dir: Path, perception: Optional[PerceptionParams] = None,
                   boundary: Optional[BoundaryParams] = None, use_camera: bool = True, echo=print,
-                  record_every: int = 0):
+                  record_every: int = 0, controller_factory=FusionController):
     """Build the on_green(car, dry) callback for line_tracing_low_mount.main."""
     perception = perception or PerceptionParams()
     boundary = boundary or BoundaryParams()
@@ -256,7 +259,7 @@ def make_on_green(fusion: FusionParams, hw: HardwareParams, max_run_s: float, re
         run_dir = log_dir / time.strftime("%Y%m%d_%H%M%S")
         try:
             sonar = _make_sonar(GPIO, hw, fusion, require_front)
-            controller = FusionController(fusion)
+            controller = controller_factory(fusion)
             camera = recorder = None
             saver = FrameSaver(run_dir / "frames", record_every) if record_every > 0 else None
             if use_camera:
@@ -316,7 +319,8 @@ def run_from_line(line_main, dry: bool, show: bool, on_green, save_every: int = 
     line_main(argv=argv, on_green=on_green)
 
 
-def main(argv=None, fusion: Optional[FusionParams] = None, hw: Optional[HardwareParams] = None) -> None:
+def main(argv=None, fusion: Optional[FusionParams] = None, hw: Optional[HardwareParams] = None,
+         controller_factory=FusionController) -> None:
     ap = argparse.ArgumentParser(description="Line tracing, traffic light, then fusion racing.")
     ap.add_argument("--dry", action="store_true", help="read sensors and print commands without driving the motor")
     ap.add_argument("--from-line", action="store_true", help="start with the line and traffic-light stage")
@@ -347,7 +351,8 @@ def main(argv=None, fusion: Optional[FusionParams] = None, hw: Optional[Hardware
     from racing.course import line_tracing_low_mount as line
     log_dir = Path(__file__).resolve().parent / "logs"
     on_green = make_on_green(fusion, hw, args.max_run_s, require_front=not args.dry, log_dir=log_dir,
-                             use_camera=not args.no_camera, record_every=args.record_every)
+                             use_camera=not args.no_camera, record_every=args.record_every,
+                             controller_factory=controller_factory)
     try:
         if args.from_line:
             run_from_line(line.main, args.dry, args.show, on_green, save_every=args.line_save_every,
