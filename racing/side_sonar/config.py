@@ -56,6 +56,10 @@ class ServoMap:
     # Rear-axle turning radius at full lock (measured 2026-12-07, one run each).
     left_full_lock_radius_m: float = 0.364   # servo 48.4 deg (u = -1.0)
     right_full_lock_radius_m: float = 0.365  # servo 135 deg (u = +0.92, clipped from 138.4)
+    # Measured partial-lock points: (servo deflection from centre in deg, rear-axle radius m),
+    # from `bench circle`. Empty = wheel angle proportional to deflection (not measured).
+    left_partial: Tuple[Tuple[float, float], ...] = ()
+    right_partial: Tuple[Tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -119,8 +123,11 @@ class Tuning:
     timeout_open_min_fraction: float = 0.5
 
     # ---- corner tracking ----
-    corner_feedforward: float = 2.0       # curvature (1/m) at corner start
-    outer_gap_ref_m: float = 0.10         # desired outer beam range inside the bend
+    # Field 2026-12-08 (60 % lap): with 2.0 / 0.10 the outer beam still read the straight's
+    # outer wall (0.12-0.14 m) early in the bend, the gap term cut the curvature to ~1.5
+    # and the car turned wide first, then near full lock late. Sim: 2.4 / 0.12 no failures.
+    corner_feedforward: float = 2.4       # curvature (1/m) at corner start
+    outer_gap_ref_m: float = 0.12         # desired outer beam range inside the bend
     outer_gain: float = 15.0              # curvature per metre of outer gap error
     outer_rate_s: float = 0.15            # derivative time on the outer gap (damping)
     inner_gap_min_m: float = 0.12         # inner beam closer than this = cutting the apex

@@ -43,6 +43,12 @@ def build_config(args) -> SideSonarConfig:
             s_duty if i in (3, 4) else (corner if args.corner_duty is not None else d) for i, d in enumerate(base))
     if args.max_duty is not None:
         changes["max_duty"] = args.max_duty
+    if args.tune:
+        extra = json.loads(args.tune)
+        unknown = sorted(set(extra) - set(asdict(t)))
+        if unknown:
+            raise SystemExit("unknown Tuning field(s): " + ", ".join(unknown))
+        changes.update({k: tuple(v) if isinstance(v, list) else v for k, v in extra.items()})
     if changes:
         cfg = replace(cfg, tuning=replace(t, **changes))
     if args.servo_center is not None:
@@ -189,6 +195,7 @@ def parse_args(argv=None):
     ap.add_argument("--finish-straight-s", type=float, default=0.5,
                     help="keep driving this long after the last corner before stopping")
     ap.add_argument("--max-run-s", type=float, default=120.0)
+    ap.add_argument("--tune", help='other Tuning fields as JSON, e.g. \'{"corner_feedforward": 2.6}\'')
     ap.add_argument("--start-delay", type=float, default=1.0)
     ap.add_argument("--straight-duty", type=float, default=None)
     ap.add_argument("--approach-duty", type=float, default=None)

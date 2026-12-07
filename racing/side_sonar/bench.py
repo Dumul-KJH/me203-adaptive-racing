@@ -12,6 +12,10 @@
     python3 -m racing.side_sonar.bench speed --duty 100 --run-s 1.0           # dry: sensors only
     python3 -m racing.side_sonar.bench speed --duty 100 --run-s 1.0 --live    # drives
 
+    # E4a: partial-lock turning radius. Open floor (about 2 x 2 m), no walls needed.
+    python3 -m racing.side_sonar.bench circle --steer -0.5 --duty 60          # dry: prints the plan
+    python3 -m racing.side_sonar.bench circle --steer -0.5 --duty 60 --live   # drives in a circle
+
 The servo step schedule runs automatically with fixed holds so one slow-motion
 video covers all steps. The sonar test pings the left/right sensors with every
 interval x pattern combination and prints the status rates per combination.
@@ -309,6 +313,48 @@ def run_speed(args) -> Path:
     return folder
 
 
+def run_circle(args) -> Path:
+    """Fixed steer and duty for a few seconds so the circle can be measured on the floor."""
+    from racing.side_sonar.run import git_sha
+    cfg = SideSonarConfig()
+    smap = SteeringMap(cfg.servo, cfg.vehicle.wheelbase_m)
+    servo = smap.steer_to_servo(args.steer)
+    predicted = smap.steer_to_curvature(args.steer)
+    folder = Path(args.log_dir) / (time.strftime("%Y%m%d-%H%M%S") + f"-circle-s{args.steer:+g}-d{args.duty:g}")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "meta.json").write_text(json.dumps({
+        "tool": "side_sonar.bench circle", "live": args.live, "args": vars(args), "git_sha": git_sha(),
+        "servo_deg": servo, "deflection_deg": servo - cfg.servo.center_deg,
+        "model_radius_m": None if predicted == 0 else 1 / abs(predicted)}, indent=1))
+    print(f"circle: steer {args.steer:+.2f} -> servo {servo:.1f} deg (deflection {servo - cfg.servo.center_deg:+.1f}), "
+          f"duty {args.duty:g} % for {args.seconds} s, {'LIVE' if args.live else 'dry'}; log {folder}", flush=True)
+    if predicted:
+        print(f"current model (not measured): rear-axle radius {1 / abs(predicted):.3f} m", flush=True)
+    if not args.live:
+        return folder
+    from racing.course import line_tracing_low_mount as line
+    car = line.Car(False, cfg.servo.center_deg, cfg.servo.range_deg)
+    try:
+        car.drive(0)
+        car.steer(args.steer)
+        print(f"wheels set; driving in {args.start_delay:.0f} s", flush=True)
+        time.sleep(args.start_delay)
+        car.drive(args.duty)
+        time.sleep(args.seconds)
+    except KeyboardInterrupt:
+        print("ctrl-c", flush=True)
+    finally:
+        try:
+            car.drive(0)
+            time.sleep(0.5)
+            car.steer(0.0)
+            time.sleep(0.2)
+        finally:
+            car.close()
+    print("measure the rear-axle circle: diameter between the rear-axle centre marks, / 2 = radius", flush=True)
+    return folder
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Side-sonar bench measurements.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -334,7 +380,17 @@ def parse_args(argv=None):
     e.add_argument("--start-delay", type=float, default=3.0)
     e.add_argument("--live", action="store_true", help="drive the motor and servo")
     e.add_argument("--log-dir", default="logs/side_sonar_bench")
+    c = sub.add_parser("circle", help="E4a partial-lock turning radius (open floor)")
+    c.add_argument("--steer", type=float, required=True, help="Car.steer value, < 0 = left")
+    c.add_argument("--duty", type=float, default=60.0)
+    c.add_argument("--seconds", type=float, default=5.0)
+    c.add_argument("--start-delay", type=float, default=2.0)
+    c.add_argument("--live", action="store_true", help="drive the motor and servo")
+    c.add_argument("--log-dir", default="logs/side_sonar_bench")
     args = ap.parse_args(argv)
+    if args.cmd == "circle" and (not -1 <= args.steer <= 1 or not 10 <= args.duty <= 100
+                                 or not 0.5 <= args.seconds <= 15):
+        ap.error("steer -1..1, duty 10..100, seconds 0.5..15")
     if args.cmd == "speed" and (not 10 <= args.duty <= 100 or not 0.2 <= args.run_s <= 3.0
                                 or not 0.5 <= args.coast_s <= 5.0 or args.ping_interval < 0.005):
         ap.error("duty 10..100, run-s 0.2..3, coast-s 0.5..5, ping-interval >= 0.005")
@@ -354,6 +410,8 @@ def main(argv=None):
         run_sonar(args)
     elif args.cmd == "speed":
         run_speed(args)
+    elif args.cmd == "circle":
+        run_circle(args)
 
 
 if __name__ == "__main__":

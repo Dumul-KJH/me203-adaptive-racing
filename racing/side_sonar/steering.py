@@ -4,8 +4,10 @@ Physical convention: servo angles below the centre turn left, above turn right.
 Car.steer(u) requests servo = center + direction * range * u, clipped to the limits.
 
 The measured full-lock radii fix the wheel angle at the largest usable deflection on
-each side. In between, the wheel angle is assumed proportional to the servo
-deflection (not measured). Curvature is for the rear-axle path, positive left.
+each side. In between, the wheel angle is interpolated linearly through the measured
+partial-lock points (ServoMap.left_partial / right_partial); without them it is
+proportional to the deflection (not measured). Curvature is for the rear-axle path,
+positive left.
 """
 import math
 
@@ -25,6 +27,31 @@ class SteeringMap:
             raise ValueError("servo centre leaves no deflection on one side")
         self.left_wheel_max = math.atan(wheelbase_m / servo.left_full_lock_radius_m)
         self.right_wheel_max = math.atan(wheelbase_m / servo.right_full_lock_radius_m)
+        # (deflection deg, wheel angle rad) from the centre to full lock, both increasing.
+        self.left_points = self._points(servo.left_partial, self.left_dev_max, self.left_wheel_max, "left")
+        self.right_points = self._points(servo.right_partial, self.right_dev_max, self.right_wheel_max, "right")
+
+    def _points(self, partial, dev_max, wheel_max, side):
+        pts = [(0.0, 0.0)]
+        for dev, radius in sorted(partial):
+            if not 0 < dev < dev_max or radius <= 0:
+                raise ValueError(f"{side} partial point ({dev}, {radius}) outside (0, {dev_max:.1f}) deg")
+            pts.append((float(dev), math.atan(self.wheelbase_m / radius)))
+        pts.append((dev_max, wheel_max))
+        if any(b[1] <= a[1] for a, b in zip(pts, pts[1:])):
+            raise ValueError(f"{side} partial radii must shrink as the deflection grows")
+        return pts
+
+    @staticmethod
+    def _interp(pts, x, inverse=False):
+        """Piecewise-linear dev -> wheel (or wheel -> dev with inverse=True), clamped."""
+        i, j = (1, 0) if inverse else (0, 1)
+        x = max(pts[0][i], min(pts[-1][i], x))
+        for a, b in zip(pts, pts[1:]):
+            if x <= b[i]:
+                f = 0.0 if b[i] == a[i] else (x - a[i]) / (b[i] - a[i])
+                return a[j] + f * (b[j] - a[j])
+        return pts[-1][j]
 
     @property
     def max_left_curvature(self) -> float:
@@ -42,9 +69,9 @@ class SteeringMap:
         curvature = self.clamp_curvature(curvature)
         wheel = math.atan(self.wheelbase_m * curvature)
         if wheel >= 0:
-            deviation = -wheel / self.left_wheel_max * self.left_dev_max
+            deviation = -self._interp(self.left_points, wheel, inverse=True)
         else:
-            deviation = -wheel / self.right_wheel_max * self.right_dev_max
+            deviation = self._interp(self.right_points, -wheel, inverse=True)
         return deviation / (self.servo.direction * self.servo.range_deg)
 
     def steer_to_servo(self, steer: float) -> float:
@@ -56,8 +83,8 @@ class SteeringMap:
         """Wheel angle (rad, positive left) the car is expected to reach for Car.steer(steer)."""
         deviation = self.steer_to_servo(steer) - self.servo.center_deg
         if deviation <= 0:
-            return -deviation / self.left_dev_max * self.left_wheel_max
-        return -deviation / self.right_dev_max * self.right_wheel_max
+            return self._interp(self.left_points, -deviation)
+        return -self._interp(self.right_points, deviation)
 
     def steer_to_curvature(self, steer: float) -> float:
         return math.tan(self.steer_to_wheel(steer)) / self.wheelbase_m

@@ -101,6 +101,24 @@ class SpeedModelTest(unittest.TestCase):
         self.assertEqual(m.coast_time(0.8, 1.0), 0.0)
 
 
+class PartialLockTest(unittest.TestCase):
+    def test_measured_partial_point_bends_the_map(self):
+        servo = replace(CFG.servo, left_partial=((22.5, 0.80),))
+        m = SteeringMap(servo, CFG.vehicle.wheelbase_m)
+        u = -22.5 / 45.0
+        self.assertAlmostEqual(1 / m.steer_to_curvature(u), 0.80, places=9)
+        self.assertAlmostEqual(m.curvature_to_steer(1 / 0.80), u, places=9)
+        for k in (-2.0, 0.5, 1.0, 2.0, 2.7):
+            self.assertAlmostEqual(m.steer_to_curvature(m.curvature_to_steer(k)), k, places=9)
+        self.assertAlmostEqual(m.steer_to_servo(m.curvature_to_steer(10.0)), 48.2)   # full lock unchanged
+
+    def test_bad_partial_points_rejected(self):
+        with self.assertRaises(ValueError):
+            SteeringMap(replace(CFG.servo, left_partial=((22.5, 0.30),)), CFG.vehicle.wheelbase_m)
+        with self.assertRaises(ValueError):
+            SteeringMap(replace(CFG.servo, right_partial=((50.0, 1.0),)), CFG.vehicle.wheelbase_m)
+
+
 class SideTrackerTest(unittest.TestCase):
     def tracker(self, values, period=0.02):
         tr = SideTracker()
@@ -449,6 +467,18 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(check_line_constants(CFG, good), [])
         bad = types.SimpleNamespace(STEER_DIR=-1, SERVO_LIMIT=(40, 140))
         self.assertEqual(len(check_line_constants(CFG, bad)), 2)
+
+    def test_tune_json(self):
+        cfg = build_config(parse_args(["--tune", '{"corner_feedforward": 2.6, "outer_gap_ref_m": 0.11}']))
+        self.assertEqual((cfg.tuning.corner_feedforward, cfg.tuning.outer_gap_ref_m), (2.6, 0.11))
+        with self.assertRaises(SystemExit):
+            build_config(parse_args(["--tune", '{"no_such_field": 1}']))
+
+    def test_circle_args(self):
+        from racing.side_sonar.bench import parse_args as bench_args
+        self.assertFalse(bench_args(["circle", "--steer", "-0.5"]).live)
+        with self.assertRaises(SystemExit):
+            bench_args(["circle", "--steer", "-1.5"])
 
     def test_dry_is_default(self):
         self.assertFalse(parse_args([]).drive)
