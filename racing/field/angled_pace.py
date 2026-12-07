@@ -429,6 +429,28 @@ class PacedSupervisor(AngledSupervisor):
             return
         if self.inner.debug.mode!="ANGLED_PAIR" or self._applied_pct<=40:
             return
+        if isinstance(p,SegmentFastPacePlan):
+            # Predict closing OUTER wall before the usual near-wall gate.
+            # Use only distinct real samples; an opening or timeout alone
+            # cannot establish a corner or a safe steering direction.
+            for inside,outside in (("left","right"),("right","left")):
+                a,b=getattr(sensors,inside),getattr(sensors,outside)
+                pa,pb=self._last_ok[inside],self._last_ok[outside]
+                if not (pa is not None and pb is not None and
+                        a.fresh(now,.12) and b.fresh(now,.12) and
+                        .10<pa.distance_m<.24 and .10<pb.distance_m<.24 and
+                        .10<b.distance_m<.25 and
+                        .04<=a.captured_at_s-pa.captured_at_s<=.15 and
+                        .04<=b.captured_at_s-pb.captured_at_s<=.15):
+                    continue
+                da=a.distance_m-pa.distance_m
+                db=b.distance_m-pb.distance_m
+                horizon=.20
+                projected=b.distance_m+min(0.,db)/(b.captured_at_s-pb.captured_at_s)*horizon
+                if da>=.025 and db<=-.015 and projected<.145:
+                    self._preview_side=inside
+                    self._preview_until=now+.22
+                    return
         for name in ("left","right"):
             s=getattr(sensors,name)
             old=self._last_ok[name]
@@ -495,6 +517,12 @@ class PacedSupervisor(AngledSupervisor):
         entry=30.+10.*q if d>p.corner_boost_start_m else duty
         if self._arc_pred<.105 or self._pace_recent_pct>60:
             entry=duty
+        if (isinstance(p,SegmentFastPacePlan) and self._pace_recent_pct<=p.corner_pct
+                and d>=.155 and self._arc_pred>=.15 and gap is not None and gap>.085
+                and f.distance_m>.70 and self._eligible_front(f,now,max(50.,self._pace_recent_pct),.15)):
+            # Already established steering and clear outer trajectory:
+            # do not wait for the full high-speed arc count at 25%.
+            entry=max(entry,min(50.,p.corner_pct))
         if not self._eligible_front(f,now,max(entry,duty),.12):
             entry=duty
         recent_limit=(p.corner_pct if isinstance(p,SegmentFastPacePlan)
@@ -720,6 +748,14 @@ class PacedSupervisor(AngledSupervisor):
             self._clear_arc()
             self._straight_count=0
             self._straight_stamps=None
+            if isinstance(p,SegmentFastPacePlan):
+                direction=self.inner._lead_active
+                outer=r if direction==1 else l
+                if (outer.fresh(now,.12) and .145<=outer.distance_m<=.25
+                        and f.fresh(now,.12) and f.distance_m>.70
+                        and not b.near_wall and abs(base.steering_rad)>=.5*self.inner.p.vehicle.max_steering_rad
+                        and self._eligible_front(f,now,max(50.,self._pace_recent_pct),.15)):
+                    return min(50.,p.corner_pct),"segment_early_turn_50",False
             return min(base_pct,25.),"early_turn_prepare",False
         paired=(b.mode=="ANGLED_PAIR" and not b.turn_dir and not b.opening_side
                 and not b.near_wall and l.fresh(now,c.max_age_s)
@@ -731,6 +767,13 @@ class PacedSupervisor(AngledSupervisor):
             self._clear_exit_flow()
             self._straight_count=0
             self._straight_stamps=None
+            # For the new profile use an intermediate approach speed
+            # only when the two real side rays and front support it.
+            if (isinstance(p,SegmentFastPacePlan) and not b.near_wall
+                    and all(q.fresh(now,.12) and .145<=q.distance_m<=.25 for q in (l,r))
+                    and f.fresh(now,.12) and f.distance_m>.70
+                    and self._eligible_front(f,now,max(50.,self._pace_recent_pct),.15)):
+                return min(50.,p.corner_pct),"segment_preview_50",False
             return base_pct,"corner_preview_brake",False
         flow=self._exit_flow_target(base,sensors,now)
         if flow is not None and flow[1]=="exit_flow_wait":
