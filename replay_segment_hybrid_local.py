@@ -1,0 +1,57 @@
+"""Open-loop replay using recorded actual applied motion, never new commands.
+This is NOT a closed-loop or physical completion test. No hardware open.
+"""
+import argparse,csv,json,math,time
+from pathlib import Path
+from collections import Counter
+from dataclasses import replace
+from racing.interfaces import RangeSample,RangeStatus,SensorData
+from racing.field.segment_hybrid_trial import FieldController
+from racing.field.segment_hybrid import HybridControl
+from racing.field.angled_race import AngledTuning,resolve_m1
+from racing.field.angled_pace import FastPacePlan,corrected_copy
+from racing.field.segment_runtime import EntryRacelineShadow
+from racing.field.supervisor import SupervisorStop
+from racing.simulation.segment_closed_loop import LocalMap,Reference
+from racing.simulation.measured_track import Dimensions
+from racing.simulation.segment_raceline import generate
+from racing.simulation.segment_timeout_guard import MapTimeoutGuard
+
+ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('control',type=Path);ap.add_argument('--measurements',type=Path,default=Path('config/field_measurements.json'));args=ap.parse_args()
+data=corrected_copy(json.loads(args.measurements.read_text()));p,hw,sp,smap=resolve_m1(data,AngledTuning())
+row=next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)
+pace=FastPacePlan(straight_pct=80,corner_pct=50,speed30_mps=float(row['speed_mps']),cycle_s=float(data['ultrasonic']['cycle_period_s']),read_p95_s=float(data['ultrasonic']['read_ms_p95'])/1000.,early_turn_enabled=1)
+dim=Dimensions(width=.42);model=LocalMap(dim);ref=Reference(generate(margin=.075))
+shadow=EntryRacelineShadow(model,ref,p,replace(sp),entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace,field_map_guard=MapTimeoutGuard(model,dim))
+hybrid=HybridControl(FieldController(p,sp,pace),shadow,pace,p.vehicle.max_steering_rad)
+counts=Counter();prev_duty=prev_wheel=0.;max_ms=0.;stop=None;last=None;overruns=0;states=[]
+def recorded_rows():
+    with args.control.open() as f:
+        yield from csv.DictReader(f)
+    events=args.control.with_name('events.csv')
+    if events.exists():
+        with events.open() as f:
+            for e in csv.DictReader(f):
+                if e['event']!='raceline_terminal': continue
+                d=json.loads(e['detail']);r={k:d[k] for k in d if k.startswith(('left_','front_','right_'))}
+                if all(n+'_status' in r for n in ('left','front','right')):
+                    r.update(now_s=e['t'],step='terminal',detail=json.dumps({'applied_duty':0.,'mapped_wheel_rad':d.get('previous_wheel',0.)}),motor_pwm='0.',steering_rad=str(d.get('previous_wheel',0.)))
+                    yield r
+for r in recorded_rows():
+    now=float(r['now_s']);detail=json.loads(r['detail'])
+    def sample(n):
+        status=RangeStatus(r[n+'_status']);v=r[n+'_m']
+        return RangeSample(float(r[n+'_captured_at_s']),status,float(v) if v else None)
+    z=SensorData(*(sample(n) for n in ('left','front','right')))
+    begin=time.perf_counter()
+    try:cmd,state,reason,prop=hybrid.step(z,now,prev_duty,prev_wheel)
+    except SupervisorStop as exc:stop=exc.reason;break
+    elapsed=(time.perf_counter()-begin)*1000;max_ms=max(max_ms,elapsed);overruns+=elapsed>50
+    counts[reason]+=1
+    if state!=last:
+        print('STATE',state,reason,'step',r['step']);states.append(state);last=state
+    # Important: replay original commands only, not counterfactual motion.
+    prev_duty=float(detail.get('applied_duty',float(r['motor_pwm'])*100))
+    prev_wheel=float(detail.get('mapped_wheel_rad',r['steering_rad']))
+print(json.dumps(dict(rows=sum(counts.values()),states=states,reason_counts=counts,stop=stop,map_reason=hybrid.last_map_reason,normal_started=hybrid.normal_started,compute_ms_max=max_ms,over_50ms=overruns,closed_loop=False,physical_test=False),indent=2))
+raise SystemExit(2 if stop or not hybrid.normal_started or overruns else 0)
