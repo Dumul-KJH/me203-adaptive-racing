@@ -134,21 +134,21 @@ class SegmentFastPacePlan(FastPacePlan):
 
 @dataclass(frozen=True)
 class V23PacePlan(SegmentFastPacePlan):
-    """V2.3 only: confirmed 30% coast, provisional high-duty floor.
+    """V3 branch calibration: operator clarified 30% and 100% coast.
 
-    Higher-duty coast values are not measured; retaining at least the 30%
-    coast is a floor, NOT a demonstrated upper bound on stopping distance.
+    80% coast is unmeasured; use the 100% reported value as a provisional
+    floor at 80%, NOT a demonstrated upper bound on stopping distance.
     Keep the recent-duty velocity envelope and raw emergency gate intact.
     """
-    coast30_user_m: float = .0037
+    coast30_user_m: float = .00037
     coast80_user_m: float = .0037
     coast100_user_m: float = .0037
     approach_horizon_s: float = .30
 
     def __post_init__(self):
         super().__post_init__()
-        if self.coast30_user_m != .0037 or min(self.coast80_user_m,self.coast100_user_m)<.0037:
-            raise ValueError("V2.3 requires confirmed 3.7 mm coast and no lower high-duty floor")
+        if self.coast30_user_m != .00037 or min(self.coast80_user_m,self.coast100_user_m)<.0037:
+            raise ValueError("V3 requires confirmed 0.37 mm at 30% and at least 3.7 mm high-duty allowance")
 
     def front_recheck_confirm_m(self,recent):
         # Reduce the old arbitrary 52cm confirmation threshold only.
@@ -198,7 +198,7 @@ def corrected_copy(data, *, confirmed_coast3p7=False):
     rows[0]["coast_stop_m"]= .0037 if confirmed_coast3p7 else .00037
     out.setdefault("sources",{})["motor.speed_table.30.coast_stop_m"]=(
         (f"User corrected 2026-12-07: 3.7 mm at 30%; original input {old} m" if confirmed_coast3p7
-         else f"User correction 2026-12-06: 0.37 mm; original input {old} m; resolution unverified"))
+         else f"User clarified 2026-12-07: 0.37 mm at 30%; original input {old} m; resolution unverified"))
     return out
 
 

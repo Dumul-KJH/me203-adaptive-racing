@@ -200,11 +200,10 @@ Replay on previous observations is command comparison, not closed-loop proof.
 
 ## V2.3: confirmed coast calibration and MAX approach pacing
 
-Operator corrected the PWM-zero coast at 30% to 3.7 mm on 2026-12-07. V2.3.1
-uses 0.0037 m in a run-local corrected copy and in the pace plan; the raw
-measurement file and its digest remain untouched for evidence provenance.
-The 80/100% coast entries are provisional floors of 0.0037 m, not measured
-upper bounds. High-duty speed estimates and the 0.5 s recent-duty envelope
+V3 branch correction (2026-12-07): operator clarified coast at 30% is
+0.00037 m, while the earlier 0.0037 m refers to 100%. The raw measurement
+file and digest are untouched. 80% coast is unconfirmed; use 0.0037 m as a
+provisional planning allowance, not a measured upper bound. High-duty speed estimates and the 0.5 s recent-duty envelope
 remain unchanged. Measure braking at the intended cap in a clear controlled
 area before authorizing high-speed runs. Never lower the raw collision gate
 based on a PWM command alone.

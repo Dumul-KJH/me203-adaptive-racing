@@ -339,15 +339,18 @@ class CornerSpeedAssistTests(unittest.TestCase):
 
 
 class V23Tests(unittest.TestCase):
-    def test_confirmed_3p7mm_is_runtime_copy_and_budget(self):
+    def test_confirmed_0p37mm_is_runtime_copy_and_budget(self):
         raw=json.loads(MEAS.read_text());old=json.dumps(raw,sort_keys=True)
-        data=corrected_copy(raw,confirmed_coast3p7=True)
+        data=corrected_copy(raw)
         self.assertEqual(json.dumps(raw,sort_keys=True),old)
-        self.assertEqual(next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)['coast_stop_m'],.0037)
+        self.assertEqual(next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)['coast_stop_m'],.00037)
         a=S(profile='V2-MAX',entry=None,straight=None,corner=None,measurements=MEAS,drive=False,pc_fake=True,accept_estimated=True,evidence=None)
         p,hw,sp,smap,pace,entry,returned=resolve(a)
         self.assertIsInstance(pace,V23PacePlan)
-        self.assertAlmostEqual(pace.budget(30)[1],.11855)
+        self.assertEqual(pace.coast30_user_m,.00037)
+        self.assertEqual(pace.coast100_user_m,.0037)
+        self.assertEqual(pace.coast80_user_m,.0037) # provisional, not measured
+        self.assertAlmostEqual(pace.budget(30)[1],.113555)
         self.assertAlmostEqual(pace.budget(100)[1],.33905)
         self.assertAlmostEqual(sp.front_stop_m,pace.budget(30)[1])
         self.assertEqual(json.dumps(returned,sort_keys=True),old)

@@ -47,7 +47,7 @@ def resolve(args):
     if not (entry in (30,50,60,80) and 30<=straight<=100 and 25<=corner<=min(80,straight) and entry<=straight):raise ValueError('invalid duty caps')
     raw=json.loads(args.measurements.read_text())
     if raw.get('v2_synthetic_fixture') and not args.pc_fake:raise ValueError('synthetic fixture is PC fake only')
-    data=corrected_copy(raw,confirmed_coast3p7=True)
+    data=corrected_copy(raw)
     p,hw,sp,smap=resolve_m1(data,AngledTuning())
     row=next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)
     pace=V23PacePlan(straight_pct=straight,corner_pct=corner,speed30_mps=row['speed_mps'],cycle_s=data['ultrasonic']['cycle_period_s'],read_p95_s=data['ultrasonic']['read_ms_p95']/1000.,early_turn_enabled=1,age_prediction=1,approach_horizon_s=.30 if args.profile=='V2-MAX' or straight>80 or corner>60 else .18)
