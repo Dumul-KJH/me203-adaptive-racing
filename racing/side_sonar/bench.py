@@ -62,7 +62,7 @@ def servo_schedule(cfg: SideSonarConfig, repeats: int, hold_s: float):
 
 
 def run_servo(args) -> Path:
-    cfg = SideSonarConfig()
+    cfg = bench_config(args)
     schedule = servo_schedule(cfg, args.repeats, args.hold_s)
     folder = Path(args.log_dir) / time.strftime("%Y%m%d-%H%M%S")
     folder.mkdir(parents=True, exist_ok=True)
@@ -219,7 +219,7 @@ def run_speed(args) -> Path:
     from racing.fusion.sonar import UltrasonicReader
     from racing.side_sonar.controller import SideSonarController
     from racing.side_sonar.run import check_line_constants, git_sha
-    cfg = SideSonarConfig()
+    cfg = bench_config(args)
     cfg = replace(cfg, tuning=replace(cfg.tuning, straight_offset_m=args.offset))
     problems = check_line_constants(cfg, line)
     if problems:
@@ -316,7 +316,7 @@ def run_speed(args) -> Path:
 def run_circle(args) -> Path:
     """Fixed steer and duty for a few seconds so the circle can be measured on the floor."""
     from racing.side_sonar.run import git_sha
-    cfg = SideSonarConfig()
+    cfg = bench_config(args)
     smap = SteeringMap(cfg.servo, cfg.vehicle.wheelbase_m)
     servo = smap.steer_to_servo(args.steer)
     predicted = smap.steer_to_curvature(args.steer)
@@ -355,6 +355,12 @@ def run_circle(args) -> Path:
     return folder
 
 
+def bench_config(args) -> SideSonarConfig:
+    """Default config with the optional --servo-center override."""
+    from racing.side_sonar.run import with_servo_center
+    return with_servo_center(SideSonarConfig(), getattr(args, "servo_center", None))
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Side-sonar bench measurements.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -387,7 +393,14 @@ def parse_args(argv=None):
     c.add_argument("--start-delay", type=float, default=2.0)
     c.add_argument("--live", action="store_true", help="drive the motor and servo")
     c.add_argument("--log-dir", default="logs/side_sonar_bench")
+    for p in (s, e, c):
+        p.add_argument("--servo-center", type=float, default=None,
+                       help="straight-ahead servo angle (deg), default 91 (config); allowed 80..100")
     args = ap.parse_args(argv)
+    from racing.side_sonar.run import SERVO_CENTER_RANGE
+    centre = getattr(args, "servo_center", None)
+    if centre is not None and not SERVO_CENTER_RANGE[0] <= centre <= SERVO_CENTER_RANGE[1]:
+        ap.error("servo-center must be within %g..%g deg" % SERVO_CENTER_RANGE)
     if args.cmd == "circle" and (not -1 <= args.steer <= 1 or not 10 <= args.duty <= 100
                                  or not 0.5 <= args.seconds <= 15):
         ap.error("steer -1..1, duty 10..100, seconds 0.5..15")

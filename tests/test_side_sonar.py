@@ -480,6 +480,19 @@ class RunnerTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             bench_args(["circle", "--steer", "-1.5"])
 
+    def test_servo_center_option(self):
+        from racing.side_sonar.bench import bench_config, parse_args as bench_args
+        self.assertEqual(build_config(parse_args([])).servo.center_deg, 91.0)
+        self.assertEqual(build_config(parse_args(["--servo-center", "90.5"])).servo.center_deg, 90.5)
+        args = bench_args(["circle", "--steer", "0", "--servo-center", "92"])
+        self.assertEqual(bench_config(args).servo.center_deg, 92.0)
+        self.assertEqual(bench_config(bench_args(["servo"])).servo.center_deg, 91.0)
+        for bad in (["--servo-center", "9.1"], ["--servo-center", "101"]):
+            with self.assertRaises(SystemExit):
+                parse_args(bad)
+        with self.assertRaises(SystemExit):
+            bench_args(["speed", "--duty", "60", "--run-s", "1", "--servo-center", "910"])
+
     def test_dry_is_default(self):
         self.assertFalse(parse_args([]).drive)
 

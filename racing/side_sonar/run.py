@@ -51,9 +51,7 @@ def build_config(args) -> SideSonarConfig:
         changes.update({k: tuple(v) if isinstance(v, list) else v for k, v in extra.items()})
     if changes:
         cfg = replace(cfg, tuning=replace(t, **changes))
-    if args.servo_center is not None:
-        cfg = replace(cfg, servo=replace(cfg.servo, center_deg=args.servo_center))
-    return cfg
+    return with_servo_center(cfg, args.servo_center)
 
 
 # Model boundary (12/07 sweep, duties 80/60/85): 0/36 failures up to a 15 ms step, C5
@@ -87,6 +85,18 @@ def git_sha():
         return None
 
 
+# Sanity window for --servo-center: wider than any measured centre (91..94), narrow enough
+# to catch a typo such as 9.1 or 910.
+SERVO_CENTER_RANGE = (80.0, 100.0)
+
+
+def with_servo_center(cfg: SideSonarConfig, center_deg) -> SideSonarConfig:
+    """Return cfg with the servo centre replaced (None keeps the config value)."""
+    if center_deg is None:
+        return cfg
+    return replace(cfg, servo=replace(cfg.servo, center_deg=center_deg))
+
+
 def check_line_constants(cfg: SideSonarConfig, line):
     """The Car class clips and maps with its own constants; they must match this config."""
     problems = []
@@ -118,7 +128,7 @@ def run(args) -> str:
         "tool": "side_sonar.run", "dry": dry, "args": vars(args), "git_sha": git_sha(),
         "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s,
         "validated_on_car": False}, indent=1, default=str))
-    print("log:", folder, "dry:", dry, flush=True)
+    print("log:", folder, "dry:", dry, "servo centre:", cfg.servo.center_deg, "deg", flush=True)
 
     import RPi.GPIO as GPIO
     car = sonar = None
@@ -202,13 +212,16 @@ def parse_args(argv=None):
     ap.add_argument("--corner-duty", type=float, default=None, help="C1, C2, C3, C6 duty")
     ap.add_argument("--s-duty", type=float, default=None, help="C4 and C5 (S bend) duty")
     ap.add_argument("--max-duty", type=float, default=None)
-    ap.add_argument("--servo-center", type=float, default=None, help="default 91 deg (config)")
+    ap.add_argument("--servo-center", type=float, default=None,
+                    help="straight-ahead servo angle (deg), default 91 (config); allowed 80..100")
     ap.add_argument("--ping-interval", type=float, default=0.010,
                     help="minimum time between pings (s); E1 2026-12-07: 0.010 with L/R alternation is clean")
     ap.add_argument("--log-dir", default="logs/side_sonar")
     args = ap.parse_args(argv)
     if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:
         ap.error("laps >= 0, max-run-s > 0 and ping-interval > 0 required")
+    if args.servo_center is not None and not SERVO_CENTER_RANGE[0] <= args.servo_center <= SERVO_CENTER_RANGE[1]:
+        ap.error("servo-center must be within %g..%g deg" % SERVO_CENTER_RANGE)
     return args
 
 

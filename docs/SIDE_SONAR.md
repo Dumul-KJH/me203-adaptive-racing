@@ -124,6 +124,8 @@ E2 이전 속도 모델(100% = 1.45 m/s, 일정 감속 3 m/s²)의 현재 기본
 
 **현장 튜닝:** duty 외의 값은 `--tune`으로 바꾼다. 예: `--tune '{"corner_feedforward": 2.6, "outer_gap_ref_m": 0.11}'`. 바꾼 값은 `meta.json`에 남는다.
 
+**서보 중립 현장 조절:** `run`과 `bench servo/speed/circle`에 `--servo-center 90.5`처럼 넘기면 기본값 91° 대신 그 값을 쓴다(허용 80–100°, 오타 방지). 시작할 때 `servo centre: …`로 출력되고 `meta.json`에도 남는다. 직선에서 계속 오른쪽으로 붙으면 값을 내리고, 왼쪽으로 붙으면 올린다. 정한 값은 나중에 config 기본값으로 옮긴다.
+
 **반쯤 꺾었을 때 회전 반지름 (E4a):** 벽 없는 바닥(약 2 × 2 m)에서 `python3 -m racing.side_sonar.bench circle --steer -0.5 --duty 60 --live`. 조향 −0.35, −0.7, +0.35, +0.7로 한 번씩 돌고, 후륜축 중심이 그린 원의 지름을 잰다. 결과는 (서보 편차, 반지름)으로 `ServoMap`에 넣는다.
 
 ## 미확인 사항
