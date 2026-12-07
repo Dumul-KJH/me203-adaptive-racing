@@ -74,6 +74,36 @@ class TestHybrid(unittest.TestCase):
             states=np.column_stack([center+rng.normal(0,.035,16),np.zeros((16,3))])
             self.assertEqual(upcoming_turn_consensus(model,states),old(states))
 
+    def test_high_segment_profile_floor_only_on_supported_geometry(self):
+        from racing.field.angled_pace import SegmentFastPacePlan, FastPacePlan, PacedSupervisor
+        from racing.field.angled_race import AngledCalibration
+        from racing.interfaces import RangeSample, RangeStatus, SensorData
+        plan=SegmentFastPacePlan(straight_pct=100,corner_pct=80)
+        with self.assertRaises(ValueError):
+            FastPacePlan(straight_pct=100,corner_pct=80)
+        def z(l=.1655,r=.1726,f=.90):
+            def sample(d):
+                return RangeSample(1.,RangeStatus.TIMEOUT) if d is None else RangeSample(1.,RangeStatus.OK,d)
+            return SensorData(sample(l),sample(f),sample(r))
+        b=S(mode='ANGLED_PAIR',turn_dir=0,opening_side=0,near_wall=0)
+        inner=S(c=AngledCalibration(),debug=b,_lead_active=0,
+                _turn_started=.5,_exit_count=0,p=S(vehicle=S(max_steering_rad=.384)))
+        sup=S(pace=plan,inner=inner,debug=S(stop_reason=''),_preview_until=-1.,
+              _eligible_front=lambda *a:True,_arc_key=(1,.5),_arc_count=2,
+              _arc_pred=.17,_front_turn_clear=lambda *a:True)
+        def floor(base,target,sensors):
+            return PacedSupervisor._segment_cruise_floor(sup,base,target,'geometry_or_front_limit',sensors,1.,50.)[0]
+        self.assertEqual(floor(Cmd(.30,.02),30.,z()),50.)
+        self.assertEqual(floor(Cmd(0.,.02),0.,z()),0.)
+        self.assertEqual(floor(Cmd(.30,.02),30.,z(f=None)),30.)
+        self.assertEqual(floor(Cmd(.30,.02),30.,z(l=.08)),30.)
+        b.mode='ANGLED_CORNER';b.turn_dir=1;b.opening_side=1
+        self.assertEqual(floor(Cmd(.25,.35),40.,z(l=.6,r=.17)),50.)
+        sup._arc_count=0
+        self.assertEqual(floor(Cmd(.25,.35),25.,z(l=.6,r=.17)),25.)
+        sup._arc_count=2;b.near_wall=1
+        self.assertEqual(floor(Cmd(.25,.35),25.,z(l=.6,r=.17)),25.)
+
     def test_recorded_baseline_commands_are_preserved_on_map_failure(self):
         path=os.environ.get('ME203_V6_ARCHIVE')
         if not path: self.skipTest('optional actual V6 archive')
