@@ -5,10 +5,10 @@ from types import SimpleNamespace as S
 from dataclasses import replace
 from unittest.mock import patch
 from racing.interfaces import RangeSample,RangeStatus,SensorData,ControlCommand
-from racing.field.v2_control import V2Control,V2Safety,Nominal,PROFILES,LeftExitTaper,CornerSpeedAssist
+from racing.field.v2_control import V2Control,V2Safety,Nominal,PROFILES,LeftExitTaper,CornerSpeedAssist,max_approach_cap
 from racing.field.v2_trial import preflight,run,resolve,record_completion,make_on_green,OutputWatchdog
 from racing.field.angled_race import resolve_m1,AngledTuning,AngledCalibration
-from racing.field.angled_pace import corrected_copy,SegmentFastPacePlan
+from racing.field.angled_pace import corrected_copy,SegmentFastPacePlan,V23PacePlan
 from racing.field.hardware import open_hardware
 from racing.field.supervisor import SupervisorStop
 
@@ -336,3 +336,43 @@ class CornerSpeedAssistTests(unittest.TestCase):
         self.assertEqual(self.feed(),(self.base,''))
         self.sup._eligible_front=lambda *a:True;self.establish();self.sup._segment_front_slope=-2.
         self.assertEqual(self.feed(),(self.base,''))
+
+
+class V23Tests(unittest.TestCase):
+    def test_confirmed_37mm_is_runtime_copy_and_budget(self):
+        raw=json.loads(MEAS.read_text());old=json.dumps(raw,sort_keys=True)
+        data=corrected_copy(raw,confirmed_coast37=True)
+        self.assertEqual(json.dumps(raw,sort_keys=True),old)
+        self.assertEqual(next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)['coast_stop_m'],.037)
+        a=S(profile='V2-MAX',entry=None,straight=None,corner=None,measurements=MEAS,drive=False,pc_fake=True,accept_estimated=True,evidence=None)
+        p,hw,sp,smap,pace,entry,returned=resolve(a)
+        self.assertIsInstance(pace,V23PacePlan)
+        self.assertAlmostEqual(pace.budget(30)[1],.1685)
+        self.assertAlmostEqual(pace.budget(100)[1],.389)
+        self.assertAlmostEqual(sp.front_stop_m,pace.budget(30)[1])
+        self.assertEqual(json.dumps(returned,sort_keys=True),old)
+        self.assertAlmostEqual(pace.front_recheck_confirm_m(100),.409)
+        self.assertGreater(pace.front_recheck_confirm_m(100),pace.budget(100)[1])
+        with self.assertRaises(ValueError):replace(pace,coast100_user_m=.0025)
+
+    def test_max_approach_only_caps_and_uses_real_distinct_echoes(self):
+        p=V23PacePlan(straight_pct=100,corner_pct=80)
+        def cap(index,data=z(1),wheel=0.,**kw):
+            flags=dict(left_open=False,special=False,opening_event=False,approach_closing=False);flags.update(kw)
+            return max_approach_cap(p,index,data,1.,wheel,0.,**flags)[0]
+        self.assertEqual(cap(2),70.)
+        self.assertEqual(cap(1),100.)
+        self.assertEqual(cap(1,z(1,l=None)),80.)
+        self.assertEqual(cap(1,z(1,f=.75)),80.)
+        self.assertEqual(cap(1,wheel=.2),80.)
+        self.assertEqual(cap(1,opening_event=True),80.)
+        self.assertEqual(cap(1,approach_closing=True),80.)
+        self.assertEqual(cap(1,special=True),80.)
+        self.assertEqual(max_approach_cap(replace(p,straight_pct=80,corner_pct=60),2,z(1),1.,0.,0.,False,False,False,False)[0],80.)
+
+    def test_new_budget_cannot_bypass_raw_contact_or_front_gate(self):
+        p,hw,sp,smap,_=settings()
+        pace=V23PacePlan(straight_pct=100,corner_pct=80)
+        for data,reason in ((z(1,f=.3114),'FRONT_CLEARANCE'),(z(1,l=.04),'SIDE_CONTACT_LEFT')):
+            guard=V2Safety(Nominal(p),replace(sp,side_contact_m=.05),pace)
+            with self.assertRaisesRegex(SupervisorStop,reason):guard.apply(ControlCommand(.25,.2),data,1.,100.)

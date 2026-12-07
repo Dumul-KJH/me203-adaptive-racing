@@ -6,7 +6,7 @@ from dataclasses import asdict,replace
 from pathlib import Path
 from racing.interfaces import RangeSample,RangeStatus,SensorData
 from racing.field.angled_race import resolve_m1,AngledTuning
-from racing.field.angled_pace import SegmentFastPacePlan,corrected_copy
+from racing.field.angled_pace import V23PacePlan,corrected_copy
 from racing.field.hardware import open_hardware,Hardware
 from racing.field.hooks import RecordingCarProxy,RecordingSonar,sensor_columns,servo_duty_fn
 from racing.field.recorder import RunRecorder,new_run_dir
@@ -47,10 +47,10 @@ def resolve(args):
     if not (entry in (30,50,60,80) and 30<=straight<=100 and 25<=corner<=min(80,straight) and entry<=straight):raise ValueError('invalid duty caps')
     raw=json.loads(args.measurements.read_text())
     if raw.get('v2_synthetic_fixture') and not args.pc_fake:raise ValueError('synthetic fixture is PC fake only')
-    data=corrected_copy(raw)
-    p,hw,sp,smap=resolve_m1(data,AngledTuning())
+    data=corrected_copy(raw,confirmed_coast37=True)
+    p,hw,sp,smap=resolve_m1(data,AngledTuning(),confirmed_coast37=True)
     row=next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)
-    pace=SegmentFastPacePlan(straight_pct=straight,corner_pct=corner,speed30_mps=row['speed_mps'],cycle_s=data['ultrasonic']['cycle_period_s'],read_p95_s=data['ultrasonic']['read_ms_p95']/1000.,early_turn_enabled=1,age_prediction=1)
+    pace=V23PacePlan(straight_pct=straight,corner_pct=corner,speed30_mps=row['speed_mps'],cycle_s=data['ultrasonic']['cycle_period_s'],read_p95_s=data['ultrasonic']['read_ms_p95']/1000.,early_turn_enabled=1,age_prediction=1)
     # The largest reserve must fit inside the measured reliable range.
     if pace.budget(straight)[1]+.15>=data['ultrasonic']['max_range_m']:raise ValueError('profile braking reserve exceeds usable sonar range')
     if straight>30 and args.drive and not args.accept_estimated:raise ValueError('high caps require --accept-estimated (speed/coast estimates unverified)')

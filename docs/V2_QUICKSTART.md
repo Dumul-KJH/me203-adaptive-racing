@@ -197,3 +197,30 @@ S handoff or local path command, increase PWM, confirm a turn exit, or change
 raw contact/near/stale/watchdog gates. `exit_taper_relief` logs the curvature
 reduction (0 to 0.40). Test FIRST at the same caps before any speed upgrade.
 Replay on previous observations is command comparison, not closed-loop proof.
+
+## V2.3: confirmed coast calibration and MAX approach pacing
+
+Operator confirmed 37 mm PWM-zero coast at 30% on 2026-12-07. V2.3
+uses 0.037 m in a run-local corrected copy and in the pace plan; the raw
+measurement file and its digest remain untouched for evidence provenance.
+The 80/100% coast entries are provisional floors of 0.037 m, not measured
+upper bounds. High-duty speed estimates and the 0.5 s recent-duty envelope
+remain unchanged. Measure braking at the intended cap in a clear controlled
+area before authorizing high-speed runs. Never lower the raw collision gate
+based on a PWM command alone.
+
+The stopped front recheck's arbitrary 0.52 m terminal threshold becomes
+max(0.40 m, current raw braking budget + 0.02 m) for V2.3 only; recovery still
+requires the existing genuine >0.55 m echoes, elapsed wait, and raw gates.
+The front approach horizon is 0.30 s. MAX caps the internal C3 approach hint
+at 70% (not a guaranteed physical corner ID), and only allows >80% on
+clear centred paired fresh echoes with low steering and no opening/closing
+cue. The cap never increases PWM or bypasses safety. Side contact, watchdog,
+raw front stop, and freshness rules are unchanged. The prior V2.2 branch is
+preserved separately. Revalidate FAST after the coast correction.
+
+Fixed-observation replay using recorded applied PWM retains both old MAX
+stops; replay using the new command history avoids the recorded terminal
+samples, but is not closed-loop or measured stopping-distance proof. The
+V2.2 FAST log replays through the final recorded sample. Physical testing
+is still required.

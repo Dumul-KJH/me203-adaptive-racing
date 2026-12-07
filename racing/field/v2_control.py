@@ -9,7 +9,7 @@ from scipy.spatial import cKDTree
 from racing.interfaces import ControlCommand,STOP_REQUEST,TrackState,RangeStatus
 from racing.fusion.controller import StepDebug
 from racing.field.angled_race import AngledCalibration,AngledSupervisor,AngledController,nominal_outer_clearance
-from racing.field.angled_pace import PacedSupervisor
+from racing.field.angled_pace import PacedSupervisor,V23PacePlan
 from racing.field.corner_flow import CornerFlow
 from racing.field.segment_hybrid_trial import FieldController
 from racing.field.segment_runtime import EntryRacelineShadow
@@ -133,6 +133,29 @@ class CornerSpeedAssist:
         if target<=100.*cmd.motor_pwm or not sup._eligible_front(f,now,max(target,recent),.15):
             self.veto='target_or_budget';return cmd,''
         self.veto='';return ControlCommand(target/100.,cmd.steering_rad),candidate[1]
+
+
+def max_approach_cap(pace,corner_index,z,now,previous_wheel,nominal_wheel,
+                     left_open,special,opening_event,approach_closing):
+    """Speed-only route hint plus real-echo gate; never authorizes motion."""
+    cap=pace.straight_pct
+    if not isinstance(pace,V23PacePlan) or cap<=80:
+        return cap,''
+    # Both MAX failures were preceded by a high-duty approach on hint C3.
+    # The front remained wide until the ray changed walls. Limit BEFORE
+    # the opening. Hint need not be an exact physical corner label.
+    if corner_index==2:
+        return min(cap,70.),'max_c3_approach_cap'
+    l,f,r=z.left,z.front,z.right
+    if not (all(q.fresh(now,.12) for q in (l,f,r))
+            and .13<=l.distance_m<=.25 and .13<=r.distance_m<=.25
+            and abs(l.distance_m-r.distance_m)<=.07
+            and abs(l.captured_at_s-r.captured_at_s)<=.10
+            and abs(previous_wheel)<=.12 and abs(nominal_wheel)<=.12
+            and f.distance_m>.80 and not left_open and not special
+            and not opening_event and not approach_closing):
+        return min(cap,80.),'max_unconfirmed_straight_cap'
+    return cap,''
 
 
 class V2Control:
@@ -352,6 +375,11 @@ class V2Control:
         if all(a.fresh(now,.18) and a.distance_m<.09 for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
         if l.fresh(now,.18) and l.distance_m<.09:cmd=ControlCommand(min(cmd.motor_pwm,.25),min(cmd.steering_rad,-.7*self.p.vehicle.max_steering_rad))
         if r.fresh(now,.18) and r.distance_m<.09:cmd=ControlCommand(min(cmd.motor_pwm,.25),max(cmd.steering_rad,.7*self.p.vehicle.max_steering_rad))
+        cap,why=max_approach_cap(self.pace,self.corner_index,z,now,previous_wheel,
+            cmd.steering_rad,left_open,self.special,opening_event,approach_closing)
+        if 100.*cmd.motor_pwm>cap:
+            cmd=ControlCommand(cap/100.,cmd.steering_rad)
+            self.debug.update(max_approach_cap_pct=cap,max_approach_reason=why)
         angle=float(np.clip(cmd.steering_rad,previous_wheel-6*dt,previous_wheel+6*dt))
         angle=float(np.clip(angle,-self.p.vehicle.max_steering_rad,self.p.vehicle.max_steering_rad))
         accel=100.

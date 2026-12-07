@@ -9,7 +9,7 @@
     "config/target_tune.exam.json": "fe1ae270b2dce589b1669e8e0c18cb1765a2753c56353f47caa3183bde30067c",
     "config/target_tune.fast.json": "3196df88b5057cde22bbf954c3f61378e6224988d65e67de3d48c6e54df57b9e",
     "config/target_tune.priority.json": "79ff47ac5ac90cfaccba281359018aa74f7b439ffba596b272865cd7c2b03b8c",
-    "docs/V2_QUICKSTART.md": "241cec21ca7776abc407478c740c33a2414fa1c8b635bf7eefb1e8bedbef3033",
+    "docs/V2_QUICKSTART.md": "cb554ad64381e605694ae853fcf012b916a95d2d28a555a8f1f7c2eb55f56bda",
     "racing/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "racing/control/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "racing/control/config.py": "91ec661d0f4c3cf68530f3acb83490cab4b36b3e9ba2bf3736b9d69e48148947",
@@ -21,8 +21,8 @@
     "racing/course/line_tracing_low_mount.py": "1d0cad59dfa9ac6bbe9e204fbcba0fbe64f09a9bc71daa3c5f2ec606d3352fe0",
     "racing/field/__init__.py": "97ba159f0a604edff8c092829a457a6ec1b6589c3c2e2db98ab2509de22f1fc3",
     "racing/field/analysis.py": "5db55ff0dda1f71ed824e481611d8503a5ae41215605180d8b941bc616d4a1d9",
-    "racing/field/angled_pace.py": "77b6af40651862f4ae87e32fb73f05b3294c28ea3d65992b036c7af36c6e1bcc",
-    "racing/field/angled_race.py": "08bdc4f520c776885c68b0dcea84ec0ddcc632561cfa646cf7fb6d6dfcd248fb",
+    "racing/field/angled_pace.py": "efab5014fe03e98dfb5120f49872c9b1f326c493aca3e924e57360a21808422f",
+    "racing/field/angled_race.py": "75c22630d75fa61d10842d4b7b5a23b616a563167a51ec2abd55cbb589e58f28",
     "racing/field/angled_replay.py": "23b99b50daf6e1ad23e906ac66f206c3dc1c15c33ec7b380dae0f2d6277f3509",
     "racing/field/arc_candidates.py": "d1c6f8ec6e8aed6c05bbd635deeb852f922e77a245895cee2946e433ba4d88a5",
     "racing/field/arc_video_replay.py": "42fbfd6c4044473196dfc7d8c797823d4b14159094f92d41e39da299467ff424",
@@ -69,8 +69,8 @@
     "racing/field/target_tune.py": "86583ee1aa8add164e0aceb65d5e6934d9fd680b3d4afb4b9b8ac092487f1ea5",
     "racing/field/test_day_review.py": "a7ac5287d3bf776e9ab899fbf39222a130e4b0ce7a7c8e8789ea379d0867dcf3",
     "racing/field/test_run_audit.py": "f179607f5dc8ef5f9be4714b61f15ac1acbb6f76978dccb39048f33ea478801e",
-    "racing/field/v2_control.py": "634ff6440c5194072a1eb69106a1c13366f745ebc93000d1577de5a387605408",
-    "racing/field/v2_trial.py": "45fd2e40e740389e2d8760c4c1603f62cf8aa93e1cdfa8a13d8bd86ecc721df2",
+    "racing/field/v2_control.py": "342a1b13ce69164390abbc82cd91ba8b0ca6721f1d2f51bdc77140c1b4ff719a",
+    "racing/field/v2_trial.py": "4b2030f085e93634add01f3f44361d2e1b0aebd36b697676e9cba0582e24bd7e",
     "racing/fusion/__init__.py": "dc7ba257cd6b1842962c7b92228b8f83289e29e520ef47a4ab9279d7e66db233",
     "racing/fusion/boundary.py": "4ea7a8165e526fd12fe30b3b7fc9bf47c420a764e7e06312860be4adb6c4240d",
     "racing/fusion/camera_model.py": "f8c4238bb82d9139ef5bd6fe71d3303345eaa815d42631b3e91393b318ed94cf",
@@ -218,7 +218,7 @@
     "tests/test_temporal_arc_control.py": "c69efc8282073baef424b0df4672e80b894f194afb07736fbee331212013be26",
     "tests/test_test_day_review.py": "dd5ab5b9e3cb73b3f8feb64ddcac5838796a1215b97928af550a74c0bdd3d755",
     "tests/test_track_topology.py": "bea0de882fae987ab5ff0dfd9950937f7e4622740e5de326d40be70586a5811e",
-    "tests/test_v2_field.py": "c85c9c8322336142f76881794e2b9bc1e1b757b43bdfc1848b9785594aeef3fd"
+    "tests/test_v2_field.py": "3a31aca81e7f37e73d6451e0b4c1e316123218865fdadadf2b6dc1a9ad46a53b"
   },
   "profiles": {
     "V2-FIRST": [
