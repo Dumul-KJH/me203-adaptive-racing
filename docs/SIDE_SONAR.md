@@ -191,7 +191,7 @@ python3 -m racing.side_sonar.run --drive --from-line --curve-follow --recover-li
 |---|---|---|---|
 | 12 V | `d9a8222` | 12 V 마지막 버전. 전압 보정 없음, S 조향 풀기 1.0 | `git checkout d9a8222` 후 기존 명령 그대로 |
 | 13 V | `bd7dd89` | 13 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 (1단계) | `git checkout bd7dd89` 후 기존 명령 그대로(기본 13 V) |
-| 14 V | 브랜치 최신 | 14 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 + S 전환 앞당김 (2단계) | 기존 명령 그대로(기본 14 V) |
+| 14 V | `5463aba` | 14 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 + S 전환 앞당김 (2단계) | `git checkout 5463aba` 후 기존 명령 그대로(기본 14 V) |
 
 - 최신 코드에서 `--battery-v 13`은 `bd7dd89`와 같은 duty, 라인 감속, S 규칙으로 돈다.
 - 최신 코드에서 `--battery-v 12`는 duty와 속도 모델은 12 V와 같지만 S 조향 풀기는 0.7이다. 12 V 상태를 정확히 되돌리려면 `d9a8222`로 checkout한다.
