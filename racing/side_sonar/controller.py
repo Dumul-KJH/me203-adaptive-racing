@@ -260,6 +260,16 @@ class SideSonarController:
             return t.corner_duty_by_corner[self.corner_number - 1]
         return t.corner_duty
 
+    def _handover_open(self, outer: SideTracker) -> bool:
+        """The outer side of the current bend has opened (S handover). Like a straight
+        opening, a streak that relies on TIMEOUT readings needs more of them: dropped
+        echoes come in pairs often enough at a 20 ms update."""
+        t = self.t
+        need = t.open_samples
+        if any(r.status == RangeStatus.TIMEOUT for r in list(outer.history)[-need:]):
+            need = max(need, t.open_samples_timeout)
+        return outer.streak(self._is_open, self.corner_started_s) >= need
+
     def _s_bend_follows(self, direction: int) -> bool:
         """True when the next corner turns the other way with (almost) no straight between."""
         if self.next_index is None:
@@ -419,7 +429,7 @@ class SideSonarController:
             follow = self._expected(1)
             s_bend = self._s_bend_follows(s)
             if ((follow is None or s_bend)
-                    and outer.streak(self._is_open, self.corner_started_s) >= t.open_samples
+                    and self._handover_open(outer)
                     and self._fresh_wall(inner, now_s) is not None):
                 self._finish_corner()
                 event = (event + " " if event else "") + "corner_exit " + self._enter_corner(now_s, -s)
