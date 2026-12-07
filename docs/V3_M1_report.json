@@ -1,0 +1,284 @@
+{
+  "training": {
+    "control_sha256": "2f6b1ad5ad31612d8dec77599859ca78ecd551cb3ffa26523924043b56a043ed",
+    "profile": "V2-FAST",
+    "rows": 1855,
+    "end": "ctrl-c"
+  },
+  "validation": {
+    "control_sha256": "554b6778d43b05a6ff79156c153b688a83d0b865cb06c9e6d80a3b0d40fd356e",
+    "profile": "V2-FAST",
+    "rows": 1960,
+    "end": "ctrl-c"
+  },
+  "training_landmarks": {
+    "transitions": 35,
+    "right_anchors": 3
+  },
+  "phase_model": {
+    "5:turn": {
+      "count": 3,
+      "median_m": 0.41332153697143037,
+      "low_m": 0.2595002827888806,
+      "high_m": 0.6486405926263193
+    },
+    "5:after": {
+      "count": 3,
+      "median_m": 1.6583603306837071,
+      "low_m": 1.1237179022459967,
+      "high_m": 2.1231773076264218
+    },
+    "6:turn": {
+      "count": 2,
+      "median_m": 0.6673011163104784,
+      "low_m": 0.49472230871638867,
+      "high_m": 0.8437156095822149
+    },
+    "6:after": {
+      "count": 2,
+      "median_m": 0.7140983055174444,
+      "low_m": 0.5295636363147543,
+      "high_m": 0.9026397032690203
+    },
+    "1:turn": {
+      "count": 2,
+      "median_m": 0.7603009468551889,
+      "low_m": 0.5274329809459508,
+      "high_m": 1.021697398894721
+    },
+    "1:after": {
+      "count": 2,
+      "median_m": 2.905900418020717,
+      "low_m": 2.1655536020349917,
+      "high_m": 3.6554950416601395
+    },
+    "2:turn": {
+      "count": 2,
+      "median_m": 0.5624539851599157,
+      "low_m": 0.4133500902281454,
+      "high_m": 0.7172181458528805
+    },
+    "2:after": {
+      "count": 2,
+      "median_m": 1.569122847471567,
+      "low_m": 1.1574373685989052,
+      "high_m": 1.9937448376807423
+    },
+    "3:turn": {
+      "count": 2,
+      "median_m": 0.61836501159622,
+      "low_m": 0.44955317772825915,
+      "high_m": 0.7966572327767849
+    },
+    "3:after": {
+      "count": 2,
+      "median_m": 0.6324632255545937,
+      "low_m": 0.42144497082481325,
+      "high_m": 0.8787497791784621
+    },
+    "4:turn": {
+      "count": 2,
+      "median_m": 0.6079685103086392,
+      "low_m": 0.42199438751792284,
+      "high_m": 0.8165972965750599
+    },
+    "4:after": {
+      "count": 2,
+      "median_m": 0.2077199176785621,
+      "low_m": 0.12016369439703303,
+      "high_m": 0.3190269702013502
+    }
+  },
+  "heldout": {
+    "rows": 1960,
+    "counts": {
+      "baseline_stop": 12,
+      "untrained_or_unsynchronized": 628,
+      "echo_unavailable": 389,
+      "progress_ambiguous": 443,
+      "raw_geometry_gate": 138,
+      "shadow_candidate": 50,
+      "reference_mismatch": 159,
+      "phase_inconsistent": 141
+    },
+    "landmarks": {
+      "transitions": 38,
+      "right_anchors": 3
+    },
+    "heldout_phases": 23,
+    "command_distance_mae_m": 0.3116919997805,
+    "interval_misses": 8,
+    "phase_travel_m": {
+      "5:turn": [
+        0.39519382906531475,
+        0.4545629803667263,
+        0.5970040613931007
+      ],
+      "5:after": [
+        1.694750386139474,
+        1.5667040581132463
+      ],
+      "6:turn": [
+        0.7301298011754475,
+        0.6665317661747115
+      ],
+      "6:after": [
+        0.6134401204432481,
+        0.7055984609598431
+      ],
+      "1:turn": [
+        0.8938979433788173,
+        0.7335556776042061
+      ],
+      "1:after": [
+        2.859474429536678,
+        0.3920101803639381
+      ],
+      "2:turn": [
+        0.7707965604313506,
+        0.05351080318191672
+      ],
+      "2:after": [
+        1.410848325390367,
+        2.3367025576173797
+      ],
+      "3:turn": [
+        0.17685357519721925,
+        0.722700944555324
+      ],
+      "3:after": [
+        0.061337164027038336,
+        1.4979482399157653
+      ],
+      "4:turn": [
+        0.3866638587261286,
+        0.6654688586570778
+      ]
+    },
+    "physical_pose_verified": false,
+    "actuation_enabled": false
+  },
+  "reference": {
+    "schema": 1,
+    "advisory_only": true,
+    "width_m": 0.42,
+    "center_length_m": 11.427974605673443,
+    "length_m": 11.199387923362233,
+    "sampled_clearance_m": 0.07904616742493173,
+    "steering_ratio": 0.9306615503925331,
+    "phase_bounds": {
+      "1:turn": [
+        0.78,
+        1.3769026041820607
+      ],
+      "1:after": [
+        1.3769026041820607,
+        4.50490260418206
+      ],
+      "2:turn": [
+        4.50490260418206,
+        5.101805208364121
+      ],
+      "2:after": [
+        5.101805208364121,
+        6.661805208364122
+      ],
+      "3:turn": [
+        6.661805208364122,
+        7.258707812546183
+      ],
+      "3:after": [
+        7.258707812546183,
+        8.040707812546183
+      ],
+      "4:turn": [
+        8.040707812546183,
+        8.653889907018783
+      ],
+      "4:after": [
+        8.653889907018783,
+        8.653889907018783
+      ],
+      "5:turn": [
+        8.653889907018783,
+        9.267072001491384
+      ],
+      "5:after": [
+        9.267072001491384,
+        10.831072001491384
+      ],
+      "6:turn": [
+        10.831072001491384,
+        11.427974605673445
+      ],
+      "6:after": [
+        11.427974605673445,
+        12.207974605673444
+      ]
+    },
+    "model_only": true,
+    "actuation_enabled": false,
+    "dynamics": {
+      "vmax_mps": 1.45,
+      "lateral_mps2": 2.0,
+      "accel_mps2": 2.0,
+      "brake_mps2": 3.0
+    },
+    "lap_s": 8.931218259040236,
+    "three_laps_s": 26.793654777120707,
+    "constant_speed_lower_bound_s": 23.171147427646,
+    "required_mean_speed_25s_mps": 1.343926550803468
+  },
+  "model_sweep": [
+    {
+      "dynamics": {
+        "vmax_mps": 1.45,
+        "lateral_mps2": 1.0,
+        "accel_mps2": 2.0,
+        "brake_mps2": 3.0
+      },
+      "three_laps_s": 33.973214420886265,
+      "constant_speed_lower_bound_s": 23.171147427646
+    },
+    {
+      "dynamics": {
+        "vmax_mps": 1.45,
+        "lateral_mps2": 2.0,
+        "accel_mps2": 2.0,
+        "brake_mps2": 3.0
+      },
+      "three_laps_s": 26.793654777120707,
+      "constant_speed_lower_bound_s": 23.171147427646
+    },
+    {
+      "dynamics": {
+        "vmax_mps": 1.45,
+        "lateral_mps2": 3.0,
+        "accel_mps2": 2.0,
+        "brake_mps2": 3.0
+      },
+      "three_laps_s": 24.219054284093904,
+      "constant_speed_lower_bound_s": 23.171147427646
+    },
+    {
+      "dynamics": {
+        "vmax_mps": 1.45,
+        "lateral_mps2": 4.0,
+        "accel_mps2": 2.0,
+        "brake_mps2": 3.0
+      },
+      "three_laps_s": 23.25755049345971,
+      "constant_speed_lower_bound_s": 23.171147427646
+    },
+    {
+      "dynamics": {
+        "vmax_mps": 1.45,
+        "lateral_mps2": 6.0,
+        "accel_mps2": 2.0,
+        "brake_mps2": 3.0
+      },
+      "three_laps_s": 23.171147427645995,
+      "constant_speed_lower_bound_s": 23.171147427646
+    }
+  ]
+}

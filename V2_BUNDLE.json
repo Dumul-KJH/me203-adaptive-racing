@@ -10,6 +10,8 @@
     "config/target_tune.fast.json": "3196df88b5057cde22bbf954c3f61378e6224988d65e67de3d48c6e54df57b9e",
     "config/target_tune.priority.json": "79ff47ac5ac90cfaccba281359018aa74f7b439ffba596b272865cd7c2b03b8c",
     "docs/V2_QUICKSTART.md": "7de521594bc33ee592b7fed04eda96183e2850a30639343c37f6e64e127e5a3f",
+    "docs/V3_M1.md": "dc422d31a97c1a4ba09d311a533a7f76d75fd4df380ce5883408174f90e6c45d",
+    "docs/V3_M1_report.json": "61b50eca1c7c53fa940c1fa83ef7d1aee396b236004fb6ba6560621ce8748c0b",
     "racing/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "racing/control/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "racing/control/config.py": "91ec661d0f4c3cf68530f3acb83490cab4b36b3e9ba2bf3736b9d69e48148947",
@@ -149,6 +151,7 @@
     "racing/simulation/topology_replay.py": "69d9f2ef1aaa89fe4d5a7fcdd2fd78db3c2102f7b03a8f8ef6133dc91c0540c2",
     "racing/simulation/track_topology.py": "1e106ea9e4828b23fb442cf68b0a233bdd72ff7b8db4e5d6e7aebe3dbbc75427",
     "racing/simulation/tracks.py": "8a54fbf6d60229aaa45136206aa7119024bbe16cfdfee6d979b360c479850329",
+    "racing/simulation/v3_course.py": "4cc700278e16f66601d02696a0c4a0b1421039a2b7aa5af9f4d03f12c3f415d6",
     "racing/simulation/vehicle.py": "045939b6e23c7f7fb4e4a56a8edfe7f56d582b12ed7cde1ff425033ac34ae8c2",
     "scripts/local_corner_station.py": "6d9530a746a4ac513d2a8e8704db8e416679e2a94884e7f30c8075b590694f24",
     "scripts/preserve_pi_trial.py": "2617411499b45a655724e1d6c7dc146794b51ef92100249ddeaff5bf4de5123b",
@@ -218,7 +221,8 @@
     "tests/test_temporal_arc_control.py": "c69efc8282073baef424b0df4672e80b894f194afb07736fbee331212013be26",
     "tests/test_test_day_review.py": "dd5ab5b9e3cb73b3f8feb64ddcac5838796a1215b97928af550a74c0bdd3d755",
     "tests/test_track_topology.py": "bea0de882fae987ab5ff0dfd9950937f7e4622740e5de326d40be70586a5811e",
-    "tests/test_v2_field.py": "06b7e1ef901bdf32870b1b660343bbb9a41090e47bb642fa7b7a08eeaf7b2921"
+    "tests/test_v2_field.py": "06b7e1ef901bdf32870b1b660343bbb9a41090e47bb642fa7b7a08eeaf7b2921",
+    "tests/test_v3_course.py": "87c6fc65ceec08be56de531ed313ffb4936f7bbbf007f34522fca4fbc90c26f8"
   },
   "profiles": {
     "V2-FIRST": [
