@@ -136,7 +136,7 @@ class Tuning:
     handover_rising_m: float = 0.15
     # Before the S handover, once the inner beam sees the next bend's outer wall, the
     # curvature is capped here so the reversal starts earlier (None = no cap).
-    s_unwind_curvature: Optional[float] = None
+    s_unwind_curvature: Optional[float] = 1.0
     handover_hold_s: float = 0.5
 
     # ---- speed (duty %) ----
