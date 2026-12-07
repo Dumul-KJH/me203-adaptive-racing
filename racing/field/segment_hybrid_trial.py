@@ -14,7 +14,7 @@ import time
 
 from racing.interfaces import ControlCommand, RangeSample, RangeStatus, SensorData, STOP_REQUEST, TrackState
 from racing.field.angled_race import AngledCalibration, AngledController, AngledSupervisor, AngledTuning, resolve_m1
-from racing.field.angled_pace import FastPacePlan, PacedSupervisor, corrected_copy
+from racing.field.angled_pace import FastPacePlan, SegmentFastPacePlan, PacedSupervisor, corrected_copy
 from racing.field.segment_entry import EntrySync
 from racing.field.segment_narrow_entry import NarrowEntryController, NARROW_RAW_MIN
 from racing.field.supervisor import SupervisorStop
@@ -175,8 +175,8 @@ def main(argv=None):
     ap.add_argument("--drive",action="store_true")
     ap.add_argument("--pc-fake",action="store_true")
     ap.add_argument("--shadow",action="store_true",help="log new estimator without applying its commands")
-    ap.add_argument("--straight",type=int,choices=(30,40,50,60,70,80),default=30)
-    ap.add_argument("--corner",type=int,choices=(25,30,35,40,45,50),default=25)
+    ap.add_argument("--straight",type=int,choices=(30,40,50,60,70,80,90,100),default=30)
+    ap.add_argument("--corner",type=int,choices=(25,30,35,40,45,50,55,60,70,80),default=25)
     ap.add_argument("--entry-cap",type=int,choices=(30,50,60,80),default=30)
     ap.add_argument("--seconds",type=float,default=12.)
     ap.add_argument("--accept-estimated",action="store_true")
@@ -185,6 +185,11 @@ def main(argv=None):
     args=ap.parse_args(argv)
     if not 1<=args.seconds<=120 or args.corner>args.straight:
         ap.error("invalid time or duty profile")
+    high_segment=args.mode=="segment" and (args.straight>80 or args.corner>50)
+    if args.mode!="segment" and (args.straight>80 or args.corner>50):
+        ap.error("high caps require segment mode")
+    if high_segment and not args.accept_estimated:
+        ap.error("high segment caps require --accept-estimated")
     if args.mode=="entry" and (args.straight!=30 or args.corner!=25):
         ap.error("entry-only trials require 30/25")
     if args.entry_cap>args.straight or (args.mode not in ("raceline","segment") and args.entry_cap!=30):
@@ -197,7 +202,8 @@ def main(argv=None):
     data=corrected_copy(json.loads(args.measurements.read_text()))
     p,hwparams,sp,smap=resolve_m1(data,AngledTuning())
     row=next(r for r in data["motor"]["speed_table"] if r["duty_pct"]==30)
-    pace=FastPacePlan(straight_pct=args.straight,corner_pct=args.corner,
+    plan_type=SegmentFastPacePlan if high_segment else FastPacePlan
+    pace=plan_type(straight_pct=args.straight,corner_pct=args.corner,
         speed30_mps=float(row["speed_mps"]),cycle_s=float(data["ultrasonic"]["cycle_period_s"]),
         read_p95_s=float(data["ultrasonic"]["read_ms_p95"])/1000.,
         early_turn_enabled=1,early_turn_v2_enabled=0,exit_flow_enabled=0,adaptive_exit_enabled=0)
