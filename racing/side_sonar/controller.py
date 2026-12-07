@@ -135,7 +135,9 @@ class SideSonarController:
                  finish_after_corners: Optional[int] = None, finish_straight_s: float = 0.0,
                  first_straight_m: Optional[float] = None):
         """start_corner: the first corner ahead (1..6). first_straight_m: rough distance
-        from the start to that corner (default: the full straight before it)."""
+        from the start to that corner. Default None: unknown (the race starts after
+        line tracing at no fixed point), so the first straight uses no dead-reckoned
+        distance: no TIMEOUT gating and approach duty until the first corner."""
         problems = config.problems()
         if problems:
             raise ValueError("; ".join(problems))
@@ -147,8 +149,7 @@ class SideSonarController:
         self.map = SteeringMap(config.servo, config.vehicle.wheelbase_m)
         self.order = config.course.order
         self.half_width = config.course.track_width_m / 2
-        self.first_straight_m = (config.course.straight_before_m[start_corner - 1]
-                                 if first_straight_m is None else first_straight_m)
+        self.first_straight_m = first_straight_m
         self.finish_after_corners = finish_after_corners
         self.finish_straight_s = finish_straight_s
         self.left, self.right = SideTracker(), SideTracker()
@@ -286,6 +287,7 @@ class SideSonarController:
                 and self.cfg.course.straight_before_m[following] <= self.t.s_bend_max_straight_m)
 
     def _expected_straight_m(self) -> Optional[float]:
+        """Prior length of the current straight; None when unknown (first straight, lost order)."""
         if self.next_index is None:
             return None
         if self.corners_done == 0:

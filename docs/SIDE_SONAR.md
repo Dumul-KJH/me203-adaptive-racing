@@ -116,7 +116,7 @@ E2 이전 속도 모델(100% = 1.45 m/s, 일정 감속 3 m/s²)의 현재 기본
    - PWM별 속도와 duty 0 감속(`SpeedModel`): E2로 측정함. 다시 잴 때는 `python3 -m racing.side_sonar.bench speed --duty D --run-s T --live`
    - ±60° 초음파의 TIMEOUT 비율과 코너 안 읽힘값
    - 실제 직선 길이(`straight_before_m`)
-   - 출발 위치(`--start-corner`, `--first-straight-m`)
+   - 출발 위치(`--start-corner`). 첫 직선(라인트레이싱 뒤 C1까지)은 출발점이 일정하지 않아서 기본으로 거리값을 쓰지 않는다. 이 구간에서는 TIMEOUT 거리 제한을 걸지 않고, 접근 duty로 달린다. 거리를 알면 `--first-straight-m`으로 줄 수 있다
 
 로그는 `logs/side_sonar/<시각>/`에 남고 git에 올리지 않는다.
 

@@ -184,7 +184,8 @@ def parse_args(argv=None):
     ap.add_argument("--laps", type=int, default=3, help="stop after this many laps (0 = no lap limit)")
     ap.add_argument("--start-corner", type=int, default=1, help="first corner ahead of the car (1..6)")
     ap.add_argument("--first-straight-m", type=float, default=None,
-                    help="rough distance from the start to the first corner (default: full straight)")
+                    help="rough distance from the start to the first corner "
+                         "(default: unknown, no distance-based logic until the first corner)")
     ap.add_argument("--finish-straight-s", type=float, default=0.5,
                     help="keep driving this long after the last corner before stopping")
     ap.add_argument("--max-run-s", type=float, default=120.0)

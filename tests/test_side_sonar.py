@@ -213,12 +213,21 @@ class CornerTest(unittest.TestCase):
         self.assertEqual(left_timeouts, CFG.tuning.open_samples_timeout)
 
     def test_timeout_corner_rejected_early_on_a_long_straight(self):
-        c = SideSonarController(CFG, start_corner=2)    # long straight (3.04 m) ahead
+        c = SideSonarController(CFG, start_corner=2, first_straight_m=3.04)   # long straight ahead
         drv = Driver(c)
         drv.run(4, *straight_ranges(-0.03))
         right = straight_ranges(-0.03)[1]
         drv.run(10, "timeout", right)
         self.assertEqual(c.mode, STRAIGHT)
+
+    def test_first_straight_after_line_tracing_has_no_distance_prior(self):
+        c = SideSonarController(CFG, start_corner=2)    # default: distance to C2 unknown
+        drv = Driver(c)
+        d = drv.run(4, *straight_ranges(-0.03))
+        self.assertLessEqual(d.duty_pct, CFG.tuning.approach_duty)
+        right = straight_ranges(-0.03)[1]
+        drv.run(10, "timeout", right)
+        self.assertEqual(c.mode, CORNER)                # TIMEOUT corner accepted at once
 
     def test_unexpected_side_needs_more_evidence(self):
         c, drv = self.straight()                        # next corner C1 is a left
