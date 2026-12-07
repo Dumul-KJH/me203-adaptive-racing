@@ -76,9 +76,13 @@ class HybridControl:
         from racing.field.supervisor import SupervisorStop
         self.history=[(t,d) for t,d in self.history if now-t<=self.pace.history_s]
         self.history.append((now,previous_duty))
-        # A confirmed first opening and physically plausible pair are enough
-        # to select the ordinary controller; not enough to claim map pose.
-        if (not self.normal_started and self.shadow.field_entry_open and returned_pair(z,now)):
+        # Reuse the proven entrance topology gate, NOT a single pair.
+        # field_corner_ready is set only after EntrySync has observed three
+        # distinct post-opening paired returns. Before that gate, the exact
+        # narrow/right-wall entry controller retains exclusive authority.
+        # This gate is independent of eventual PF registration.
+        if (not self.normal_started and self.shadow.field_entry_open
+                and self.shadow.field_corner_ready and returned_pair(z,now)):
             self._start_normal(now,previous_duty,previous_wheel)
         proposal=None
         if not self.shadow_disabled:
