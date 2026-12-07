@@ -198,7 +198,9 @@ raw contact/near/stale/watchdog gates. `exit_taper_relief` logs the curvature
 reduction (0 to 0.40). Test FIRST at the same caps before any speed upgrade.
 Replay on previous observations is command comparison, not closed-loop proof.
 
-## V2.3: confirmed coast calibration and MAX approach pacing
+## V2.3: coast calibration and MAX approach pacing
+
+Current authority: [COAST_CALIBRATION.md](COAST_CALIBRATION.md). Historical V2 backup branches may contain superseded values.
 
 V3 branch correction (2026-12-07): operator clarified coast at 30% is
 0.00037 m, while the earlier 0.0037 m refers to 100%. The raw measurement

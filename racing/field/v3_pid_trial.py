@@ -46,7 +46,7 @@ def main(argv=None):
         hw=open_hardware(args.pc_fake,dry=True,motor=False,sensors=NAMES,camera=False,max_range_m=1.,hw=hwparams)
         if hw.fake:hw.world.front_m=.95
         result=preflight(hw,p,sp,smap,pace,entry,probe=check)
-        result['pid_probe_max_ms']=result.pop('estimator_max_ms');print('PREFLIGHT:',json.dumps(result),flush=True)
+        result['pid_probe_max_ms']=result.pop('estimator_max_ms');result['coast_calibration_m']={'30':pace.coast30_user_m,'80_provisional':pace.coast80_user_m,'100':pace.coast100_user_m};print('PREFLIGHT:',json.dumps(result),flush=True)
     finally:
         if hw is not None:hw.close()
     if args.preflight:return 0

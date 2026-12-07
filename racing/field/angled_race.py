@@ -1002,10 +1002,11 @@ def resolve_m1(data, tuning):
                         max_steering_rad=maximum)
     # Only these vehicle/speed fields are used by AngledController. Do not
     # export these compatibility params as the actual new sensor geometry.
-    # User corrected the 30% coast measurement from 37 mm to 3.7 mm.
+    # Current operator correction: 0.37 mm (0.00037 m) at 30%.
+    # 3.7 mm (0.0037 m) belongs to 100%; see docs/COAST_CALIBRATION.md.
     # Never silently rewrite the user's local measurement file.
-    if math.isclose(float(row["coast_stop_m"]),.037,rel_tol=0.,abs_tol=1e-7):
-        raise ValueError("30% coast_stop_m still 0.037; user correction is 0.0037 m. Update local measurement with backup first.")
+    if any(math.isclose(float(row["coast_stop_m"]),obsolete,rel_tol=0.,abs_tol=1e-7) for obsolete in (.037,.0037)):
+        raise ValueError("Obsolete 30% coast_stop_m: current operator correction is 0.00037 m (0.37 mm); 0.0037 m belongs to 100%. Use a corrected copy; preserve original evidence.")
     vmax,stop,credit = low_speed_front_budget(
         float(row["speed_mps"]),float(row["coast_stop_m"]),
         float(data["ultrasonic"]["cycle_period_s"]),

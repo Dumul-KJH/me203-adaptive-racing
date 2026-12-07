@@ -44,6 +44,12 @@ class TestAngledPace(unittest.TestCase):
         self.assertEqual(data["motor"]["speed_table"][0]["coast_stop_m"],.0037)
         self.assertEqual(out["motor"]["speed_table"][0]["coast_stop_m"],.00037)
         self.assertAlmostEqual(self.pace.budget(30)[1],.113555)
+        self.assertEqual(self.pace.coast100_user_m,.0037)
+        self.assertEqual(self.pace.coast80_user_m,.0037)
+        for obsolete in (.037,.0037,.00037):
+            raw={"motor":{"speed_table":[{"duty_pct":30,"coast_stop_m":obsolete}]}}
+            self.assertEqual(corrected_copy(raw)["motor"]["speed_table"][0]["coast_stop_m"],.00037)
+            self.assertEqual(raw["motor"]["speed_table"][0]["coast_stop_m"],obsolete)
         self.assertGreater(self.pace.budget(100)[1],self.pace.budget(80)[1])
 
     def test_straight_requires_distinct_confirmations(self):

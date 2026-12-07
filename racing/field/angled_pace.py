@@ -1,6 +1,8 @@
 """Opt-in staged pacing on the successful 30% angled-sonar baseline.
 
-User-reported PWM-0 coast corrections: 0.37, 2, 2.5 mm at 30/80/100%.
+Current operator correction: 30%=0.37 mm, 100%=3.7 mm.
+80% is unmeasured; 3.7 mm is a provisional planning allowance.
+See docs/COAST_CALIBRATION.md; earlier numbers are superseded.
 80/100 speeds are old engineering estimates, NOT measured peak bounds.
 No sensor timing change, no modification of the legacy measurement file.
 """
@@ -32,8 +34,8 @@ class PacePlan:
     speed80_est_mps: float = 1.10
     speed100_est_mps: float = 1.45
     coast30_user_m: float = .00037
-    coast80_user_m: float = .002
-    coast100_user_m: float = .0025
+    coast80_user_m: float = .0037  # provisional, not a measured upper bound
+    coast100_user_m: float = .0037  # operator-reported
 
     def front_recheck_confirm_m(self,recent):
         return .52
@@ -188,17 +190,16 @@ class PaceDebug(SupervisedDebug):
     exit_flow_recenter_delta_m: float = 0.
 
 
-def corrected_copy(data, *, confirmed_coast3p7=False):
+def corrected_copy(data):
     """Return a run-local copy; preserve and record the previous raw number."""
     out=copy.deepcopy(data)
     rows=[r for r in out["motor"]["speed_table"] if r["duty_pct"]==30]
     if len(rows)!=1 or rows[0].get("coast_stop_m") not in (.037,.0037,.00037):
         raise ValueError("expected known 30% coast record; inspect measurement manually")
     old=rows[0]["coast_stop_m"]
-    rows[0]["coast_stop_m"]= .0037 if confirmed_coast3p7 else .00037
+    rows[0]["coast_stop_m"]= .00037
     out.setdefault("sources",{})["motor.speed_table.30.coast_stop_m"]=(
-        (f"User corrected 2026-12-07: 3.7 mm at 30%; original input {old} m" if confirmed_coast3p7
-         else f"User clarified 2026-12-07: 0.37 mm at 30%; original input {old} m; resolution unverified"))
+        f"User clarified 2026-12-07: 0.37 mm at 30%; original input {old} m; resolution unverified")
     return out
 
 
@@ -1256,7 +1257,7 @@ def main(argv=None):
     tuning=AngledTuning()
     resolve_m1(data,tuning)
     print("PACED: provisional motion model, no camera. Original file unchanged.")
-    print("Coast user correction: 30=0.37 mm, 80=2 mm, 100=2.5 mm.")
+    print("Coast calibration: 30=0.37 mm, 80=3.7 mm (provisional), 100=3.7 mm (operator-reported).")
     print(f"Straight cap {pace.straight_pct:g}%, corner cap {pace.corner_pct:g}%; fast={args.fast}, acceleration={pace.accel_pct_s:g} pct/s.")
     if args.fast:
         print(f"FAST V{8 if (pace.adaptive_exit_enabled or pace.early_turn_v2_enabled) else (7 if pace.exit_flow_enabled else (6 if pace.early_turn_enabled else 5))}: side_recheck={pace.side_recheck_enabled}, front_recheck={pace.front_recheck_enabled}, corner_preview={pace.corner_preview_enabled}, phased_corner={int(pace.corner_pct>40)}, early_turn={pace.early_turn_enabled}, exit_flow={pace.exit_flow_enabled}, adaptive_exit={pace.adaptive_exit_enabled}, early_turn_v2={pace.early_turn_v2_enabled}")

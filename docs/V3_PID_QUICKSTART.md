@@ -18,7 +18,9 @@ outer/front evidence. Index is advisory, not a verified lap or position.
 Unknown outer geometry is capped at low pace; front timeout cannot authorize
 high speed. This is not a certified collision-free path tracker.
 
-30% coast 0.37 mm, 100% reported 3.7 mm, 80% provisional 3.7 mm;
+Authoritative correction: [COAST_CALIBRATION.md](COAST_CALIBRATION.md).
+30% coast 0.37 mm (0.00037 m), 100% reported 3.7 mm (0.0037 m),
+80% provisional 3.7 mm (not measured);
 actual high-duty speed/deceleration bounds remain unverified. Measure on a
 clear controlled area first. Only use the normal start pose, empty track,
 and operator ready to cut motor power. First test below full output at the
