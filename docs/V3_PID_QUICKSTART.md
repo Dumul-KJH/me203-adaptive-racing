@@ -75,8 +75,14 @@ the full dynamic budget plus its margin, and the velocity/echo-age bound
 is unchanged. Narrow-entry and motor-off preflight checks are unchanged;
 `profile_reserve_m` is still the full planning reserve, not the terminal cap.
 `race_front_terminal_cap_m` reports the 100% reference, and
-`race_front_terminal_by_pwm_m` reports the proportional table. Side limits
-are unchanged.
+`race_front_terminal_by_pwm_m` reports the proportional table.
+Normal race side avoidance is 6 cm (25% PWM and away-steer), and the
+raw side terminal threshold is 3 cm, symmetric left/right. Both fresh
+side echoes below 6 cm cause a terminal stop. The detector uses the
+same 6/3 cm normal-race thresholds after entrance handoff; paired/exit
+geometry evidence is unchanged. `race_side_avoid_m` and
+`race_side_terminal_m` report these values. Entry protection is unchanged.
+These are experimental ray-distance thresholds, not verified body clearance.
 15 cm is not a validated stopping distance at high speed: latency alone
 can exceed it. This is an experimental change; verify lower-cap behavior
 and measured high-duty stopping in a clear area before high-cap use.

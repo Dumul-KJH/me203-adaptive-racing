@@ -13,6 +13,8 @@ from racing.field.supervisor import SupervisorStop
 
 DIRECTIONS=(1,1,1,1,-1,1)
 FRONT_TERMINAL_CAP_M=.15
+SIDE_AVOID_M=.06
+SIDE_TERMINAL_M=.03
 
 
 def race_front_terminal_m(pace,duty):
@@ -84,7 +86,7 @@ class CoursePID:
         self.shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=entry_cap,straight_cap=pace.straight_pct,corner_cap=pace.corner_pct,field_pace=pace)
         self.entry=HybridControl(self.field,self.shadow,pace,self.limit,segment_only=True)
         self.detector=self.field.normal.inner
-        self.guard=PIDFrontSafety(Nominal(p),replace(sp,side_contact_m=max(.05,sp.side_contact_m)),pace)
+        self.guard=PIDFrontSafety(Nominal(p),replace(sp,side_contact_m=SIDE_TERMINAL_M),pace)
         self.pid=Feedback();self.last=None;self.stamps={};self.history=[];self.corner=0;self.turn=0;self.turn_start=None;self.open_seen=False;self.last_front=None;self.front_slope=0.;self.side_samples={};self.side_slopes={};self.debug={}
 
     def _front_cap(self,f,now,target):
@@ -124,12 +126,13 @@ class CoursePID:
         # Its low-duty raw floor must not silently override the scaled guard.
         if self.detector.p is self.p:
             self.detector.p=replace(self.p,speed=replace(self.p.speed,front_stop_m=race_front_terminal_m(self.pace,30.)))
+            self.detector.c=replace(self.detector.c,near_m=SIDE_AVOID_M,contact_m=SIDE_TERMINAL_M,corner_outer_contact_m=SIDE_TERMINAL_M)
         self.detector._steer=previous_wheel
         self.detector._segment_recent_duty=max(30.,previous_duty,*[d for _,d in self.history])
         base=self.detector.step(z,TrackState(now),now);d=self.detector.debug
         active=self.detector._turn_dir
         paired=returned_pair(z,now)
-        near=bool(d.near_wall) or any(a.fresh(now,.18) and a.distance_m<.09 for a in (l,r))
+        near=bool(d.near_wall) or any(a.fresh(now,.18) and a.distance_m<SIDE_AVOID_M for a in (l,r))
         if active and active!=self.turn:
             if active==-1:self.corner=4
             elif self.turn==-1:self.corner=5
@@ -173,7 +176,7 @@ class CoursePID:
             if (inner.fresh(now,.12) and .09<=inner.distance_m<=.30 and outer.fresh(now,.12) and .12<=outer.distance_m<=.30 and f.fresh(now,.12) and f.distance_m>.55 and self.open_seen):
                 frac=t.exit_frac;phase='EXIT'
             ff=active*frac*self.limit
-            if outer.fresh(now,.18) and .09<=outer.distance_m<=.30:
+            if outer.fresh(now,.18) and SIDE_AVOID_M<=outer.distance_m<=.30:
                 error=active*(t.outer_ref-outer.distance_m)
                 feedback=self.pid.step(('arc',active),error,(outer.captured_at_s,),t,.12)
                 angle=active*clamp(active*(ff+feedback),0.,self.limit)
@@ -196,9 +199,9 @@ class CoursePID:
             angle=feedback
         else:
             phase='WALL_UNCERTAIN';target=min(float(self.pace.corner_pct),40.);self.pid.reset()
-        if all(a.fresh(now,.18) and a.distance_m<.09 for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
-        if l.fresh(now,.18) and l.distance_m<.09:target=min(target,25.);angle=min(angle,-.7*self.limit)
-        if r.fresh(now,.18) and r.distance_m<.09:target=min(target,25.);angle=max(angle,.7*self.limit)
+        if all(a.fresh(now,.18) and a.distance_m<SIDE_AVOID_M for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
+        if l.fresh(now,.18) and l.distance_m<SIDE_AVOID_M:target=min(target,25.);angle=min(angle,-.7*self.limit)
+        if r.fresh(now,.18) and r.distance_m<SIDE_AVOID_M:target=min(target,25.);angle=max(angle,.7*self.limit)
         allowed=self._front_cap(f,now,target) if target>0 else 0.
         duty=min(allowed,previous_duty+self.tune.accel*min(dt,.10)) if allowed>0 else 0.
         angle=clamp(clamp(angle,previous_wheel-self.tune.steer_rate*dt,previous_wheel+self.tune.steer_rate*dt),-self.limit,self.limit)

@@ -34,12 +34,36 @@ class PIDTests(unittest.TestCase):
         c=self.controller();c.step(z(1),1,80,0.);cmd=c.step(z(1.1,f=None),1.1,80,0.)
         self.assertLessEqual(cmd.motor_pwm,.30)
     def test_near_override_and_hard_front_stop(self):
-        c=self.controller();cmd=c.step(z(1,l=.075,r=.20),1,60,0.)
+        c=self.controller();cmd=c.step(z(1,l=.055,r=.20),1,60,0.)
         self.assertLess(cmd.steering_rad,0);self.assertLessEqual(cmd.motor_pwm,.25)
         c=self.controller()
-        with self.assertRaisesRegex(SupervisorStop,'SIDE_CONTACT_LEFT|ANGLED_SIDE_STOP'):c.step(z(1,l=.035),1,60,0.)
+        with self.assertRaisesRegex(SupervisorStop,'SIDE_CONTACT_LEFT|ANGLED_SIDE_STOP'):c.step(z(1,l=.029),1,60,0.)
         c=self.controller()
         with self.assertRaisesRegex(SupervisorStop,'FRONT_CLEARANCE|ANGLED_FRONT_STOP'):c.step(z(1,f=.14),1,100,0.)
+    def test_side_thresholds_symmetric_and_detector_aligned(self):
+        for side,sign in [('l',-1),('r',1)]:
+            for gap in (.075,.045,.035):
+                c=self.controller()
+                cmd=c.step(z(1,**{side:gap}),1,60,0.)
+                self.assertEqual(c.detector.c.near_m,.06)
+                self.assertEqual(c.detector.c.contact_m,.03)
+                self.assertEqual(c.detector.c.corner_outer_contact_m,.03)
+                self.assertEqual(c.guard.sp.side_contact_m,.03)
+                if gap<.06:
+                    self.assertEqual(c.debug['state'],'NEAR')
+                    self.assertGreater(sign*cmd.steering_rad,0.)
+                    self.assertLessEqual(cmd.motor_pwm,.25)
+                else:
+                    self.assertNotEqual(c.debug['state'],'NEAR')
+            c=self.controller()
+            with self.assertRaisesRegex(SupervisorStop,'SIDE_CONTACT_|ANGLED_SIDE_STOP'):
+                c.step(z(1,**{side:.029}),1,60,0.)
+        c=self.controller()
+        with self.assertRaisesRegex(SupervisorStop,'ANGLED_BOTH_NEAR'):
+            c.step(z(1,l=.055,r=.055),1,60,0.)
+        c=CoursePID(self.p,self.sp,self.pace,50)
+        self.assertEqual(c.shadow.narrow.sp.side_contact_m,.024)
+        self.assertEqual(c.detector.c.near_m,.09) # not changed before handoff
     def test_race_terminal_proportional_preserves_predictive_braking(self):
         c=self.controller()
         self.assertAlmostEqual(self.pace.budget(100)[1],.33905)
@@ -57,7 +81,7 @@ class PIDTests(unittest.TestCase):
         cmd=c.step(z(1,f=.3236),1,100,0.)
         self.assertLess(cmd.motor_pwm,.8)
         self.assertEqual(c.debug['stop_threshold_m'],.15)
-        self.assertEqual(c.guard.sp.side_contact_m,.05)
+        self.assertEqual(c.guard.sp.side_contact_m,.03)
         self.assertAlmostEqual(c.detector.p.speed.front_stop_m,race_front_terminal_m(self.pace,30))
         self.assertAlmostEqual(self.p.speed.front_stop_m,self.sp.front_stop_m)
         for duty in (30,50,80,100):
