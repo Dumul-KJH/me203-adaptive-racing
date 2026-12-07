@@ -68,15 +68,15 @@ class SteeringMapTest(unittest.TestCase):
 
     def test_centre_is_93_4(self):
         self.assertEqual(self.m.curvature_to_steer(0.0), 0.0)
-        self.assertAlmostEqual(self.m.steer_to_servo(0.0), 91.0)
+        self.assertAlmostEqual(self.m.steer_to_servo(0.0), 85.0)
 
     def test_full_lock_matches_measured_radii(self):
         left = self.m.curvature_to_steer(10.0)
         right = self.m.curvature_to_steer(-10.0)
-        self.assertAlmostEqual(left, -46.0 / 45.0)       # 91 - 45: full lock at the servo limit
+        self.assertAlmostEqual(left, -40.0 / 45.0)       # 85 - 45: full lock at the servo limit
         self.assertAlmostEqual(self.m.steer_to_servo(left), 45.0)
         self.assertAlmostEqual(self.m.steer_to_servo(right), 135.0)
-        self.assertAlmostEqual(right, 44.0 / 45.0)       # 135 - 91
+        self.assertAlmostEqual(right, 50.0 / 45.0)       # 135 - 85
         self.assertAlmostEqual(1 / self.m.steer_to_curvature(left), 0.364, places=6)
         self.assertAlmostEqual(-1 / self.m.steer_to_curvature(right), 0.365, places=6)
 
@@ -380,6 +380,20 @@ class CornerTest(unittest.TestCase):
         drv.run(4, 0.25, "timeout")
         self.assertEqual((c.corner_number, c.corner_dir), (5, -1))
 
+    def test_s_early_handover_when_outer_wall_falls_away(self):
+        # Field 2026-12-08: inner beam on the C5 outer wall, then the right range grew
+        # 0.12 -> 0.17 -> 0.20 m well before the opening.
+        for early_m, expected in ((CFG.tuning.s_early_outer_m, 5), (None, 4)):
+            cfg = replace(CFG, tuning=replace(CFG.tuning, s_early_outer_m=early_m))
+            c = SideSonarController(cfg, start_corner=4, first_straight_m=0.0)
+            drv = Driver(c)
+            drv.run(20, *straight_ranges(-0.03))
+            drv.run(2, 0.8, 0.12)
+            drv.run(14, 0.25, 0.10)                     # inner beam on the next outer wall
+            self.assertEqual(c.corner_number, 4)
+            drv.run(4, 0.25, 0.20)                      # right wall falling away, no opening yet
+            self.assertEqual(c.corner_number, expected)
+
     def test_right_corner_before_long_straight_exits_normally(self):
         # C5 (right) is followed by C6 (left) only after a long straight: not an S bend.
         c, drv = self.straight(start_corner=4)
@@ -492,7 +506,7 @@ class RunnerTest(unittest.TestCase):
         cfg = build_config(parse_args(["--corner-duty", "45", "--s-duty", "28", "--straight-duty", "80"]))
         self.assertEqual(cfg.tuning.corner_duty_by_corner, (45, 45, 45, 28, 28, 45))
         self.assertEqual(cfg.tuning.straight_duty, 80)
-        self.assertEqual(build_config(parse_args([])).servo.center_deg, 91.0)
+        self.assertEqual(build_config(parse_args([])).servo.center_deg, 85.0)
 
     def test_line_constant_check(self):
         good = types.SimpleNamespace(STEER_DIR=1, SERVO_LIMIT=(45, 135))
@@ -514,11 +528,11 @@ class RunnerTest(unittest.TestCase):
 
     def test_servo_center_option(self):
         from racing.side_sonar.bench import bench_config, parse_args as bench_args
-        self.assertEqual(build_config(parse_args([])).servo.center_deg, 91.0)
+        self.assertEqual(build_config(parse_args([])).servo.center_deg, 85.0)
         self.assertEqual(build_config(parse_args(["--servo-center", "90.5"])).servo.center_deg, 90.5)
         args = bench_args(["circle", "--steer", "0", "--servo-center", "92"])
         self.assertEqual(bench_config(args).servo.center_deg, 92.0)
-        self.assertEqual(bench_config(bench_args(["servo"])).servo.center_deg, 91.0)
+        self.assertEqual(bench_config(bench_args(["servo"])).servo.center_deg, 85.0)
         for bad in (["--servo-center", "9.1"], ["--servo-center", "101"]):
             with self.assertRaises(SystemExit):
                 parse_args(bad)
@@ -572,7 +586,7 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(len(sched), 2 * len(SERVO_STEPS))
         self.assertEqual([s[0] for s in sched[:3]], [0.0, 1.0, 2.0])
         servos = {round(s[3], 1) for s in sched}
-        self.assertEqual(servos, {91.0, 122.5, 59.5, 46.0, 132.4})
+        self.assertEqual(servos, {85.0, 116.5, 53.5, 45.0, 126.4})
         self.assertTrue(all(45 <= s[3] <= 135 for s in sched))
 
     def test_dry_servo_run_writes_log(self):

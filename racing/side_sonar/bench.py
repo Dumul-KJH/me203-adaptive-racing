@@ -1,4 +1,4 @@
-"""Bench measurements for side-sonar racing (servo centre 91 deg).
+"""Bench measurements for side-sonar racing (servo centre 85 deg).
 
     # E3: servo response. Wheels OFF the floor. The motor is held at duty 0.
     python3 -m racing.side_sonar.bench servo            # dry: prints the schedule only
@@ -33,7 +33,7 @@ from pathlib import Path
 from racing.side_sonar.config import SideSonarConfig
 from racing.side_sonar.steering import SteeringMap
 
-# (label, Car.steer value). u < 0 = left. +0.92 -> 132.4 deg (right limit 135 at u = 0.98).
+# (label, Car.steer value). u < 0 = left. +0.92 -> 126.4 deg at the 85 deg centre.
 SERVO_STEPS = (
     ("centre", 0.0),
     ("centre -> right 0.7", 0.7),
@@ -395,7 +395,7 @@ def parse_args(argv=None):
     c.add_argument("--log-dir", default="logs/side_sonar_bench")
     for p in (s, e, c):
         p.add_argument("--servo-center", type=float, default=None,
-                       help="straight-ahead servo angle (deg), default 91 (config); allowed 80..100")
+                       help="straight-ahead servo angle (deg), default 85 (config); allowed 80..100")
     args = ap.parse_args(argv)
     from racing.side_sonar.run import SERVO_CENTER_RANGE
     centre = getattr(args, "servo_center", None)

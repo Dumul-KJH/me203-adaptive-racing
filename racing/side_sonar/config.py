@@ -45,14 +45,16 @@ class ServoMap:
 
     u < 0 turns left, u > 0 turns right (12/03 circle tests). Full-lock radii were
     measured on 2026-12-07 at 30 % duty with the 93.4 deg centre (one run per side);
-    the centre is now 91 deg, so u = -1 gives 46 deg (2.4 deg past the measured 48.4;
-    the radius is kept). The right lock stays at the 135 deg limit.
+    full lock is the servo limit on each side (45 / 135 deg) whatever the centre
+    (SteeringMap), so with the 85 deg centre the left lock is 3.4 deg past the measured
+    48.4 deg (radius kept) and the right lock needs u = 50/45.
     Between centre and full lock the wheel angle is ASSUMED proportional to the
     servo deflection; this has not been measured.
     """
-    # 94 drifted right (12/07) -> 93.4 -> 93.2. Field 2026-12-08 (60 % lap): the car held
-    # 1-2 cm right of the lane target with the servo at 88-92 deg on the straights -> 91.
-    center_deg: float = 91.0
+    # 94 drifted right (12/07) -> 93.4 -> 93.2 -> 91 -> 85: operator choice 2026-12-08
+    # after the 3-lap run at 85 (best lap 8.37 s). The lane-keeping loop held the servo
+    # at 88-93 deg on the straights with every centre tried.
+    center_deg: float = 85.0
     range_deg: float = 45.0               # code constant STEER_RANGE
     direction: int = 1                    # code constant STEER_DIR
     limit_deg: Tuple[float, float] = (45.0, 135.0)   # code constant SERVO_LIMIT
@@ -174,6 +176,17 @@ class Tuning:
     exit_unwind_m: Optional[float] = None
     exit_unwind_curvature: float = 1.5
     handover_hold_s: float = 0.5
+    # Early S handover: in the corner before the S, once the inner beam has seen the next
+    # bend's outer wall (exit_samples readings <= exit_m, dead-reckoned turn >= the
+    # minimum), hand over as soon as open_samples outer readings in a row are beyond
+    # s_early_outer_m (the outer wall falling away), without waiting for the full opening.
+    # Field 2026-12-08 (C4 at duty 70, 3 laps): the inner beam saw the C5 outer wall at
+    # 62-63 deg; the outer range then grew 0.12 -> 0.17 -> 0.20 -> 0.24 m and opened
+    # 0.12-0.16 s later; the car met the C5 outer wall at 2-3 cm. This rule hands over
+    # 0.06-0.09 s earlier on those logs. Handing over on the inner beam alone hit the C5
+    # inner wall in the sim (outer still at 0.14 m). None = wait for the opening only.
+    s_early_outer_m: Optional[float] = 0.17
+    s_early_min_turn_deg: float = 45.0
 
     # ---- speed (duty %) ----
     straight_duty: float = 100.0

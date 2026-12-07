@@ -162,6 +162,7 @@ class SideSonarController:
         self.brake_s = 0.0
         self.corner_magnitude = None
         self.corner_turn = 0.0                    # dead-reckoned |heading change| in this corner (rad)
+        self.s_near_since = None                  # before an S: inner beam first saw the next outer wall
         self.pre_corner_index: Optional[int] = None
         self.lateral_history = deque(maxlen=8)    # (time, look-ahead lateral) on the straight
         self.speed_est = 0.0
@@ -242,6 +243,7 @@ class SideSonarController:
     def _enter_corner(self, now_s, direction) -> str:
         self.pre_corner_index = self.next_index
         self.corner_turn = 0.0
+        self.s_near_since = None
         expected = self._expected()
         event = "corner_enter"
         if expected is None:
@@ -463,8 +465,18 @@ class SideSonarController:
             # S bend: the outer wall of this corner opens into the inner side of the next one.
             follow = self._expected(1)
             s_bend = self._s_bend_follows(s)
+            early = False
+            if s_bend and t.s_early_outer_m is not None:
+                if (self.s_near_since is None
+                        and self.corner_turn >= math.radians(t.s_early_min_turn_deg)
+                        and inner.streak(self._near, self.corner_started_s) >= t.exit_samples):
+                    self.s_near_since = now_s
+                if self.s_near_since is not None:
+                    # Outer wall falling away after the inner beam met the next outer wall.
+                    away = lambda r: r.status == RangeStatus.OK and r.distance_m > t.s_early_outer_m
+                    early = outer.streak(away, self.s_near_since) >= t.open_samples
             if ((follow is None or s_bend)
-                    and self._handover_open(outer)
+                    and (early or self._handover_open(outer))
                     and self._fresh_wall(inner, now_s) is not None):
                 self._finish_corner()
                 event = (event + " " if event else "") + "corner_exit " + self._enter_corner(now_s, -s)
