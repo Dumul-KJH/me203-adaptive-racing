@@ -131,6 +131,12 @@ class Tuning:
     # (CoursePrior.straight_before_m) is at most this long (C4 -> C5, not C5 -> C6).
     s_bend_max_straight_m: float = 0.20
     handover_curvature: float = 2.2       # minimum curvature right after the S handover
+    # S handover on TIMEOUT readings: two are enough when the last outer echo before
+    # them was already beyond this range (wall falling away); otherwise three.
+    handover_rising_m: float = 0.15
+    # Before the S handover, once the inner beam sees the next bend's outer wall, the
+    # curvature is capped here so the reversal starts earlier (None = no cap).
+    s_unwind_curvature: Optional[float] = None
     handover_hold_s: float = 0.5
 
     # ---- speed (duty %) ----

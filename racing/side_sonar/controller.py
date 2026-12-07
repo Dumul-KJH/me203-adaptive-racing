@@ -261,14 +261,21 @@ class SideSonarController:
         return t.corner_duty
 
     def _handover_open(self, outer: SideTracker) -> bool:
-        """The outer side of the current bend has opened (S handover). Like a straight
-        opening, a streak that relies on TIMEOUT readings needs more of them: dropped
-        echoes come in pairs often enough at a 20 ms update."""
+        """The outer side of the current bend has opened (S handover).
+
+        A streak that relies on TIMEOUT readings needs open_samples_timeout readings
+        (dropped echoes come in pairs often enough at a 20 ms update), unless the last
+        echo before the streak was already moving away from the wall: the real S
+        opening shows the outer range growing just before the echo is lost."""
         t = self.t
+        history = list(outer.history)
+        streak = outer.streak(self._is_open, self.corner_started_s)
         need = t.open_samples
-        if any(r.status == RangeStatus.TIMEOUT for r in list(outer.history)[-need:]):
-            need = max(need, t.open_samples_timeout)
-        return outer.streak(self._is_open, self.corner_started_s) >= need
+        if any(r.status == RangeStatus.TIMEOUT for r in history[-need:]):
+            before = [r for r in history[:len(history) - streak] if r.status == RangeStatus.OK]
+            if not before or before[-1].distance_m < t.handover_rising_m:
+                need = max(need, t.open_samples_timeout)
+        return streak >= need
 
     def _s_bend_follows(self, direction: int) -> bool:
         """True when the next corner turns the other way with (almost) no straight between."""
@@ -459,6 +466,11 @@ class SideSonarController:
         if i is not None and i < t.inner_gap_min_m:
             magnitude -= t.inner_gain * (t.inner_gap_min_m - i)
         limit = self.map.max_left_curvature if s > 0 else self.map.max_right_curvature
+        if (t.s_unwind_curvature is not None and elapsed >= t.min_corner_s and self._s_bend_follows(s)
+                and inner.streak(self._near, self.corner_started_s) >= t.exit_samples):
+            # The inner beam already sees the next (opposite) bend's outer wall: start
+            # unwinding before the handover, the servo needs ~0.2 s for a full reversal.
+            limit = min(limit, t.s_unwind_curvature)
         floor = t.corner_curvature_min
         if not self.entered_from_straight and elapsed < t.handover_hold_s:
             # Just handed over inside the S bend: reverse the steering decisively.

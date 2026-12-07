@@ -246,6 +246,15 @@ class CornerTest(unittest.TestCase):
         drv.run(2, 0.25, "timeout")                     # the third confirms the opening
         self.assertEqual((c.corner_number, c.corner_dir), (5, -1))
 
+    def test_s_handover_after_growing_outer_range_needs_two_timeouts(self):
+        c, drv = self.straight(start_corner=4)
+        drv.run(2, 0.8, 0.12)
+        drv.run(14, 0.25, 0.10)
+        drv.run(2, 0.25, 0.14)
+        drv.run(2, 0.25, 0.18)                          # outer wall falling away
+        drv.run(4, 0.25, "timeout")
+        self.assertEqual((c.corner_number, c.corner_dir), (5, -1))
+
     def test_right_corner_before_long_straight_exits_normally(self):
         # C5 (right) is followed by C6 (left) only after a long straight: not an S bend.
         c, drv = self.straight(start_corner=4)
