@@ -187,6 +187,43 @@ class PIDTests(unittest.TestCase):
         self.assertFalse(c.entry.normal_started)
         self.assertAlmostEqual(duty,100.)
         self.assertEqual(c.debug['entry_pwm_reason'],'verified_launch')
+    def test_entry80_integration_before_opening(self):
+        pace=replace(self.pace,straight_pct=80,corner_pct=60)
+        c=CoursePID(self.p,self.sp,pace,80);duty=wheel=0.
+        self.assertTrue(c.shadow.v3_entry_boost)
+        for i in range(15):
+            now=10.+i*.096
+            cmd=c.step(z(now,l=.085,r=.092,f=.95),now,duty,wheel)
+            duty=cmd.motor_pwm*100;wheel=cmd.steering_rad
+            self.assertLessEqual(duty,80.)
+        self.assertEqual(c.shadow.entry.state,'ENTRY_PAIR')
+        self.assertFalse(c.entry.normal_started)
+        self.assertAlmostEqual(duty,80.)
+        self.assertEqual(c.debug['entry_pwm_reason'],'verified_launch')
+        e=V3EntryPace(pace,80)
+        self.assertEqual(e.command(ControlCommand(0.,0.),z(1),1,30,False,narrow=True).motor_pwm,0.)
+        e=V3EntryPace(pace,80)
+        self.assertEqual(e.command(ControlCommand(.3,0.),z(1,f=.10),1,80,False,narrow=True).motor_pwm,0.)
+        e=V3EntryPace(pace,80)
+        self.assertLessEqual(e.command(ControlCommand(.3,0.),z(1,f=None),1,30,False,narrow=True).motor_pwm,.30)
+        with self.assertRaises(ValueError):V3EntryPace(pace,100)
+    def test_c5_real_opening_preview_and_cap(self):
+        c=self.controller();c.corner=4
+        c.step(z(1,l=.20,r=.16,f=.94),1,65,0.)
+        cmd=c.step(z(1.1,l=.19,r=.665,f=.94),1.1,69,0.)
+        self.assertTrue(c.debug['c5_preview'])
+        self.assertLess(cmd.steering_rad,0.)
+        self.assertLessEqual(cmd.motor_pwm,.45)
+        cmd=c.step(z(1.2,l=.163,r=None,f=.94),1.2,45,cmd.steering_rad)
+        self.assertLessEqual(cmd.motor_pwm,.45)
+        self.assertLess(cmd.steering_rad,0.)
+        other=self.controller();other.corner=2
+        other.step(z(1,l=.20,r=.16,f=.94),1,65,0.)
+        other.step(z(1.1,l=.19,r=.665,f=.94),1.1,69,0.)
+        self.assertFalse(other.debug['c5_preview'])
+        no_pair=self.controller();no_pair.corner=4
+        no_pair.step(z(1,l=.20,r=.665,f=.94),1,65,0.)
+        self.assertFalse(no_pair.debug['c5_preview'])
     def test_no_turn_on_memory_alone(self):
         c=self.controller();c.corner=4;cmd=c.step(z(1,f=.85),1,40,0.)
         self.assertEqual(c.debug['observed_direction'],0);self.assertEqual(c.debug['lead'],0);self.assertAlmostEqual(cmd.steering_rad,0.,places=5)

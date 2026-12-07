@@ -19,6 +19,7 @@ SIDE_TERMINAL_M=.03
 WALL_UNCERTAIN_CAP_PCT=80.
 SIDE_AVOID_CAP_PCT=70.
 APPROACH_CAP_PCT=80.
+C5_CAP_PCT=45.
 
 
 def race_front_terminal_m(pace,duty,*,straight=False):
@@ -87,16 +88,16 @@ class Feedback:
         return clamp(tune.kp*self.error+tune.ki*self.i+tune.kd*self.d,-limit,limit)
 
 class V3EntryPace(EntryPace):
-    """Opt-in launch target 100; preserve stop gates and real-echo reserve.
+    """Opt-in launch target 80 or 100; preserve stop gates and real-echo reserve.
 
     Remove the legacy blanket narrow/open launch ceilings only when the
     measured corridor is coherent. No boost from a timeout or base stop.
     """
-    def __init__(self,pace):
+    def __init__(self,pace,cap=100):
         super().__init__(80,pace)
-        if pace.straight_pct!=100:
-            raise ValueError('entry 100 requires straight 100')
-        self.cap=100
+        if cap not in (80,100) or cap>pace.straight_pct:
+            raise ValueError('verified launch requires entry 80 or 100, not above straight cap')
+        self.cap=cap
         self.reason='initial'
 
     def command(self,base,sensors,now,previous_duty,uncertain,narrow=False,allow_timeout=False,allow_boost=True):
@@ -136,13 +137,13 @@ class CoursePID:
         self.p=p;self.pace=pace;self.tune=tune or PIDTune();self.limit=p.vehicle.max_steering_rad
         self.field=FieldController(p,replace(sp),pace)
         self.shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=min(80,entry_cap),straight_cap=pace.straight_pct,corner_cap=pace.corner_pct,field_pace=pace)
-        if entry_cap==100:
-            self.shadow.entry_pace=V3EntryPace(pace)
+        if entry_cap in (80,100):
+            self.shadow.entry_pace=V3EntryPace(pace,entry_cap)
             self.shadow.v3_entry_boost=True
         self.entry=HybridControl(self.field,self.shadow,pace,self.limit,segment_only=True)
         self.detector=self.field.normal.inner
         self.guard=PIDFrontSafety(Nominal(p),replace(sp,side_contact_m=SIDE_TERMINAL_M),pace)
-        self.pid=Feedback();self.last=None;self.stamps={};self.history=[];self.corner=0;self.turn=0;self.turn_start=None;self.open_seen=False;self.last_front=None;self.front_slope=0.;self.side_samples={};self.side_slopes={};self.debug={}
+        self.pid=Feedback();self.last=None;self.stamps={};self.history=[];self.corner=0;self.turn=0;self.turn_start=None;self.open_seen=False;self.last_front=None;self.front_slope=0.;self.side_samples={};self.side_slopes={};self.c5_pair_at=None;self.c5_open_at=None;self.debug={}
 
     def _front_cap(self,f,now,target):
         # A fresh TIMEOUT does not by itself impose a 30% ceiling. Use the
@@ -230,6 +231,25 @@ class CoursePID:
             if (t.turn_lead>0 and .20<=inner.distance_m<=.30 and .12<=outer.distance_m<=.25
                     and slope>.15 and inner.distance_m+min(slope,1.5)*t.turn_lead>=.30):
                 lead=direction;preview=True
+        # C5 follows C4 immediately: a real right-side opening after a paired
+        # corridor is a pre-turn cue even when front is far or the inner ray
+        # subsequently times out. Memory alone cannot enable steering.
+        c5_preview=False
+        if self.corner!=4 or active or self.turn:
+            self.c5_pair_at=self.c5_open_at=None
+        else:
+            if paired:
+                self.c5_pair_at=now;self.c5_open_at=None
+            if (r.fresh(now,.18) and .35<r.distance_m<=1.
+                    and self.c5_pair_at is not None and now-self.c5_pair_at<=.35):
+                self.c5_open_at=r.captured_at_s
+            if r.fresh(now,.18) and r.distance_m<=.35:self.c5_open_at=None
+            opening=(self.c5_open_at is not None and 0<=now-self.c5_open_at<=.30
+                     and (r.fresh(now,.18) and r.distance_m>.35 or
+                          r.status==RangeStatus.TIMEOUT and 0<=now-r.captured_at_s<=.18))
+            if (opening and not near and lead in (0,-1) and l.fresh(now,.18)
+                    and .09<=l.distance_m<=.30 and f.fresh(now,.18) and f.distance_m>.45):
+                lead=-1;preview=True;c5_preview=True
         phase='STRAIGHT';angle=base.steering_rad;target=float(self.pace.straight_pct);ff=feedback=0.;error=None
         if base.motor_pwm<=0:
             phase='DETECTOR_STOP';target=0.;self.pid.reset()
@@ -257,7 +277,7 @@ class CoursePID:
             t=self.tune.at(self.corner,direction)
             # Memory only biases a sensor-supported preview or detector lead.
             if lead:
-                ff=lead*self.limit*(.35 if preview else .50);angle=lead*max(lead*base.steering_rad,abs(ff))
+                ff=lead*self.limit*(.60 if c5_preview else .35 if preview else .50);angle=lead*max(lead*base.steering_rad,abs(ff))
             self.pid.reset()
         elif paired:
             error=c.offset_gain*(l.distance_m-r.distance_m-c.left_ref_m+c.right_ref_m)
@@ -267,6 +287,7 @@ class CoursePID:
             angle=feedback
         else:
             phase='WALL_UNCERTAIN';target=min(float(self.pace.straight_pct),WALL_UNCERTAIN_CAP_PCT);self.pid.reset()
+        if c5_preview or active==-1:target=min(target,C5_CAP_PCT)
         if all(a.fresh(now,.18) and a.distance_m<SIDE_AVOID_M for a in (l,r)):raise SupervisorStop('ANGLED_BOTH_NEAR')
         if l.fresh(now,.18) and l.distance_m<SIDE_AVOID_M:target=min(target,SIDE_AVOID_CAP_PCT);angle=min(angle,-.7*self.limit)
         if r.fresh(now,.18) and r.distance_m<SIDE_AVOID_M:target=min(target,SIDE_AVOID_CAP_PCT);angle=max(angle,.7*self.limit)
@@ -287,5 +308,5 @@ class CoursePID:
         # Approach, turn, exit, near-wall and uncertain phases keep 15 cm.
         self.guard.straight_phase=(phase=='STRAIGHT' and paired and not near and not active and not lead)
         cmd=self.guard.apply(ControlCommand(duty/100.,angle),z,now,recent)
-        self.debug=dict(state=phase,corner_hint=self.corner+1,expected_direction=DIRECTIONS[self.corner],observed_direction=active,detector_mode=d.mode,lead=lead,preview=preview,ff_rad=ff,pid_rad=feedback,error_m=error,target_pwm=target,front_cap_pct=allowed,front_limiter_reason=('detector_stop' if target<=0 else self.front_limiter_reason),side_closing_limited=side_closing,accel_limited=duty<allowed,straight_terminal=self.guard.straight_phase,applied_request_pct=duty,front_bound_m=self.guard.debug.front_bound_m,stop_threshold_m=self.guard.sp.front_stop_m,safety_reason=self.guard.debug.stop_reason)
+        self.debug=dict(state=phase,corner_hint=self.corner+1,expected_direction=DIRECTIONS[self.corner],observed_direction=active,detector_mode=d.mode,lead=lead,preview=preview,c5_preview=c5_preview,ff_rad=ff,pid_rad=feedback,error_m=error,target_pwm=target,front_cap_pct=allowed,front_limiter_reason=('detector_stop' if target<=0 else self.front_limiter_reason),side_closing_limited=side_closing,accel_limited=duty<allowed,straight_terminal=self.guard.straight_phase,applied_request_pct=duty,front_bound_m=self.guard.debug.front_bound_m,stop_threshold_m=self.guard.sp.front_stop_m,safety_reason=self.guard.debug.stop_reason)
         return cmd

@@ -107,10 +107,10 @@ changes, not demonstrated safe physical speeds.
 
 ### Opt-in V3 launch target
 
-`--entry 100 --straight 100` enables V3-only verified launch pacing after
+`--entry 80 --straight 80` or `--entry 100 --straight 100` enables V3-only verified launch pacing after
 external racing release and the existing initial sonar readiness gate.
-Legacy entry settings and V2 defaults remain unchanged. The fixed 30/50%
-entry ceiling is replaced by a 100% target with a 150 percentage-point/s
+V3 entry 30/50/60 and V2 defaults remain unchanged. The fixed 30/50%
+entry ceiling is replaced by the selected 80% or 100% target with a 150 percentage-point/s
 ramp above the baseline moving duty. Boost requires a fresh real front
 echo, sufficient full stopping budget plus 30 cm approach reserve, and
 coherent balanced paired walls or verified open-side/right-wall geometry.
@@ -121,3 +121,11 @@ cap. `entry_target_pct`, `entry_boost_mode`, and `entry_pwm_reason` expose
 configuration and entry pacing. This is a target, not a safe-speed claim.
 Do not use full launch after a collision until lower-cap checks and
 measured high-speed braking/steering tests establish clearance.
+
+### C5 opening preview (field log 20261208_002213)
+After a genuine paired corridor at C5, a real right opening above 35 cm
+with fresh left/front clearance permits bounded right pre-steer, and a
+45% PWM ceiling during the preview and observed right turn. A brief right
+TIMEOUT can retain the real opening timestamp, not manufacture an opening.
+The original detector owns the actual turn latch; contact/fault/stop gates
+remain unchanged. This is a log-driven hypothesis, not a physical validation.
