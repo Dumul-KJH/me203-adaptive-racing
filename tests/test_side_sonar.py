@@ -10,6 +10,7 @@ from dataclasses import replace
 from racing.interfaces import RangeSample, RangeStatus
 from racing.side_sonar.config import SIN60, SideSonarConfig, Tuning
 from racing.side_sonar.controller import CORNER, STOP, STRAIGHT, SideSonarController, SideTracker
+from racing.side_sonar.run import LapTimer
 from racing.side_sonar.run import (build_config, check_line_constants, loop_period_message, loop_period_summary,
                                    parse_args)
 from racing.side_sonar.sim import SimOptions, simulate
@@ -72,12 +73,21 @@ class SteeringMapTest(unittest.TestCase):
     def test_full_lock_matches_measured_radii(self):
         left = self.m.curvature_to_steer(10.0)
         right = self.m.curvature_to_steer(-10.0)
-        self.assertAlmostEqual(left, -1.0)
-        self.assertAlmostEqual(self.m.steer_to_servo(left), 46.0)
+        self.assertAlmostEqual(left, -46.0 / 45.0)       # 91 - 45: full lock at the servo limit
+        self.assertAlmostEqual(self.m.steer_to_servo(left), 45.0)
         self.assertAlmostEqual(self.m.steer_to_servo(right), 135.0)
         self.assertAlmostEqual(right, 44.0 / 45.0)       # 135 - 91
         self.assertAlmostEqual(1 / self.m.steer_to_curvature(left), 0.364, places=6)
         self.assertAlmostEqual(-1 / self.m.steer_to_curvature(right), 0.365, places=6)
+
+    def test_low_centre_keeps_full_lock_at_the_servo_limit(self):
+        # Field 2026-12-08: centre 85 stopped the right lock at 130 deg (u = 1).
+        m = SteeringMap(replace(CFG.servo, center_deg=85.0), CFG.vehicle.wheelbase_m)
+        right = m.curvature_to_steer(-10.0)
+        self.assertAlmostEqual(m.steer_to_servo(right), 135.0)
+        self.assertAlmostEqual(right, 50.0 / 45.0)
+        self.assertAlmostEqual(-1 / m.steer_to_curvature(right), 0.365, places=6)
+        self.assertAlmostEqual(m.steer_to_servo(m.curvature_to_steer(10.0)), 45.0)
 
     def test_round_trip_and_sign(self):
         for k in (-2.5, -1.0, -0.2, 0.3, 1.5, 2.7):
@@ -110,7 +120,7 @@ class PartialLockTest(unittest.TestCase):
         self.assertAlmostEqual(m.curvature_to_steer(1 / 0.80), u, places=9)
         for k in (-2.0, 0.5, 1.0, 2.0, 2.7):
             self.assertAlmostEqual(m.steer_to_curvature(m.curvature_to_steer(k)), k, places=9)
-        self.assertAlmostEqual(m.steer_to_servo(m.curvature_to_steer(10.0)), 46.0)   # full lock unchanged
+        self.assertAlmostEqual(m.steer_to_servo(m.curvature_to_steer(10.0)), 45.0)   # full lock unchanged
 
     def test_bad_partial_points_rejected(self):
         with self.assertRaises(ValueError):
@@ -514,6 +524,32 @@ class RunnerTest(unittest.TestCase):
                 parse_args(bad)
         with self.assertRaises(SystemExit):
             bench_args(["speed", "--duty", "60", "--run-s", "1", "--servo-center", "910"])
+
+    def test_lap_timer(self):
+        timer = LapTimer(6, 1)
+        events = [(0.5, "corner_enter", 1), (0.6, "corner_cancel:5deg", 0),     # glitch dropped
+                  (1.0, "corner_enter", 1), (1.5, "corner_exit", 0)]
+        t = 1.5
+        for lap in range(3):
+            for corner in range(2, 7):
+                if corner == 5:                                              # S handover
+                    events.append((t + 0.3, "corner_exit corner_enter", 5))
+                else:
+                    events.append((t + 0.3, "corner_enter", corner))
+                events.append((t + 0.8, "corner_exit", 0))
+                t += 1.0
+            if lap < 2:
+                events.append((t + 0.4, "corner_enter", 1))
+                events.append((t + 0.9, "corner_exit", 0))
+                t += 1.0
+        for when, event, corner in events:
+            timer.update(when, event, corner)
+        timer.end_s = t + 0.5
+        laps = timer.summary()["laps"]
+        self.assertEqual([x["lap"] for x in laps], [1, 2, 3])
+        self.assertEqual([x["lap_s"] for x in laps], [5.9, 6.0, None])    # C1 at 1.0, 6.9, 12.9
+        self.assertEqual([x["corners_s"] for x in laps], [5.3, 5.4, 5.4])  # C6 exit 6.3, 12.3, 18.3
+        self.assertIn("lap 3", timer.message())
 
     def test_dry_is_default(self):
         self.assertFalse(parse_args([]).drive)

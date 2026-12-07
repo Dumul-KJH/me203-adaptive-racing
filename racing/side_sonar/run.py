@@ -78,6 +78,57 @@ def loop_period_message(summary, limit_s=LOOP_PERIOD_LIMIT_S):
     return text
 
 
+class LapTimer:
+    """Lap times from the controller events of one run.
+
+    A cancelled corner entry is dropped. Per lap it reports the start corner entry to
+    the exit of the corner before it in the order (a flying, comparable segment) and,
+    between consecutive laps, start corner entry to start corner entry."""
+
+    def __init__(self, n_corners: int, start_corner: int = 1):
+        self.start_corner = start_corner
+        self.last_corner = (start_corner - 2) % n_corners + 1
+        self.entries, self.exits = [], []     # (t, corner)
+        self.current = None
+        self.end_s = None
+
+    def update(self, t: float, event: str, corner: int) -> None:
+        for token in event.split():
+            if token.startswith("corner_cancel"):
+                if self.entries:
+                    self.entries.pop()
+                self.current = None
+            elif token == "corner_exit":
+                if self.current is not None:
+                    self.exits.append((t, self.current))
+                self.current = None
+            elif token == "corner_enter":
+                self.entries.append((t, corner))
+                self.current = corner
+
+    def summary(self) -> dict:
+        starts = [t for t, c in self.entries if c == self.start_corner]
+        laps = []
+        for i, t0 in enumerate(starts):
+            closing = [t for t, c in self.exits if c == self.last_corner and t > t0]
+            nxt = starts[i + 1] if i + 1 < len(starts) else None
+            laps.append({
+                "lap": i + 1,
+                "corners_s": round(closing[0] - t0, 3) if closing and (nxt is None or closing[0] < nxt) else None,
+                "lap_s": round(nxt - t0, 3) if nxt is not None else None})
+        return {"laps": laps, "run_s": None if self.end_s is None else round(self.end_s, 3),
+                "corners": [{"corner": c, "enter_s": round(t, 3)} for t, c in self.entries]}
+
+    def message(self) -> str:
+        s = self.summary()
+        f = lambda v: "-" if v is None else f"{v:.2f}"
+        first, last = self.start_corner, self.last_corner
+        lines = [f"lap {x['lap']}: C{first} enter -> C{last} exit {f(x['corners_s'])} s, "
+                 f"C{first} -> next C{first} {f(x['lap_s'])} s" for x in s["laps"]]
+        lines.append(f"run (start -> end): {f(s['run_s'])} s")
+        return "\n".join(lines)
+
+
 def git_sha():
     try:
         return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2).stdout.strip()
@@ -133,6 +184,7 @@ def run(args) -> str:
     import RPi.GPIO as GPIO
     car = sonar = None
     step_times = []
+    timer = LapTimer(len(cfg.course.order), args.start_corner)
     end = "exception"
     log_file = (folder / "control.csv").open("w", newline="")
     writer = csv.DictWriter(log_file, fieldnames=CSV_FIELDS)
@@ -169,9 +221,11 @@ def run(args) -> str:
                 "lateral_m": None if d.lateral_m is None else round(d.lateral_m, 4),
                 "speed_est_mps": round(controller.speed_est, 3), "event": d.event, "reason": d.reason})
             if d.event:
+                timer.update(now - start, d.event, d.corner)
                 print(f"{now - start:7.2f}s {d.event} corner={d.corner} next={d.next_corner} {d.reason}", flush=True)
             if d.mode == STOP:
                 end = "controller: " + d.reason
+                timer.end_s = now - start
                 break
             if now - start > args.max_run_s:
                 end = "max_run_s"
@@ -189,6 +243,10 @@ def run(args) -> str:
                 car.close()        # also calls GPIO.cleanup() for a real (not dry) car
             if sonar is not None and dry:
                 sonar.close()
+    if timer.end_s is None and step_times:
+        timer.end_s = step_times[-1] - start
+    (folder / "laps.json").write_text(json.dumps(dict(timer.summary(), end=end), indent=1))
+    print(timer.message(), flush=True)
     print(loop_period_message(loop_period_summary(step_times)), flush=True)
     print("end:", end, "corners:", controller.corners_done, "log:", folder, flush=True)
     return end

@@ -1,10 +1,15 @@
-"""Curvature <-> Car.steer mapping for the 91 deg servo centre.
+"""Curvature <-> Car.steer mapping (servo centre from ServoMap, default 91 deg).
 
 Physical convention: servo angles below the centre turn left, above turn right.
 Car.steer(u) requests servo = center + direction * range * u, clipped to the limits.
 
-The measured full-lock radii fix the wheel angle at the largest usable deflection on
-each side. In between, the wheel angle is interpolated linearly through the measured
+Full lock is the servo limit on each side (45 / 135 deg), whatever the centre: the
+full-lock radii were measured there (48.4 deg was the left lock with the 93.4 centre,
+135 deg the right). A centre moved for straight running therefore does not cut the
+lock on one side; |u| may exceed 1 (Car.steer only clips the angle). Field 2026-12-08:
+with centre 85 the right lock stopped at 130 deg (u = 1) and the car stuck in C5.
+
+The measured full-lock radii fix the wheel angle at the largest deflection on each side. In between, the wheel angle is interpolated linearly through the measured
 partial-lock points (ServoMap.left_partial / right_partial); without them it is
 proportional to the deflection (not measured). Curvature is for the rear-axle path,
 positive left.
@@ -20,9 +25,9 @@ class SteeringMap:
             raise ValueError("wheelbase must be positive")
         self.servo, self.wheelbase_m = servo, wheelbase_m
         lo, hi = servo.limit_deg
-        # Largest servo deflection actually reachable on each side.
-        self.left_dev_max = min(servo.range_deg, servo.center_deg - lo)
-        self.right_dev_max = min(servo.range_deg, hi - servo.center_deg)
+        # Deflection from the centre to the servo limit on each side (full lock).
+        self.left_dev_max = servo.center_deg - lo
+        self.right_dev_max = hi - servo.center_deg
         if self.left_dev_max <= 0 or self.right_dev_max <= 0:
             raise ValueError("servo centre leaves no deflection on one side")
         self.left_wheel_max = math.atan(wheelbase_m / servo.left_full_lock_radius_m)
