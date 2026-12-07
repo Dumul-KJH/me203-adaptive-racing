@@ -11,6 +11,7 @@ import sys
 import time
 
 LOW_DUTY = 30.0
+DEFAULT_BOOST_DUTY = 80.0
 WATCHDOG_S = 0.25
 POLL_S = 0.04
 FRONT_POLL_S = 0.06
@@ -19,10 +20,11 @@ HEADER = ("elapsed_s", "steer", "duty")
 STOP = (0.0, 0.0)
 
 
-def keyboard(host, repo, output):
+def keyboard(host, repo, output, boost_duty):
     import tkinter as tk
 
-    command = "cd " + shlex.quote(repo) + " && python3 -m racing.fusion.teach_repeat record " + shlex.quote(output)
+    command = (f"cd {shlex.quote(repo)} && python3 -m racing.fusion.teach_repeat "
+               f"record {shlex.quote(output)} --boost-duty {boost_duty:g}")
     with subprocess.Popen(["ssh", "-T", host, command], stdin=subprocess.PIPE,
                           text=True, bufsize=1) as ssh:
         root = tk.Tk()
@@ -203,20 +205,24 @@ def main():
     keys.add_argument("--host", default="Raspberrypi")
     keys.add_argument("--repo", default="me203-teach-repeat", help="Pi path relative to SSH home")
     keys.add_argument("--output", default="racing/fusion/logs/manual-three-laps.csv")
+    keys.add_argument("--boost-duty", type=float, default=DEFAULT_BOOST_DUTY)
     for mode in ("record", "replay"):
         sub = modes.add_parser(mode)
         sub.add_argument("path", type=Path)
+        sub.add_argument("--boost-duty", type=float, default=DEFAULT_BOOST_DUTY)
         if mode == "replay":
             sub.add_argument("--check", action="store_true")
     args = parser.parse_args()
+    if not LOW_DUTY <= args.boost_duty <= 100:
+        parser.error("--boost-duty must be between 30 and 100 percent")
     if args.mode == "keyboard":
-        keyboard(args.host, args.repo, args.output)
+        keyboard(args.host, args.repo, args.output, args.boost_duty)
         return
 
     from racing.fusion.params import FusionParams, HardwareParams
     hw, fusion = HardwareParams(), FusionParams()
     if args.mode == "replay":
-        rows = load_recording(args.path, hw.max_duty)
+        rows = load_recording(args.path, args.boost_duty)
         print(f"{len(rows)} commands, {rows[-1][0]:.1f} seconds, peak duty {max(row[2] for row in rows):g}%")
         if args.check:
             return
@@ -235,7 +241,7 @@ def main():
         sonar = UltrasonicReader(GPIO, {"front": hw.front_pins}, hw, fusion.ultrasonic.max_range_m)
         try:
             if args.mode == "record":
-                record(car, sonar, fusion.speed.front_stop_m, hw.max_duty, args.path)
+                record(car, sonar, fusion.speed.front_stop_m, args.boost_duty, args.path)
             else:
                 replay(car, sonar, fusion.speed.front_stop_m, rows)
         finally:
