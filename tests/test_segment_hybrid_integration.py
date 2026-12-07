@@ -168,6 +168,43 @@ class TestIntegration(unittest.TestCase):
         stop=ControlCommand(0.,.2)
         self.assertEqual(limit_without_map(stop,z,1.,S(),False,80.),stop)
 
+    def test_segment_only_handoff_never_calls_pf(self):
+        h,n,sh=self.build()
+        h.segment_only=True
+        sh.step=lambda *a:self.fail("map step after entrance handoff")
+        cmd,state,_,proposal=h.step(sensors(1.),1.,30.,0.)
+        self.assertEqual(cmd,n.cmd)
+        self.assertIsNone(proposal)
+        self.assertTrue(h.shadow_disabled)
+        self.assertEqual(h.last_map_reason,'segment_only_no_map')
+
+    def test_segment_s_exit_recorded_outer_front_relief(self):
+        from racing.field.angled_race import AngledController,AngledCalibration
+        from racing.fusion.params import FusionParams
+        from racing.interfaces import TrackState
+        p=FusionParams()
+        p.vehicle=replace(p.vehicle,max_steering_rad=.384375)
+        inner=AngledController(p,calibration=AngledCalibration(first_left_only=True,segment_s_exit=True))
+        inner._first_left_complete=True
+        inner._last_right_completed_at=0.0
+        # Confirm the C6 turn with raw left-open/outer-near readings.
+        def step(at,l,f,r):
+            z=SensorData(RangeSample(at,RangeStatus.TIMEOUT) if l is None else RangeSample(at,RangeStatus.OK,l),
+                         RangeSample(at,RangeStatus.OK,f),
+                         RangeSample(at,RangeStatus.OK,r))
+            return inner.step(z,TrackState(at),at)
+        for i in range(8):
+            step(1.+i*.10,.65,.45,.12+i*.015)
+        self.assertTrue(inner._segment_c6)
+        step(1.8,.59,.914,.293)
+        step(1.9,.59,.979,.289)
+        cmd=step(2.,None,.892,.274)
+        self.assertTrue(inner._segment_c6_relaxed)
+        self.assertLessEqual(cmd.steering_rad,.66*.384375+1e-9)
+        # A close outer return must not retain relaxed steering.
+        cmd=step(2.1,.61,.94,.08)
+        self.assertGreater(cmd.steering_rad,.66*.384375)
+
     def test_localization_expiry_continues_and_retries_map(self):
         h,n,sh=self.build();cmd,state,why,_=h.step(sensors(1.),1.,50.,.15)
         self.assertEqual(cmd,n.cmd);self.assertEqual(state,'SONAR_RACE')
