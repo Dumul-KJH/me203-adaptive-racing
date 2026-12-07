@@ -343,6 +343,25 @@ class SimulationTest(unittest.TestCase):
             self.assertAlmostEqual(track.length, geo.labels_by_distance()[-1][1], delta=0.05)
 
 
+class SweepTest(unittest.TestCase):
+    def test_duty_and_option_arguments(self):
+        from racing.side_sonar.sweep import build_opts, build_tune, parse_args
+        args = parse_args(["--corner-duty", "80", "--s-duty", "60", "--approach-duty", "85",
+                           "--tune", '{"s_unwind_curvature": null}', "--opt", "noise_std_m=0.01",
+                           "--stress", "to10"])
+        tune = build_tune(args)
+        self.assertEqual(tune["corner_duty_by_corner"], (80, 80, 80, 60, 60, 80))
+        self.assertEqual((tune["approach_duty"], tune["s_unwind_curvature"]), (85, None))
+        self.assertEqual(build_opts(args, "to10"), {"timeout_probability": 0.10, "noise_std_m": 0.01})
+
+    def test_single_case_in_process(self):
+        from racing.side_sonar.sweep import evaluate, summarize
+        results = evaluate({}, {}, geometries=((0.345, 0.345, 0.45),), seeds=(1,), workers=1)
+        s = summarize(results)
+        self.assertEqual((s["cases"], s["failed"]), (1, 0))
+        self.assertGreater(s["mean_lap_s"], 0)
+
+
 class RunnerTest(unittest.TestCase):
     def test_duty_overrides(self):
         cfg = build_config(parse_args(["--corner-duty", "45", "--s-duty", "28", "--straight-duty", "80"]))
