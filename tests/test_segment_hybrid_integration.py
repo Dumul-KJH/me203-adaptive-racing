@@ -168,6 +168,45 @@ class TestIntegration(unittest.TestCase):
         stop=ControlCommand(0.,.2)
         self.assertEqual(limit_without_map(stop,z,1.,S(),False,80.),stop)
 
+    def test_segment_first_opening_steers_before_latched_turn(self):
+        from racing.field.angled_race import AngledController,AngledCalibration
+        from racing.fusion.params import FusionParams
+        from racing.interfaces import TrackState
+        p=FusionParams()
+        p.vehicle=replace(p.vehicle,max_steering_rad=.384375)
+        for opened in (.7829,None):
+            c=AngledCalibration(first_left_only=True,early_turn_enabled=True,
+                                segment_fast_approach=True)
+            inner=AngledController(p,calibration=c)
+            inner._segment_recent_duty=100.
+            def z(t,l,r,f=.9314):
+                def sample(v):
+                    return RangeSample(t,RangeStatus.TIMEOUT) if v is None else RangeSample(t,RangeStatus.OK,v)
+                return SensorData(sample(l),sample(f),sample(r))
+            for t,l,r in [(1.,.1548,.1792),(1.096,.1623,.1759),(1.192,.1623,.1614)]:
+                inner.step(z(t,l,r),TrackState(t),t)
+            cmd=inner.step(z(1.288,opened,.1626),TrackState(1.288),1.288)
+            self.assertEqual(inner._lead_source,'segment_first_opening')
+            self.assertEqual(inner.debug.turn_dir,0)
+            self.assertGreater(cmd.steering_rad,.20)
+            # Returning corridor cancels the preparatory steering.
+            inner.step(z(1.384,.1655,.1726),TrackState(1.384),1.384)
+            self.assertEqual(inner._segment_preview_dir,0)
+    def test_segment_opening_preview_not_from_unconfirmed_corridor(self):
+        from racing.field.angled_race import AngledController,AngledCalibration
+        from racing.fusion.params import FusionParams
+        from racing.interfaces import TrackState
+        c=AngledCalibration(first_left_only=True,early_turn_enabled=True,
+                            segment_fast_approach=True)
+        inner=AngledController(FusionParams(),calibration=c)
+        inner._segment_recent_duty=100.
+        t=1.
+        z=SensorData(RangeSample(t,RangeStatus.OK,.78),RangeSample(t,RangeStatus.OK,.93),
+                     RangeSample(t,RangeStatus.OK,.16))
+        inner.step(z,TrackState(t),t)
+        self.assertNotEqual(inner._lead_source,'segment_first_opening')
+        self.assertEqual(inner.debug.turn_dir,0)
+
     def test_segment_only_handoff_never_calls_pf(self):
         h,n,sh=self.build()
         h.segment_only=True
