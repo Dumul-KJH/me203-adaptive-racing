@@ -78,9 +78,10 @@ def returned_pair(z,now):
 
 
 class HybridControl:
-    def __init__(self, field, shadow, pace, max_steer):
+    def __init__(self, field, shadow, pace, max_steer, segment_only=False):
         self.field=field
         self.shadow=shadow
+        self.segment_only=segment_only
         self.shadow.hybrid_entry_stabilize=True
         self.normal=field.normal
         self.pace=pace
@@ -109,7 +110,7 @@ class HybridControl:
         n._pace_at=now-.032
         n.inner._steer=previous_wheel
         if hasattr(n.inner,'c'):
-            n.inner.c=replace(n.inner.c,first_left_only=True)
+            n.inner.c=replace(n.inner.c,first_left_only=True,segment_s_exit=self.segment_only)
         entry=self.shadow.entry_pace
         old=entry.last_front
         if old is not None and old.fresh(now,.22):
@@ -117,6 +118,9 @@ class HybridControl:
             n._bound=(old.distance_m,old.captured_at_s,'ok')
             n.inner._last_front_ok=old
         self.normal_started=True
+        if self.segment_only:
+            self.shadow_disabled=True
+            self.last_map_reason='segment_only_no_map'
 
     def step(self,z,now,previous_duty,previous_wheel):
         from racing.interfaces import TrackState, STOP_REQUEST
