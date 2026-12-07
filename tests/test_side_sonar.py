@@ -237,6 +237,36 @@ class CornerTest(unittest.TestCase):
         self.assertFalse(c.launching(drv.t))
         self.assertLess(drv.last.curvature, 0.0)
 
+    def _launch_turn_run(self, rights, cfg=CFG):
+        """Launch with a 10 deg left turn; feed right readings (left ignored). Returns the driver."""
+        c = SideSonarController(cfg, launch_s=0.5, launch_turn_rad=math.radians(10))
+        drv = Driver(c)
+        left = straight_ranges(-0.03)[0]
+        for r in rights:
+            drv.feed(left, None)
+            drv.feed(None, r)
+        return c, drv
+
+    def test_launch_turn_ends_when_moving_away_from_the_right_wall(self):
+        # Base from one reading so the away readings arrive well before the dead-reckoned end.
+        cfg = replace(CFG, tuning=replace(CFG.tuning, launch_init_samples=1))
+        c, drv = self._launch_turn_run([0.070], cfg)
+        drv.feed(None, None); drv.feed(None, 0.096)                    # +2.6 cm: 1 of 2
+        self.assertEqual(drv.last.reason, "launch_turn")
+        drv.feed(None, None); drv.feed(None, 0.097)                    # 2 in a row: hold this reading
+        self.assertEqual(drv.last.reason, "launch_hold")
+        self.assertAlmostEqual(c.launch_right_m, 0.097)
+        self.assertLess(c.launch_turned, math.radians(10) * 0.8)       # ended by the wall, not the target
+
+    def test_launch_turn_ends_at_once_when_closing_in_and_holds_the_base(self):
+        c, drv = self._launch_turn_run([0.070, 0.071, 0.069])
+        drv.feed(None, None); drv.feed(None, 0.058)                    # 1.2 cm closer: one reading is enough
+        self.assertEqual(drv.last.reason, "launch_hold")
+        self.assertIsNone(c.launch_right_m)                            # holds the base (mean of the first 3)
+        self.assertAlmostEqual(sum(c.launch_init) / len(c.launch_init), 0.070)
+        self.assertGreater(drv.last.curvature, 0.0)                    # steers left, away from the wall
+        self.assertGreaterEqual(len(c.launch_init), 3)
+
     def test_no_corner_during_launch(self):
         # 2026-12-08: at the traffic light the left side is open; the launch entered C1 at 0.12 s.
         c = SideSonarController(CFG, launch_s=0.5)
@@ -819,8 +849,8 @@ class FromLineTest(unittest.TestCase):
         drives = [d for e, *d in self.events if e == "drive"]
         self.assertEqual(drives[1], [CFG.tuning.max_duty])       # launch right after green
         pings = [e[1] for e in self.events if e[0] == "ping"]
-        self.assertGreaterEqual(len(pings), 6)
-        self.assertEqual(pings[:6], ["right", "right", "left"] * 2)   # whole run inside the launch
+        self.assertGreaterEqual(len(pings), 11)
+        self.assertEqual(pings[:11], ["right"] * 5 + ["right", "right", "left"] * 2)   # inside the launch
         self.assertFalse(car.closed)                             # the line stage closes it
         self.assertIn(("sonar_close",), self.events)             # dry: racing closes its sonar
         import json
@@ -846,7 +876,8 @@ class FromLineTest(unittest.TestCase):
         folder, = Path(self.tmp.name).iterdir()
         self.assertAlmostEqual(json.loads((folder / "meta.json").read_text())["tape_heading_deg"], -16)
         self.assertEqual(launch_turn(None), 0.0)
-        self.assertAlmostEqual(launch_turn(math.radians(-50)), math.radians(30))
+        self.assertAlmostEqual(launch_turn(math.radians(-17)), math.radians(8.5))      # half
+        self.assertAlmostEqual(launch_turn(math.radians(-50)), math.radians(10))       # capped
 
     def test_dry_mismatch_is_refused(self):
         from racing.side_sonar.run import run

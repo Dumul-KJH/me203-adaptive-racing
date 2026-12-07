@@ -145,8 +145,10 @@ class SideSonarController:
           1. launch_turn_rad (left positive): heading error left by the line stage, which
              set the wheels along the tape at the red light. Keep that wheel angle
              (curvature tan(|turn|) / wheelbase) until the dead-reckoned turn reaches it.
-          2. Then hold the right-wall reading taken at that moment (the lane centre at
-             the hand-off point is not known).
+             The right wall can end the turn earlier (see _launch_step).
+          2. Then hold a right-wall reading (the lane centre at the hand-off point is not
+             known): the reading at the end of the turn, or the mean of the first
+             readings when there was no turn or the car was closing in on the wall.
         Normal course driving follows."""
         problems = config.problems()
         if problems:
@@ -164,7 +166,11 @@ class SideSonarController:
             raise ValueError("launch_s must be 0..2 s")
         self.launch_s = launch_s
         self.launched = False                    # a corner was entered: launch over
-        self.launch_right_m = None               # right wall distance held during launch
+        self.launch_right_m = None               # right wall distance held during launch (None: base)
+        self.launch_init = []                    # first right readings of the launch (base = mean)
+        self.launch_turn_over = False            # turn ended early by the right wall
+        self.launch_away_streak = 0
+        self.right_new = False                   # this step brought a new right sample
         if abs(launch_turn_rad) > math.radians(45):
             raise ValueError("launch_turn_rad must be within +/-45 deg")
         self.launch_turn_rad = launch_turn_rad
@@ -343,7 +349,7 @@ class SideSonarController:
             self.speed_est = self.cfg.speed.step(self.speed_est, self.last_duty, dt)
             if self.mode == STRAIGHT:
                 self.straight_distance += self.speed_est * dt
-                if self.launching(now_s):
+                if self.launching(now_s) and not self.launch_turn_over:
                     self.launch_turned += abs(self.last_curvature) * self.speed_est * dt
             elif self.mode == CORNER:
                 self.corner_turn += abs(self.last_curvature) * self.speed_est * dt
@@ -360,7 +366,7 @@ class SideSonarController:
         if self.started_s is None:
             self.started_s = now_s
         self.left.update(left)
-        self.right.update(right)
+        self.right_new = self.right.update(right)
         self._update_speed(now_s)
         if self.mode == STOP:
             return self._decision(0.0, self._stop_curvature(now_s), now_s, reason=self.stop_reason)
@@ -485,13 +491,36 @@ class SideSonarController:
         return now_s - self.started_s < self.launch_s
 
     def _launch_step(self, now_s: float) -> Decision:
-        """Max duty; first the heading turn left by the line stage, then hold the right wall."""
+        """Max duty; first the heading turn left by the line stage, then hold the right wall.
+
+        The turn ends at the dead-reckoned target, or earlier from the right wall:
+        moving away (launch_away_m, launch_away_samples in a row) -> hold that reading;
+        closing in (one reading launch_closer_m below the base) -> hold the base
+        (mean of the first launch_init_samples right readings)."""
         t = self.t
-        remaining = abs(self.launch_turn_rad) - self.launch_turned
-        if remaining > 0:
+        latest = self.right.latest() if self.right_new else None
+        reading = latest.distance_m if latest is not None and latest.status == RangeStatus.OK else None
+        if reading is not None and len(self.launch_init) < t.launch_init_samples:
+            self.launch_init.append(reading)
+        base = sum(self.launch_init) / len(self.launch_init) if self.launch_init else None
+        turning = not self.launch_turn_over and abs(self.launch_turn_rad) - self.launch_turned > 0
+        if turning and reading is not None and base is not None:
+            if reading < base - t.launch_closer_m:
+                self.launch_turn_over, turning = True, False
+                self.launch_right_m = None                       # hold the base
+            else:
+                self.launch_away_streak = self.launch_away_streak + 1 if reading >= base + t.launch_away_m else 0
+                if self.launch_away_streak >= t.launch_away_samples:
+                    self.launch_turn_over, turning = True, False
+                    self.launch_right_m = reading
+        if turning:
             curvature = math.copysign(math.tan(abs(self.launch_turn_rad)) / self.map.wheelbase_m,
                                       self.launch_turn_rad)
             return self._decision(t.max_duty, curvature, now_s, reason="launch_turn")
+        if not self.launch_turn_over and self.launch_turn_rad != 0 and self.launch_right_m is None:
+            # Turn done by dead reckoning: hold the reading at this moment.
+            self.launch_turn_over = True
+            self.launch_right_m = reading if reading is not None else self._fresh_wall(self.right, now_s)
         lateral = self._launch_lateral(now_s)
         self.lateral_from_launch = True
         if lateral is None:
@@ -501,13 +530,14 @@ class SideSonarController:
         return self._decision(t.max_duty, curvature, now_s, reason="launch_hold", lateral=lateral)
 
     def _launch_lateral(self, now_s: float) -> Optional[float]:
-        """Lateral (positive left) that keeps the first right-wall reading of the launch."""
+        """Lateral (positive left) that keeps the held right reading (default: the launch base)."""
         dr = self._fresh_wall(self.right, now_s)
-        if dr is None:
+        target = self.launch_right_m
+        if target is None and self.launch_init:
+            target = sum(self.launch_init) / len(self.launch_init)
+        if dr is None or target is None:
             return None
-        if self.launch_right_m is None:
-            self.launch_right_m = dr
-        return (dr - self.launch_right_m) * SIN60 + self.t.straight_offset_m
+        return (dr - target) * SIN60 + self.t.straight_offset_m
 
     def _corner_step(self, now_s: float, event: str = "") -> Decision:
         t = self.t

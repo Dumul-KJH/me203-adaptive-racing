@@ -20,7 +20,7 @@ Camera frames default to a 180-degree rotation for the downward mount.
 Image folders default to normal orientation because saved debug images are already corrected.
 Racing hand-off: main(argv, on_green) is called by racing.side_sonar.run --from-line.
     The red stop cuts the motor on the first red frame (RED_STOP_FRAC). Without --center the
-    wheels are then set along the tape (last tape heading). On green the motor is stopped
+    wheels are then turned toward the tape (STOP_WHEEL_SCALE of the last tape heading, capped). On green the motor is stopped
     (no GO sprint), the camera is closed and on_green(car, dry, tape_heading_rad) is called;
     the racing code takes over the same Car (its launch replaces the sprint).
     This file closes the Car when on_green returns. Without on_green, GO sprints as before.
@@ -119,6 +119,8 @@ RED_STOP_FRAC = 0.005            # [CALIB] red stop: cut the motor on the first 
                                  #         LIGHT_CONFIRM frames (2026-12-08 overshot the light; red was exactly 0
                                  #         in FOLLOW before the light in the 12/07 runs, first frames 0.007/0.051)
 STOP_HEADING_MAX_AGE_S = 0.5     # tape heading older than this is not used to set the wheels at the red stop
+STOP_WHEEL_SCALE = 0.5           # wheels at the red stop: this fraction of the tape heading (2026-12-08: the full
+STOP_WHEEL_MAX_DEG = 10.0        # 17 deg overshot at the racing launch), capped. Same as side_sonar.run launch.
 LIGHT_CONFIRM = 2                # consecutive frames needed before changing state
 STOP_ROW = 0.0                   # [CALIB] stop when the bottom of the red area reaches this fraction of image height
                                  #         0.0 = stop as soon as seen. Use red_bot read with --dry at the stop line
@@ -985,10 +987,12 @@ class CurveExitAssist:
 
 
 def wheels_along_tape(last_heading, now, curve_steering):
-    """Steer that points the front wheels along the tape (wheel angle = tape heading), or None."""
+    """Steer that turns the front wheels toward the tape (half its heading, capped), or None."""
     if last_heading is None or curve_steering is None or now - last_heading[0] > STOP_HEADING_MAX_AGE_S:
         return None
-    steer, _ = curve_steering.steer_for_angle(last_heading[1])
+    limit = math.radians(STOP_WHEEL_MAX_DEG)
+    wheel = float(np.clip(STOP_WHEEL_SCALE * last_heading[1], -limit, limit))
+    steer, _ = curve_steering.steer_for_angle(wheel)
     return float(np.clip(steer, -FOLLOW_STEER_LIMIT, FOLLOW_STEER_LIMIT))
 
 
@@ -1331,7 +1335,7 @@ def main(argv=None, on_green=None):
                     if wheels_at_tape:
                         stop_steer = wheels_along_tape(last_heading, now, curve_steering)
                         if stop_steer is not None:
-                            print(f"[{now:5.2f}s] wheels along the tape: heading "
+                            print(f"[{now:5.2f}s] wheels toward the tape: heading "
                                   f"{math.degrees(last_heading[1]):+.1f} deg, steer {stop_steer:+.2f}")
                     if alignment is not None:
                         stop_time = now if offline else time.monotonic() - t_start

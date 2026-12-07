@@ -195,6 +195,12 @@ class Tuning:
     # known). The S bend (C4, C5) is the tightest section. None = corner_duty everywhere.
     corner_duty_by_corner: Optional[Tuple[float, ...]] = (80.0, 80.0, 80.0, 60.0, 60.0, 80.0)
     max_duty: float = 100.0               # software cap for this module
+    # Launch after the line stage (2026-12-08 run: a 17 deg launch turn overshot, left wall touched).
+    # Right readings only decide the end of the launch turn; base = mean of the first readings.
+    launch_init_samples: int = 3          # right readings averaged into the launch base
+    launch_away_m: float = 0.025          # right >= base + this, launch_away_samples in a row: turn done
+    launch_away_samples: int = 2
+    launch_closer_m: float = 0.01         # right < base - this (one reading): end the turn, hold the base
     exit_hold_s: float = 0.10             # stay at corner duty briefly after the exit
     # Approach: the side beams see a corner only ~0.33 m ahead, too late to brake from
     # full speed. Near the dead-reckoned end of the straight the duty drops to
@@ -284,6 +290,9 @@ class SideSonarConfig:
             issues.append("straight_before_m needs one non-negative length per corner")
         if any(d not in (-1, 1) for d in c.order) or not c.order:
             issues.append("course order must contain only +1 / -1")
+        if not (t.launch_init_samples >= 1 and t.launch_away_samples >= 1
+                and t.launch_away_m > 0 and t.launch_closer_m > 0):
+            issues.append("launch_init_samples, launch_away_samples >= 1; launch_away_m, launch_closer_m > 0")
         if not 0 < t.contact_m < t.outer_gap_ref_m < t.wall_max_m:
             issues.append("contact_m < outer_gap_ref_m < wall_max_m required")
         if t.outer_close_m is not None and not (0 < t.outer_close_m < t.outer_gap_ref_m

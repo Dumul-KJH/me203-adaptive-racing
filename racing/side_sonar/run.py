@@ -11,8 +11,9 @@ on green it closes its camera and calls on_green(car, dry, tape_heading_rad) at 
 blind GO sprint, motor stopped); racing then starts with the same Car, steered around this
 config's servo centre (RecenteredCar), on the straight before C1 (first straight length
 unknown). The racing launch (--launch-s, default 0.5 s here) replaces the sprint: max duty,
-no corner detection, first turning by the line stage's heading with the wheels along the
-tape, then holding the right-wall reading; the right sensor is pinged twice per left ping.
+no corner detection, first turning by half the line stage's heading (cap 10 deg, the wheels
+as set at the red light), ended early by the right wall, then holding a right-wall reading;
+the first 5 pings are right only, then right, right, left.
 Then normal course driving. Racing options are checked before the line stage starts.
 
 Hardware comes from the existing team code (not redefined here):
@@ -151,14 +152,19 @@ def git_sha():
 
 
 LAUNCH_PING_PATTERN = ("right", "right", "left")
-LAUNCH_TURN_MAX_RAD = math.radians(30)   # larger line-stage headings are not trusted
+LAUNCH_RIGHT_ONLY_PINGS = 5              # the very first pings of the launch: right sensor only
+# Same scale and cap as line_tracing.STOP_WHEEL_SCALE / STOP_WHEEL_MAX_DEG (wheels set at the red light).
+# 2026-12-08: the full tape heading (17 deg) overshot; the tape still curves at the light.
+LAUNCH_TURN_SCALE = 0.5
+LAUNCH_TURN_MAX_RAD = math.radians(10)
 
 
 def launch_turn(tape_heading_rad):
     """Launch turn (left positive) from the line stage's tape heading (positive: tape leans right)."""
     if tape_heading_rad is None or not math.isfinite(tape_heading_rad):
         return 0.0
-    return max(-LAUNCH_TURN_MAX_RAD, min(LAUNCH_TURN_MAX_RAD, -tape_heading_rad))
+    turn = -LAUNCH_TURN_SCALE * tape_heading_rad
+    return max(-LAUNCH_TURN_MAX_RAD, min(LAUNCH_TURN_MAX_RAD, turn))
 
 # Sanity window for --servo-center: wider than any centre used so far (85..94), narrow enough
 # to catch a typo such as 9.1 or 910.
@@ -273,9 +279,15 @@ def run(args, car=None, line_dry=None, tape_heading_rad=None) -> str:
         names = ("left", "right")
         k = 0
         while True:
-            # Launch holds the right wall: ping right, right, left; otherwise alternate.
-            pattern = LAUNCH_PING_PATTERN if controller.launching(time.monotonic()) else names
-            name = pattern[k % len(pattern)]
+            # Launch holds the right wall: right only for the first pings, then right, right,
+            # left; otherwise alternate.
+            if controller.launching(time.monotonic()):
+                if k < LAUNCH_RIGHT_ONLY_PINGS:
+                    name = "right"
+                else:
+                    name = LAUNCH_PING_PATTERN[(k - LAUNCH_RIGHT_ONLY_PINGS) % len(LAUNCH_PING_PATTERN)]
+            else:
+                name = names[k % 2]
             k += 1
             sample = sonar.read(name)
             latest[name] = sample

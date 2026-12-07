@@ -836,9 +836,11 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertEqual(rows[9]["state"], "STOP")                                        # before 3 % red
         heading = math.atan(-0.15)
         self.assertEqual(len(seen), 1)
-        self.assertAlmostEqual(seen[0], heading, delta=math.radians(2))
+        self.assertAlmostEqual(seen[0], heading, delta=math.radians(2))                  # raw heading handed over
         stop_angle = float(rows[12]["angle"])
         self.assertLess(stop_angle, line_tracing.SERVO_CENTER)                           # wheels turned left
+        steer_full = (stop_angle - line_tracing.SERVO_CENTER) / line_tracing.STEER_RANGE
+        self.assertGreater(steer_full, -0.5)                                              # half heading: mild
         self.assertTrue(all(float(r["speed"]) == 0.0 for r in rows[8:]))
 
     def test_recovery_resumes_forward_on_stable_clipped_tape_after_settle(self):
