@@ -32,7 +32,7 @@ class FieldController:
         self.entry=EntrySync()
         self.narrow=AngledSupervisor(NarrowEntryController(p),replace(sp,side_contact_m=NARROW_RAW_MIN))
         c=replace(AngledCalibration(),general_arc_relax_fraction=pace.arc_relax_fraction,
-                  early_turn_enabled=True,early_turn_v2_enabled=False)
+                  early_turn_enabled=True,early_turn_v2_enabled=bool(pace.early_turn_v2_enabled))
         self.normal=PacedSupervisor(AngledController(p,calibration=c),replace(sp),pace)
         self.entered=False
         self.entry_only=entry_only
@@ -206,7 +206,8 @@ def main(argv=None):
     pace=plan_type(straight_pct=args.straight,corner_pct=args.corner,
         speed30_mps=float(row["speed_mps"]),cycle_s=float(data["ultrasonic"]["cycle_period_s"]),
         read_p95_s=float(data["ultrasonic"]["read_ms_p95"])/1000.,
-        early_turn_enabled=1,early_turn_v2_enabled=0,exit_flow_enabled=0,adaptive_exit_enabled=0)
+        early_turn_enabled=1,early_turn_v2_enabled=int(high_segment),
+        exit_flow_enabled=int(high_segment),adaptive_exit_enabled=int(high_segment))
     hwparams=replace(hwparams,max_duty=args.straight)
     shadow=None
     if args.mode=="segment":
