@@ -169,7 +169,9 @@ class Tuning:
     handover_rising_m: float = 0.15
     # Before the S handover, once the inner beam sees the next bend's outer wall, the
     # curvature is capped here so the reversal starts earlier (None = no cap).
-    s_unwind_curvature: Optional[float] = 1.0
+    # 0.7 from 1.0 at 13 V (operator: hand over to the right turn earlier). Sim S 80, 8 seeds:
+    # min C5 clearance 4.0 -> 8.9 cm at model speed, failures 2 -> 3 of 8 at speed x1.2.
+    s_unwind_curvature: Optional[float] = 0.7
     # Normal corner exit: once the inner beam reads closer than exit_unwind_m (the next
     # straight's wall coming into view), the curvature is capped at exit_unwind_curvature
     # before the exit is confirmed. None = off.
