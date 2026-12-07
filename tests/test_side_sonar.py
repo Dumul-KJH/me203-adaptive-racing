@@ -276,7 +276,9 @@ class SimulationTest(unittest.TestCase):
         r = simulate(CFG, CourseGeometry(), SimOptions(seed=1, laps=1))
         self.assertFalse(r.collided, r.events[-3:])
         self.assertEqual(r.completed_laps, 1)
-        self.assertEqual(r.corners, 6)
+        # At race duties the 0.78 m top straight can end before the 0.5 s finish delay,
+        # so the car may already be in C1 of the next lap when it stops.
+        self.assertIn(r.corners, (6, 7))
         self.assertGreater(r.min_clearance_m, 0.01)
 
     def test_sketch_geometry_one_lap(self):
@@ -329,6 +331,32 @@ class BenchTest(unittest.TestCase):
             folder = run_servo(parse_args(["servo", "--hold-s", "0.3", "--repeats", "1", "--log-dir", tmp]))
             lines = (Path(folder) / "servo.csv").read_text().splitlines()
             self.assertEqual(len(lines), 11)
+
+    def test_sonar_plan_patterns(self):
+        from racing.side_sonar.bench import sonar_plan
+        plan = sonar_plan((0.032, 0.015), ("LR", "LLR"), 6)
+        self.assertEqual([(iv, pat) for iv, pat, _ in plan],
+                         [(0.032, "LR"), (0.032, "LLR"), (0.015, "LR"), (0.015, "LLR")])
+        self.assertEqual(plan[1][2], ["left", "left", "right", "left", "left", "right"])
+
+    def test_sonar_summary(self):
+        from racing.side_sonar.bench import sonar_summary
+        rows = []
+        for k, (status, dist) in enumerate([("ok", 0.17), ("ok", 0.172), ("timeout", None), ("ok", 0.30),
+                                            ("invalid", None)]):
+            rows.append({"interval_s": 0.02, "pattern": "LR", "sensor": "left", "k": k, "t_s": 0.04 * k,
+                         "status": status, "distance_m": dist, "read_s": 0.002})
+        (s,) = sonar_summary(rows)
+        self.assertEqual((s["n"], s["ok_pct"], s["timeout_pct"], s["invalid_pct"]), (5, 60.0, 20.0, 20.0))
+        self.assertEqual(s["median_m"], 0.172)
+        self.assertEqual(s["outlier_pct"], 33.3)        # 0.30 is a spike
+        self.assertEqual(s["period_ms"], 40.0)
+
+    def test_sonar_args_validated(self):
+        from racing.side_sonar.bench import parse_args
+        self.assertEqual(parse_args(["sonar"]).pings, 150)
+        with self.assertRaises(SystemExit):
+            parse_args(["sonar", "--patterns", "LX"])
 
 
 if __name__ == "__main__":
