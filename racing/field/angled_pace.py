@@ -757,6 +757,45 @@ class PacedSupervisor(AngledSupervisor):
                 return float(pct)
         return 30.
 
+    def _segment_recenter_target(self,base,sensors,now):
+        """Accelerate while recentering in a measured paired corridor.
+        No centre-reference requirement; side clearance and steering
+        continuously limit speed. Raw stop, preview and recovery vetoes
+        remain outside and ahead of this ordinary pacing branch.
+        """
+        p,c=self.pace,self.inner.c
+        b=self.inner.debug
+        l,r,f=sensors.left,sensors.right,sensors.front
+        if (not isinstance(p,SegmentFastPacePlan) or base.motor_pwm<=0
+                or b.mode!="ANGLED_PAIR" or b.turn_dir or b.opening_side
+                or b.near_wall or self.inner._lead_active
+                or now<self._preview_until
+                or getattr(self.debug,"stop_reason","")):
+            return None
+        if not (all(q.fresh(now,.12) and .115<=q.distance_m<=.27 for q in (l,r))
+                and abs(l.captured_at_s-r.captured_at_s)<=.10
+                and .27<=l.distance_m+r.distance_m<=.43
+                and f.fresh(now,.12) and .65<f.distance_m<=c.range_m
+                and abs(base.steering_rad)<=.24):
+            return None
+        # Retain the side-history check for a shrinking wall even when
+        # the current sample is still outside the near-wall band.
+        for name,sample in (("left",l),("right",r)):
+            prev=self.inner._lead_previous.get(name)
+            if (prev is not None and prev.status==RangeStatus.OK
+                    and .04<=sample.captured_at_s-prev.captured_at_s<=.15):
+                slope=min(0.,(sample.distance_m-prev.distance_m)/
+                              (sample.captured_at_s-prev.captured_at_s))
+                if sample.distance_m+.14*slope<.105:
+                    return None
+        q_gap=max(0.,min(1.,(min(l.distance_m,r.distance_m)-.115)/.045))
+        q_steer=max(0.,min(1.,(.24-abs(base.steering_rad))/.12))
+        cap=min(p.straight_pct,50.+(p.straight_pct-50.)*min(q_gap,q_steer))
+        for candidate in range(int(cap),49,-1):
+            if self._eligible_front(f,now,max(float(candidate),self._pace_recent_pct),.15):
+                return float(candidate),"segment_recenter_accel",False
+        return None
+
     def _segment_cruise_floor(self,base,target,reason,sensors,now,recent):
         """Raise positive ordinary commands only on corroborated geometry.
         Never raise a stop, preview brake, or recovery command.
@@ -875,6 +914,9 @@ class PacedSupervisor(AngledSupervisor):
             if self._straight_count>=p.straight_confirm:
                 self._clear_exit_flow()
                 return p.straight_pct,"straight_boost",False
+            recenter=self._segment_recenter_target(base,sensors,now)
+            if recenter is not None:
+                return recenter
             return flow if flow is not None else (base_pct,"straight_confirming",False)
         # Hold (never increase) an already active straight boost over ONE
         # timeout, only with fresh genuine previous front clearance. No
@@ -892,6 +934,9 @@ class PacedSupervisor(AngledSupervisor):
         self._straight_stamps=None
         if flow is not None:
             return flow
+        recenter=self._segment_recenter_target(base,sensors,now)
+        if recenter is not None:
+            return recenter
         if p.corner_pct>40:
             return self._phased_corner(base,sensors,now)
         if (p.corner_pct>base_pct and b.mode=="ANGLED_CORNER"
