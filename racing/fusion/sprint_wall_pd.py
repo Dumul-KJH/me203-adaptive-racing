@@ -1,4 +1,4 @@
-"""One-second launch followed by ultrasonic wall PD."""
+"""One-second launch followed by ultrasonic wall PID."""
 from dataclasses import replace
 import sys
 
@@ -9,6 +9,9 @@ from racing.interfaces import ControlCommand, TrackState
 LAUNCH_S = 1.0
 LAUNCH_PWM = 1.0
 LAUNCH_FRONT_MIN_M = 0.70
+WALL_KI = 0.8                 # steering rad per metre-second of offset
+WALL_I_LIMIT_RAD = 0.06
+MAX_INTEGRAL_DT_S = 0.25
 
 
 class SprintWallPD(FusionController):
@@ -17,9 +20,33 @@ class SprintWallPD(FusionController):
         self.launch_at = None
         self.launched = False
         self.terminal = False
+        self.wall_i_rad = 0.0
+        self._last_wall_time = None
 
     def _ultrasonic_only_steer(self, now_s, front, left, right, offset, opening, us_steer):
-        return us_steer
+        near_m = self.p.corner.side_near_m
+        straight = (opening == 0 and left is not None and right is not None
+                    and min(left, right) > near_m and front is not None
+                    and front > self.p.corner.front_turn_m
+                    and offset is not None and us_steer is not None)
+        if not straight:
+            self.wall_i_rad = 0.0
+            self._last_wall_time = None
+            return us_steer
+
+        if self._last_wall_time is not None:
+            dt = now_s - self._last_wall_time
+            if 0 < dt <= MAX_INTEGRAL_DT_S:
+                limit = min(WALL_I_LIMIT_RAD, self.p.vehicle.max_steering_rad)
+                candidate = max(-limit, min(limit, self.wall_i_rad + WALL_KI * offset * dt))
+                current = us_steer + self.wall_i_rad
+                updated = us_steer + candidate
+                if abs(updated) <= self.p.vehicle.max_steering_rad or abs(updated) < abs(current):
+                    self.wall_i_rad = candidate
+            elif dt > MAX_INTEGRAL_DT_S:
+                self.wall_i_rad = 0.0
+        self._last_wall_time = now_s
+        return us_steer + self.wall_i_rad
 
     def step(self, sensors, track, now_s):
         if self.terminal:
