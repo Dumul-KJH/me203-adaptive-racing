@@ -1,0 +1,406 @@
+"""Hardware-free side-sonar racing controller.
+
+Inputs are the latest left and right RangeSample (sensors at +/-60 deg). Output is a
+duty (%) and a Car.steer value. No front sensor and no camera are used.
+
+Straight tracking
+    On a straight, a +/-60 deg beam hits its wall about 0.09 m ahead of the sensor.
+    p = range * sin(60) is the sensor-to-wall distance measured perpendicular to the
+    car. (p_right - p_left) / 2 is then the lateral offset of a point about 0.33 m
+    ahead of the rear axle (lateral error + 0.33 m * heading error, to first order),
+    and it does not depend on the track width. A proportional law on this look-ahead
+    offset is therefore already damped.
+
+Corners
+    The inner beam loses its wall (reading jumps or TIMEOUT) roughly 0.33-0.36 m
+    before the rear axle reaches the corner tangent. The controller then turns with a
+    feed-forward curvature and regulates the OUTER beam range, which inside the bend
+    points almost radially at the outer wall. The corner ends when the inner beam
+    finds a wall again. In the C4 -> C5 S bend the outer wall of C4 opens into the
+    inner side of C5; this hands over directly to the next corner.
+
+Speed
+    Straights run at a high duty. On corner detection the motor is cut for a short
+    time (entry braking), then the bend runs at the corner duty. An opening on the
+    side of the expected next corner is accepted after one reading.
+
+Safety (stops are motor duty 0; a physical brake is not verified)
+    Kept minimal because lap time is the goal: both sides blind and a bend that never
+    ends always stop; contact and long unexplained openings stop only when enabled.
+
+Simulation-tuned only. Not validated on the real car.
+"""
+import math
+from collections import deque
+from dataclasses import dataclass
+from typing import Optional
+
+from racing.interfaces import RangeSample, RangeStatus
+from racing.side_sonar.config import SIN60, SideSonarConfig
+from racing.side_sonar.steering import SteeringMap
+
+STRAIGHT, CORNER, STOP = "STRAIGHT", "CORNER", "STOP"
+
+
+@dataclass(frozen=True)
+class Decision:
+    duty_pct: float
+    steer: float
+    curvature: float
+    mode: str
+    corner: int                 # 1..6 while in a bend, 0 otherwise
+    next_corner: int            # 1..6, 0 when the course order is lost
+    lateral_m: Optional[float]  # look-ahead lateral estimate on straights, None if unknown
+    event: str = ""
+    reason: str = ""
+
+
+class SideTracker:
+    """Distinct readings of one sensor, newest last."""
+
+    def __init__(self, keep: int = 8):
+        self.history = deque(maxlen=keep)
+        self.last_valid_s = None    # last capture with OK or TIMEOUT (sensor alive)
+
+    def update(self, sample: Optional[RangeSample]) -> bool:
+        if sample is None:
+            return False
+        if self.history and sample.captured_at_s <= self.history[-1].captured_at_s:
+            return False
+        self.history.append(sample)
+        if sample.status in (RangeStatus.OK, RangeStatus.TIMEOUT):
+            self.last_valid_s = sample.captured_at_s
+        return True
+
+    def latest(self) -> Optional[RangeSample]:
+        return self.history[-1] if self.history else None
+
+    def fresh_distance(self, now_s: float, max_age_s: float) -> Optional[float]:
+        s = self.latest()
+        return s.distance_m if s is not None and s.fresh(now_s, max_age_s) else None
+
+    def rate(self, now_s: float, max_age_s: float, max_span_s: float = 0.25) -> Optional[float]:
+        """d(range)/dt (m/s) from the two newest OK readings, or None."""
+        ok = [s for s in self.history if s.status == RangeStatus.OK]
+        if len(ok) < 2 or not ok[-1].fresh(now_s, max_age_s):
+            return None
+        a, b = ok[-2], ok[-1]
+        span = b.captured_at_s - a.captured_at_s
+        if not 0 < span <= max_span_s:
+            return None
+        return (b.distance_m - a.distance_m) / span
+
+    def streak(self, predicate, since_s: float) -> int:
+        """Consecutive newest readings captured at or after since_s that satisfy predicate."""
+        count = 0
+        for s in reversed(self.history):
+            if s.captured_at_s < since_s or not predicate(s):
+                break
+            count += 1
+        return count
+
+
+class SideSonarController:
+    def __init__(self, config: SideSonarConfig = SideSonarConfig(), start_corner: int = 1,
+                 finish_after_corners: Optional[int] = None, finish_straight_s: float = 0.0,
+                 first_straight_m: Optional[float] = None):
+        """start_corner: the first corner ahead (1..6). first_straight_m: rough distance
+        from the start to that corner (default: the full straight before it)."""
+        problems = config.problems()
+        if problems:
+            raise ValueError("; ".join(problems))
+        n = len(config.course.order)
+        if type(start_corner) is not int or not 1 <= start_corner <= n:
+            raise ValueError(f"start_corner must be 1..{n}")
+        self.cfg = config
+        self.t = config.tuning
+        self.map = SteeringMap(config.servo, config.vehicle.wheelbase_m)
+        self.order = config.course.order
+        self.half_width = config.course.track_width_m / 2
+        self.first_straight_m = (config.course.straight_before_m[start_corner - 1]
+                                 if first_straight_m is None else first_straight_m)
+        self.finish_after_corners = finish_after_corners
+        self.finish_straight_s = finish_straight_s
+        self.left, self.right = SideTracker(), SideTracker()
+        self.mode = STRAIGHT
+        self.next_index: Optional[int] = start_corner - 1    # None = order lost
+        self.corner_dir = 0
+        self.corner_number = 0
+        self.corner_started_s = None
+        self.entered_from_straight = False
+        self.brake_s = 0.0
+        self.corner_magnitude = None
+        self.last_lateral = None
+        self.speed_est = 0.0
+        self.straight_distance = 0.0
+        self.last_duty = 0.0
+        self.last_step_s = None
+        self.last_exit_s = -math.inf
+        self.open_since_s = None
+        self.corners_done = 0
+        self.started_s = None
+        self.stop_reason = ""
+        self.last_curvature = 0.0
+
+    # ------------------------------------------------------------------ helpers
+    def _is_open(self, s: RangeSample) -> bool:
+        return s.status == RangeStatus.TIMEOUT or (s.status == RangeStatus.OK and s.distance_m > self.t.open_m)
+
+    def _is_wall(self, s: RangeSample) -> bool:
+        return s.status == RangeStatus.OK and s.distance_m <= self.t.wall_max_m
+
+    def _near(self, s: RangeSample) -> bool:
+        return s.status == RangeStatus.OK and s.distance_m <= self.t.exit_m
+
+    def _side(self, direction: int) -> SideTracker:
+        return self.left if direction > 0 else self.right
+
+    def _fresh_wall(self, tracker: SideTracker, now_s: float) -> Optional[float]:
+        d = tracker.fresh_distance(now_s, self.t.max_age_s)
+        return d if d is not None and d <= self.t.wall_max_m else None
+
+    def lateral_estimate(self, now_s: float) -> Optional[float]:
+        """Look-ahead lateral offset (m, positive left of centre) from straight side walls."""
+        lo = self.cfg.sensors.left.y_m
+        ro = -self.cfg.sensors.right.y_m
+        dl = self._fresh_wall(self.left, now_s)
+        dr = self._fresh_wall(self.right, now_s)
+        if dl is not None and dr is not None:
+            # Average of the two single-side estimates below; the track width cancels.
+            y = (dr * SIN60 + ro - dl * SIN60 - lo) / 2
+        elif dl is not None:
+            y = self.half_width - lo - dl * SIN60
+        elif dr is not None:
+            y = dr * SIN60 + ro - self.half_width
+        else:
+            return None
+        return y + self.t.side_bias_m
+
+    def _expected(self, offset: int = 0) -> Optional[int]:
+        if self.next_index is None:
+            return None
+        return self.order[(self.next_index + offset) % len(self.order)]
+
+    def _decision(self, duty, curvature, now_s, event="", reason="", lateral=None):
+        curvature = self.map.clamp_curvature(curvature)
+        self.last_curvature = curvature
+        duty = max(0.0, min(self.t.max_duty, duty))
+        self.last_duty = duty
+        return Decision(duty, self.map.curvature_to_steer(curvature), curvature, self.mode,
+                        self.corner_number if self.mode == CORNER else 0,
+                        0 if self.next_index is None else self.next_index + 1, lateral, event, reason)
+
+    def _stop(self, now_s, reason) -> Decision:
+        self.mode = STOP
+        self.stop_reason = reason
+        return self._decision(0.0, 0.0, now_s, event="stop", reason=reason)
+
+    def _enter_corner(self, now_s, direction) -> str:
+        expected = self._expected()
+        event = "corner_enter"
+        if expected is None:
+            event += ":order_lost"
+        elif expected != direction:
+            event += ":order_mismatch"
+            self.next_index = None
+        if direction < 0:
+            # The only right bend is C5: re-anchor the course order.
+            if -1 in self.order:
+                self.next_index = self.order.index(-1)
+        self.mode = CORNER
+        self.corner_dir = direction
+        self.corner_started_s = now_s
+        self.corner_number = 0 if self.next_index is None else self.next_index + 1
+        return event
+
+    def _corner_duty(self) -> float:
+        t = self.t
+        if t.corner_duty_by_corner is not None and self.corner_number:
+            return t.corner_duty_by_corner[self.corner_number - 1]
+        return t.corner_duty
+
+    def _expected_straight_m(self) -> Optional[float]:
+        if self.next_index is None:
+            return None
+        if self.corners_done == 0:
+            return self.first_straight_m
+        return self.cfg.course.straight_before_m[self.next_index]
+
+    def _approaching(self) -> bool:
+        """True near the dead-reckoned end of the straight (or when the order is lost)."""
+        length = self._expected_straight_m()
+        if length is None:
+            return True
+        margin = self.t.approach_margin_m + self.t.approach_margin_fraction * length
+        return self.straight_distance >= length - margin
+
+    def _straight_fraction(self) -> float:
+        """Dead-reckoned share of the expected straight covered since the last exit."""
+        length = self._expected_straight_m()
+        if length is None or length <= 0:
+            return 1.0          # lost order or no straight: no gating
+        return self.straight_distance / length
+
+    def _update_speed(self, now_s: float):
+        """Open-loop speed estimate from the commanded duty (used for braking time only)."""
+        if self.last_step_s is not None:
+            dt = max(0.0, now_s - self.last_step_s)
+            target = self.cfg.speed.steady_speed(self.last_duty) if self.last_duty > 0 else 0.0
+            rate = self.cfg.speed.acceleration_mps2 if target > self.speed_est else self.t.brake_decel_mps2
+            self.speed_est += max(-rate * dt, min(rate * dt, target - self.speed_est))
+            if self.mode == STRAIGHT:
+                self.straight_distance += self.speed_est * dt
+        self.last_step_s = now_s
+
+    def _finish_corner(self):
+        self.corners_done += 1
+        if self.next_index is not None:
+            self.next_index = (self.next_index + 1) % len(self.order)
+
+    # --------------------------------------------------------------------- step
+    def step(self, now_s: float, left: Optional[RangeSample], right: Optional[RangeSample]) -> Decision:
+        t = self.t
+        if self.started_s is None:
+            self.started_s = now_s
+        self.left.update(left)
+        self.right.update(right)
+        self._update_speed(now_s)
+        if self.mode == STOP:
+            return self._decision(0.0, 0.0, now_s, reason=self.stop_reason)
+
+        # ---- safety ----
+        if t.contact_stop:
+            for name, tracker in (("left", self.left), ("right", self.right)):
+                d = tracker.fresh_distance(now_s, t.max_age_s)
+                if d is not None and d < t.contact_m:
+                    return self._stop(now_s, "contact_" + name)
+        alive = [s for s in (self.left.last_valid_s, self.right.last_valid_s) if s is not None]
+        last_alive = max(alive) if alive else self.started_s
+        if now_s - last_alive > t.blind_stop_s:
+            return self._stop(now_s, "blind")
+        if (self.finish_after_corners is not None and self.mode == STRAIGHT
+                and self.corners_done >= self.finish_after_corners
+                and now_s - self.last_exit_s >= self.finish_straight_s):
+            return self._stop(now_s, "finished")
+
+        if self.mode == CORNER:
+            return self._corner_step(now_s)
+        return self._straight_step(now_s)
+
+    def _straight_step(self, now_s: float) -> Decision:
+        t = self.t
+        since = self.last_exit_s
+        lateral = self.lateral_estimate(now_s)
+        if now_s - self.last_exit_s >= t.min_straight_s:
+            expected = self._expected()
+            opened = {}
+            for d in (1, -1):
+                tracker = self._side(d)
+                latest = tracker.latest()
+                # One reading is enough only for a real far echo on the expected side;
+                # a lone TIMEOUT can be a dropped echo, so it needs the full count.
+                quick = (d == expected and latest is not None and latest.status == RangeStatus.OK
+                         and latest.captured_at_s >= since and self._is_open(latest))
+                streak = tracker.streak(self._is_open, since)
+                if quick:
+                    need = t.open_samples_expected
+                else:
+                    need = t.open_samples if expected in (None, d) else t.open_samples_unexpected
+                    recent = list(tracker.history)[-max(need, t.open_samples_timeout):]
+                    if any(r.status == RangeStatus.TIMEOUT for r in recent[-need:]):
+                        need = max(need, t.open_samples_timeout)
+                        if self._straight_fraction() < t.timeout_open_min_fraction:
+                            streak = 0  # too early on this straight for a TIMEOUT-based corner
+                opened[d] = streak >= need
+            for direction in (1, -1):
+                other = self._side(-direction)
+                if opened[direction] and not opened[-direction] and self._fresh_wall(other, now_s) is not None:
+                    event = self._enter_corner(now_s, direction)
+                    self.entered_from_straight = True
+                    excess = self.speed_est - self.cfg.speed.steady_speed(self._corner_duty())
+                    self.brake_s = max(0.0, min(t.entry_brake_max_s, excess / t.brake_decel_mps2))
+                    self.open_since_s = None
+                    return self._corner_step(now_s, event)
+            if opened[1] or opened[-1]:
+                # Opening without a usable opposite wall: unexplained. Hold straight, slow down.
+                if self.open_since_s is None:
+                    self.open_since_s = now_s
+                if t.one_side_open_stop_s is not None and now_s - self.open_since_s > t.one_side_open_stop_s:
+                    return self._stop(now_s, "unexplained_opening")
+            else:
+                self.open_since_s = None
+        if lateral is None:
+            self.last_lateral = None
+            return self._decision(t.corner_duty, 0.0, now_s, reason="no_wall", lateral=None)
+        gain = t.lateral_gain / (1.0 + (self.speed_est / t.gain_rolloff_mps) ** 2)
+        rate = 0.0
+        if self.last_lateral is not None and 0 < now_s - self.last_lateral[0] <= 0.15:
+            rate = (lateral - self.last_lateral[1]) / (now_s - self.last_lateral[0])
+        self.last_lateral = (now_s, lateral)
+        curvature = -gain * (lateral - t.straight_offset_m + t.lateral_rate_s * rate)
+        curvature = max(-t.straight_curvature_limit, min(t.straight_curvature_limit, curvature))
+        if now_s - self.last_exit_s < t.exit_hold_s or self.open_since_s:
+            duty = t.corner_duty
+        elif (self._approaching() or abs(lateral - t.straight_offset_m) > t.settle_error_m
+              or abs(rate) > t.settle_rate_mps):
+            duty = min(t.straight_duty, t.approach_duty)
+        else:
+            duty = t.straight_duty
+        return self._decision(duty, curvature, now_s, lateral=lateral)
+
+    def _corner_step(self, now_s: float, event: str = "") -> Decision:
+        t = self.t
+        s = self.corner_dir
+        inner, outer = self._side(s), self._side(-s)
+        elapsed = now_s - self.corner_started_s
+        if elapsed > t.max_corner_s:
+            return self._stop(now_s, "corner_timeout")
+        if elapsed >= t.min_corner_s:
+            # S bend: the outer wall of this corner opens into the inner side of the next one.
+            follow = self._expected(1)
+            if ((follow is None or follow == -s)
+                    and outer.streak(self._is_open, self.corner_started_s) >= t.open_samples
+                    and self._fresh_wall(inner, now_s) is not None):
+                self._finish_corner()
+                event = (event + " " if event else "") + "corner_exit " + self._enter_corner(now_s, -s)
+                self.entered_from_straight = False
+                return self._corner_step(now_s, event)
+            # Before an S bend the inner beam sees the next corner's outer wall early;
+            # do not leave to a straight then, wait for the outer opening (handover).
+            s_bend_ahead = follow == -s and elapsed < t.s_handover_max_s
+            if not s_bend_ahead and inner.streak(self._near, self.corner_started_s) >= t.exit_samples:
+                self._finish_corner()
+                self.mode = STRAIGHT
+                self.last_exit_s = now_s
+                self.straight_distance = 0.0
+                self.corner_dir = 0
+                return self._straight_step_with_event(now_s, (event + " " if event else "") + "corner_exit")
+        g = outer.fresh_distance(now_s, t.max_age_s)
+        if g is not None:
+            magnitude = t.corner_feedforward + t.outer_gain * (t.outer_gap_ref_m - g)
+            g_rate = outer.rate(now_s, t.max_age_s)
+            if g_rate is not None:
+                magnitude -= t.outer_gain * t.outer_rate_s * g_rate
+        elif event or self.corner_magnitude is None:
+            magnitude = t.corner_feedforward
+        else:
+            magnitude = self.corner_magnitude    # outer echo dropped: hold the last value
+        i = inner.fresh_distance(now_s, t.max_age_s)
+        if i is not None and i < t.inner_gap_min_m:
+            magnitude -= t.inner_gain * (t.inner_gap_min_m - i)
+        limit = self.map.max_left_curvature if s > 0 else self.map.max_right_curvature
+        floor = t.corner_curvature_min
+        if not self.entered_from_straight and elapsed < t.handover_hold_s:
+            # Just handed over inside the S bend: reverse the steering decisively.
+            floor = max(floor, t.handover_curvature)
+        magnitude = max(floor, min(limit, magnitude))
+        self.corner_magnitude = magnitude
+        duty = self._corner_duty()
+        if self.entered_from_straight and elapsed < self.brake_s:
+            duty = 0.0
+        return self._decision(duty, s * magnitude, now_s, event=event)
+
+    def _straight_step_with_event(self, now_s: float, event: str) -> Decision:
+        d = self._straight_step(now_s)
+        return Decision(d.duty_pct, d.steer, d.curvature, d.mode, d.corner, d.next_corner,
+                        d.lateral_m, (event + " " + d.event).strip(), d.reason)

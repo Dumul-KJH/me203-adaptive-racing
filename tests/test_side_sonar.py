@@ -1,0 +1,295 @@
+"""Hardware-free tests for racing.side_sonar (controller logic and offline simulation).
+
+Simulation results are model results, not field results.
+"""
+import math
+import types
+import unittest
+from dataclasses import replace
+
+from racing.interfaces import RangeSample, RangeStatus
+from racing.side_sonar.config import SIN60, SideSonarConfig, Tuning
+from racing.side_sonar.controller import CORNER, STOP, STRAIGHT, SideSonarController
+from racing.side_sonar.run import build_config, check_line_constants, parse_args
+from racing.side_sonar.sim import SimOptions, simulate
+from racing.side_sonar.steering import SteeringMap
+from racing.side_sonar.track import CourseGeometry
+
+CFG = SideSonarConfig()
+PERIOD = 0.036
+
+
+def ok(t, d):
+    return RangeSample(t, RangeStatus.OK, d)
+
+
+def timeout(t):
+    return RangeSample(t, RangeStatus.TIMEOUT)
+
+
+def straight_ranges(lateral=0.0, width=0.45):
+    """Exact +/-60 deg ranges on a straight corridor for a car parallel to the walls."""
+    left = (width / 2 - 0.065 - lateral) / SIN60
+    right = (width / 2 - 0.065 + lateral) / SIN60
+    return left, right
+
+
+class Driver:
+    """Feeds alternating left/right readings like the Pi loop."""
+
+    def __init__(self, controller, t=0.0):
+        self.c, self.t, self.k = controller, t, 0
+        self.left = self.right = None
+        self.last = None
+
+    def feed(self, left, right):
+        """left/right: distance, 'timeout', or None (keep the old reading). One sensor per call."""
+        name = "left" if self.k % 2 == 0 else "right"
+        value = left if name == "left" else right
+        if value is not None:
+            sample = timeout(self.t) if value == "timeout" else ok(self.t, value)
+            setattr(self, name, sample)
+        self.last = self.c.step(self.t + 0.004, self.left, self.right)
+        self.t += PERIOD
+        self.k += 1
+        return self.last
+
+    def run(self, n, left, right):
+        for _ in range(n):
+            self.feed(left, right)
+        return self.last
+
+
+class SteeringMapTest(unittest.TestCase):
+    def setUp(self):
+        self.m = SteeringMap(CFG.servo, CFG.vehicle.wheelbase_m)
+
+    def test_centre_is_93_4(self):
+        self.assertEqual(self.m.curvature_to_steer(0.0), 0.0)
+        self.assertAlmostEqual(self.m.steer_to_servo(0.0), 93.4)
+
+    def test_full_lock_matches_measured_radii(self):
+        left = self.m.curvature_to_steer(10.0)
+        right = self.m.curvature_to_steer(-10.0)
+        self.assertAlmostEqual(left, -1.0)
+        self.assertAlmostEqual(self.m.steer_to_servo(left), 48.4)
+        self.assertAlmostEqual(self.m.steer_to_servo(right), 135.0)
+        self.assertAlmostEqual(right, 41.6 / 45.0)
+        self.assertAlmostEqual(1 / self.m.steer_to_curvature(left), 0.364, places=6)
+        self.assertAlmostEqual(-1 / self.m.steer_to_curvature(right), 0.365, places=6)
+
+    def test_round_trip_and_sign(self):
+        for k in (-2.5, -1.0, -0.2, 0.3, 1.5, 2.7):
+            u = self.m.curvature_to_steer(k)
+            self.assertAlmostEqual(self.m.steer_to_curvature(u), k, places=9)
+            self.assertEqual(math.copysign(1, u), -math.copysign(1, k))   # left = negative steer
+
+
+class StraightTest(unittest.TestCase):
+    def test_lateral_estimate_both_sides_and_width_independent(self):
+        for width in (0.42, 0.45, 0.48):
+            c = SideSonarController(CFG)
+            left, right = straight_ranges(0.03, width)
+            c.step(0.0, ok(0.0, left), ok(0.0, right))
+            self.assertAlmostEqual(c.lateral_estimate(0.01), 0.03, places=9)
+
+    def test_lateral_estimate_single_side_uses_nominal_width(self):
+        c = SideSonarController(CFG)
+        left, right = straight_ranges(-0.04)
+        c.step(0.0, ok(0.0, left), timeout(0.0))
+        self.assertAlmostEqual(c.lateral_estimate(0.01), -0.04, places=9)
+
+    def test_steers_back_toward_target(self):
+        c = SideSonarController(CFG)
+        drv = Driver(c)
+        d = drv.run(4, *straight_ranges(0.06))          # left of centre
+        self.assertEqual(d.mode, STRAIGHT)
+        self.assertLess(d.curvature, 0)                 # turn right
+        self.assertGreater(d.steer, 0)
+        c2 = SideSonarController(CFG)
+        d2 = Driver(c2).run(4, *straight_ranges(-0.10))
+        self.assertGreater(d2.curvature, 0)
+
+    def test_unsettled_car_does_not_get_full_duty(self):
+        d = Driver(SideSonarController(CFG)).run(6, *straight_ranges(0.08))
+        self.assertLessEqual(d.duty_pct, CFG.tuning.approach_duty)
+
+
+class CornerTest(unittest.TestCase):
+    def straight(self, start_corner=1, n=20):
+        c = SideSonarController(CFG, start_corner=start_corner, first_straight_m=0.0)
+        drv = Driver(c)
+        drv.run(n, *straight_ranges(-0.03))
+        self.assertEqual(c.mode, STRAIGHT)
+        return c, drv
+
+    def test_far_echo_on_expected_side_enters_after_one_reading(self):
+        c, drv = self.straight()
+        right = straight_ranges(-0.03)[1]
+        if drv.k % 2:
+            drv.feed(None, right)
+        d = drv.feed(0.8, right)
+        self.assertEqual(d.mode, CORNER)
+        self.assertEqual(d.corner, 1)
+        self.assertGreater(d.curvature, 0)
+        self.assertEqual(d.duty_pct, 0.0)               # entry braking from speed
+
+    def test_single_timeout_is_not_a_corner(self):
+        c, drv = self.straight()
+        right = straight_ranges(-0.03)[1]
+        if drv.k % 2:
+            drv.feed(None, right)
+        drv.feed("timeout", right)
+        drv.feed(None, right)
+        self.assertEqual(c.mode, STRAIGHT)
+
+    def test_timeout_corner_needs_three_readings(self):
+        c, drv = self.straight()
+        right = straight_ranges(-0.03)[1]
+        left_timeouts = 0
+        while c.mode == STRAIGHT and left_timeouts < 10:
+            if drv.k % 2 == 0:
+                left_timeouts += 1
+            drv.feed("timeout", right)
+        self.assertEqual(c.mode, CORNER)
+        self.assertEqual(left_timeouts, CFG.tuning.open_samples_timeout)
+
+    def test_timeout_corner_rejected_early_on_a_long_straight(self):
+        c = SideSonarController(CFG, start_corner=2)    # long straight (3.04 m) ahead
+        drv = Driver(c)
+        drv.run(4, *straight_ranges(-0.03))
+        right = straight_ranges(-0.03)[1]
+        drv.run(10, "timeout", right)
+        self.assertEqual(c.mode, STRAIGHT)
+
+    def test_unexpected_side_needs_more_evidence(self):
+        c, drv = self.straight()                        # next corner C1 is a left
+        left = straight_ranges(-0.03)[0]
+        drv.run(4, left, 0.8)                           # 2 right readings
+        self.assertEqual(c.mode, STRAIGHT)
+        drv.run(6, left, 0.8)
+        self.assertEqual(c.mode, CORNER)
+        self.assertEqual(c.corner_dir, -1)
+        self.assertEqual(c.corner_number, 5)            # the only right bend re-anchors the order
+
+    def test_exit_when_inner_wall_returns(self):
+        c, drv = self.straight()
+        drv.run(2, 0.8, 0.12)
+        self.assertEqual(c.mode, CORNER)
+        drv.run(14, 0.6, 0.10)                          # inside the bend
+        self.assertEqual(c.mode, CORNER)
+        events = [drv.feed(0.20, 0.15).event for _ in range(6)]
+        d = drv.last
+        self.assertEqual(c.mode, STRAIGHT)
+        self.assertEqual(sum("corner_exit" in e for e in events), 1)
+        self.assertEqual(c.corners_done, 1)
+        self.assertEqual(d.next_corner, 2)
+
+    def test_outer_gap_regulation(self):
+        c, drv = self.straight()
+        drv.run(2, 0.8, 0.12)
+        drv.run(12, 0.6, 0.10)
+        mid = c.corner_magnitude
+        drv.run(4, 0.6, 0.05)                           # drifting toward the outer wall
+        self.assertGreater(c.corner_magnitude, mid)
+        drv.run(8, 0.6, 0.20)                           # far from the outer wall
+        self.assertLess(c.corner_magnitude, mid)
+
+    def test_s_bend_hands_over_to_right_corner(self):
+        c, drv = self.straight(start_corner=4)
+        drv.run(2, 0.8, 0.12)
+        self.assertEqual((c.mode, c.corner_number), (CORNER, 4))
+        drv.run(14, 0.25, 0.10)                         # inner wall seen early: no exit before the S
+        self.assertEqual((c.mode, c.corner_number), (CORNER, 4))
+        drv.run(4, 0.20, 0.8)                           # outer of C4 opens = inner of C5
+        self.assertEqual((c.mode, c.corner_number, c.corner_dir), (CORNER, 5, -1))
+        self.assertLessEqual(c.last_curvature, -CFG.tuning.handover_curvature + 1e-9)
+        self.assertEqual(c.last_duty, CFG.tuning.corner_duty_by_corner[4])   # no braking in the S
+
+    def test_corner_duty_per_corner(self):
+        c, drv = self.straight(start_corner=4)
+        drv.run(10, 0.8, 0.12)
+        self.assertEqual(c.last_duty, CFG.tuning.corner_duty_by_corner[3])
+
+
+class SafetyTest(unittest.TestCase):
+    def test_blind_stop(self):
+        c = SideSonarController(CFG)
+        c.step(0.0, ok(0.0, 0.18), ok(0.0, 0.18))
+        bad = RangeSample(0.6, RangeStatus.INVALID)
+        d = c.step(0.6, bad, bad)
+        self.assertEqual((d.mode, d.reason, d.duty_pct), (STOP, "blind", 0.0))
+        self.assertEqual(c.step(0.7, ok(0.7, 0.18), ok(0.7, 0.18)).mode, STOP)   # latched
+
+    def test_contact_does_not_stop_by_default(self):
+        c = SideSonarController(CFG)
+        self.assertNotEqual(c.step(0.0, ok(0.0, 0.025), ok(0.0, 0.30)).mode, STOP)
+        strict = replace(CFG, tuning=replace(CFG.tuning, contact_stop=True))
+        self.assertEqual(SideSonarController(strict).step(0.0, ok(0.0, 0.025), ok(0.0, 0.30)).reason,
+                         "contact_left")
+
+    def test_corner_timeout_stops(self):
+        c = SideSonarController(CFG, first_straight_m=0.0)
+        drv = Driver(c)
+        drv.run(20, *straight_ranges())
+        d = drv.run(int(CFG.tuning.max_corner_s / PERIOD) + 10, 0.8, 0.10)
+        self.assertEqual((d.mode, d.reason), (STOP, "corner_timeout"))
+
+    def test_finish_after_corners(self):
+        c = SideSonarController(CFG, finish_after_corners=1, finish_straight_s=0.2, first_straight_m=0.0)
+        drv = Driver(c)
+        drv.run(20, *straight_ranges())
+        drv.run(16, 0.8, 0.10)
+        d = drv.run(20, *straight_ranges())
+        self.assertEqual((d.mode, d.reason), (STOP, "finished"))
+
+    def test_invalid_config_rejected(self):
+        with self.assertRaises(ValueError):
+            SideSonarController(replace(CFG, tuning=replace(CFG.tuning, corner_duty_by_corner=(40.0,))))
+        with self.assertRaises(ValueError):
+            SideSonarController(CFG, start_corner=7)
+        self.assertEqual(CFG.problems(), [])
+
+
+class SimulationTest(unittest.TestCase):
+    """Closed-loop model runs (sensor/servo/speed models are assumptions)."""
+
+    def test_default_profile_one_lap_nominal_geometry(self):
+        r = simulate(CFG, CourseGeometry(), SimOptions(seed=1, laps=1))
+        self.assertFalse(r.collided, r.events[-3:])
+        self.assertEqual(r.completed_laps, 1)
+        self.assertEqual(r.corners, 6)
+        self.assertGreater(r.min_clearance_m, 0.01)
+
+    def test_sketch_geometry_one_lap(self):
+        r = simulate(CFG, CourseGeometry(corner_radius_m=0.38, s_radius_m=0.39, width_m=0.48),
+                     SimOptions(seed=2, laps=1))
+        self.assertFalse(r.collided, r.events[-3:])
+        self.assertEqual(r.completed_laps, 1)
+
+    def test_track_closes(self):
+        for geo in (CourseGeometry(), CourseGeometry(corner_radius_m=0.38, s_radius_m=0.39)):
+            track = geo.build()
+            self.assertTrue(track.closed)
+            self.assertAlmostEqual(track.length, geo.labels_by_distance()[-1][1], delta=0.05)
+
+
+class RunnerTest(unittest.TestCase):
+    def test_duty_overrides(self):
+        cfg = build_config(parse_args(["--corner-duty", "45", "--s-duty", "28", "--straight-duty", "80"]))
+        self.assertEqual(cfg.tuning.corner_duty_by_corner, (45, 45, 45, 28, 28, 45))
+        self.assertEqual(cfg.tuning.straight_duty, 80)
+        self.assertEqual(build_config(parse_args([])).servo.center_deg, 93.4)
+
+    def test_line_constant_check(self):
+        good = types.SimpleNamespace(STEER_DIR=1, SERVO_LIMIT=(45, 135))
+        self.assertEqual(check_line_constants(CFG, good), [])
+        bad = types.SimpleNamespace(STEER_DIR=-1, SERVO_LIMIT=(40, 140))
+        self.assertEqual(len(check_line_constants(CFG, bad)), 2)
+
+    def test_dry_is_default(self):
+        self.assertFalse(parse_args([]).drive)
+
+
+if __name__ == "__main__":
+    unittest.main()

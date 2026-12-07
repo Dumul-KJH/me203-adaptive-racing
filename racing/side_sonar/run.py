@@ -1,0 +1,184 @@
+"""Raspberry Pi runner for side-sonar racing (left/right ultrasonic only).
+
+    python3 -m racing.side_sonar.run                 # dry: sensors and decisions only, no motion
+    python3 -m racing.side_sonar.run --drive --laps 3
+
+Hardware comes from the existing team code (not redefined here):
+    motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 93.4 deg
+    ultrasonics    racing.fusion.sonar.UltrasonicReader, left (5, 6) and right (17, 27) only
+Dry mode never drives the motor or the servo. --drive is required for motion.
+
+Logs (git-ignored): logs/side_sonar/<time>/control.csv and meta.json.
+Not validated on the real car.
+"""
+import argparse
+import csv
+import json
+import subprocess
+import time
+from dataclasses import asdict, replace
+from pathlib import Path
+
+from racing.side_sonar.config import SideSonarConfig
+from racing.side_sonar.controller import STOP, SideSonarController
+
+CSV_FIELDS = ("t_s", "sensor", "status", "distance_m", "left_m", "right_m", "mode", "corner", "next_corner",
+              "duty_pct", "steer", "servo_deg", "curvature", "lateral_m", "speed_est_mps", "event", "reason")
+
+
+def build_config(args) -> SideSonarConfig:
+    cfg = SideSonarConfig()
+    t = cfg.tuning
+    changes = {}
+    if args.straight_duty is not None:
+        changes["straight_duty"] = args.straight_duty
+    if args.approach_duty is not None:
+        changes["approach_duty"] = args.approach_duty
+    if args.corner_duty is not None or args.s_duty is not None:
+        corner = t.corner_duty if args.corner_duty is None else args.corner_duty
+        base = t.corner_duty_by_corner or (t.corner_duty,) * len(cfg.course.order)
+        s_duty = base[3] if args.s_duty is None else args.s_duty
+        changes["corner_duty"] = corner
+        changes["corner_duty_by_corner"] = tuple(
+            s_duty if i in (3, 4) else (corner if args.corner_duty is not None else d) for i, d in enumerate(base))
+    if args.max_duty is not None:
+        changes["max_duty"] = args.max_duty
+    if changes:
+        cfg = replace(cfg, tuning=replace(t, **changes))
+    if args.servo_center is not None:
+        cfg = replace(cfg, servo=replace(cfg.servo, center_deg=args.servo_center))
+    return cfg
+
+
+def git_sha():
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2).stdout.strip()
+    except Exception:
+        return None
+
+
+def check_line_constants(cfg: SideSonarConfig, line):
+    """The Car class clips and maps with its own constants; they must match this config."""
+    problems = []
+    if line.STEER_DIR != cfg.servo.direction:
+        problems.append(f"STEER_DIR {line.STEER_DIR} != config {cfg.servo.direction}")
+    if tuple(line.SERVO_LIMIT) != tuple(cfg.servo.limit_deg):
+        problems.append(f"SERVO_LIMIT {line.SERVO_LIMIT} != config {cfg.servo.limit_deg}")
+    return problems
+
+
+def run(args) -> str:
+    cfg = build_config(args)
+    controller = SideSonarController(cfg, start_corner=args.start_corner,
+                                     finish_after_corners=len(cfg.course.order) * args.laps if args.laps else None,
+                                     finish_straight_s=args.finish_straight_s,
+                                     first_straight_m=args.first_straight_m)
+    from racing.course import line_tracing_low_mount as line
+    from racing.fusion.params import HardwareParams
+    from racing.fusion.sonar import UltrasonicReader
+    problems = check_line_constants(cfg, line)
+    if problems:
+        raise SystemExit("config does not match the Car code: " + "; ".join(problems))
+    hw = replace(HardwareParams(), ping_interval_s=args.ping_interval)
+    dry = not args.drive
+
+    folder = Path(args.log_dir) / time.strftime("%Y%m%d-%H%M%S")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "meta.json").write_text(json.dumps({
+        "tool": "side_sonar.run", "dry": dry, "args": vars(args), "git_sha": git_sha(),
+        "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s,
+        "validated_on_car": False}, indent=1, default=str))
+    print("log:", folder, "dry:", dry, flush=True)
+
+    import RPi.GPIO as GPIO
+    car = sonar = None
+    end = "exception"
+    log_file = (folder / "control.csv").open("w", newline="")
+    writer = csv.DictWriter(log_file, fieldnames=CSV_FIELDS)
+    writer.writeheader()
+    try:
+        car = line.Car(dry, cfg.servo.center_deg, cfg.servo.range_deg)
+        GPIO.setmode(GPIO.BCM)
+        sonar = UltrasonicReader(GPIO, {"left": hw.left_pins, "right": hw.right_pins}, hw, cfg.sensors.max_range_m)
+        car.steer(0.0)
+        car.drive(0)
+        if args.start_delay > 0:
+            time.sleep(args.start_delay)
+        latest = {"left": None, "right": None}
+        start = time.monotonic()
+        names = ("left", "right")
+        k = 0
+        while True:
+            name = names[k % 2]
+            k += 1
+            sample = sonar.read(name)
+            latest[name] = sample
+            now = time.monotonic()
+            d = controller.step(now, latest["left"], latest["right"])
+            servo = car.steer(d.steer)
+            car.drive(d.duty_pct if d.mode != STOP else 0)
+            left, right = latest["left"], latest["right"]
+            writer.writerow({
+                "t_s": round(now - start, 4), "sensor": name, "status": sample.status.value,
+                "distance_m": sample.distance_m, "left_m": left.distance_m if left else None,
+                "right_m": right.distance_m if right else None, "mode": d.mode, "corner": d.corner,
+                "next_corner": d.next_corner, "duty_pct": d.duty_pct, "steer": round(d.steer, 4),
+                "servo_deg": servo, "curvature": round(d.curvature, 4),
+                "lateral_m": None if d.lateral_m is None else round(d.lateral_m, 4),
+                "speed_est_mps": round(controller.speed_est, 3), "event": d.event, "reason": d.reason})
+            if d.event:
+                print(f"{now - start:7.2f}s {d.event} corner={d.corner} next={d.next_corner} {d.reason}", flush=True)
+            if d.mode == STOP:
+                end = "controller: " + d.reason
+                break
+            if now - start > args.max_run_s:
+                end = "max_run_s"
+                break
+    except KeyboardInterrupt:
+        end = "ctrl-c"
+    finally:
+        try:
+            if car is not None:
+                car.drive(0)
+                car.steer(0.0)
+        finally:
+            log_file.close()
+            if car is not None:
+                car.close()        # also calls GPIO.cleanup() for a real (not dry) car
+            if sonar is not None and dry:
+                sonar.close()
+    print("end:", end, "corners:", controller.corners_done, "log:", folder, flush=True)
+    return end
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="Side-sonar racing on the Pi (dry unless --drive).")
+    ap.add_argument("--drive", action="store_true", help="enable motor and servo output")
+    ap.add_argument("--laps", type=int, default=3, help="stop after this many laps (0 = no lap limit)")
+    ap.add_argument("--start-corner", type=int, default=1, help="first corner ahead of the car (1..6)")
+    ap.add_argument("--first-straight-m", type=float, default=None,
+                    help="rough distance from the start to the first corner (default: full straight)")
+    ap.add_argument("--finish-straight-s", type=float, default=0.5,
+                    help="keep driving this long after the last corner before stopping")
+    ap.add_argument("--max-run-s", type=float, default=120.0)
+    ap.add_argument("--start-delay", type=float, default=1.0)
+    ap.add_argument("--straight-duty", type=float, default=None)
+    ap.add_argument("--approach-duty", type=float, default=None)
+    ap.add_argument("--corner-duty", type=float, default=None, help="C1, C2, C3, C6 duty")
+    ap.add_argument("--s-duty", type=float, default=None, help="C4 and C5 (S bend) duty")
+    ap.add_argument("--max-duty", type=float, default=None)
+    ap.add_argument("--servo-center", type=float, default=None, help="default 93.4 deg (config)")
+    ap.add_argument("--ping-interval", type=float, default=0.032, help="minimum time between pings (s)")
+    ap.add_argument("--log-dir", default="logs/side_sonar")
+    args = ap.parse_args(argv)
+    if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:
+        ap.error("laps >= 0, max-run-s > 0 and ping-interval > 0 required")
+    return args
+
+
+def main(argv=None):
+    run(parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()
