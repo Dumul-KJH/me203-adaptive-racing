@@ -968,7 +968,7 @@ class AngledSupervisor(SupervisedController):
         return cmd
 
 
-def resolve_m1(data, tuning, *, confirmed_coast37=False):
+def resolve_m1(data, tuning):
     """Reuse measured motion and pin contracts, not legacy sensor extrinsics."""
     from racing.field import measurements as m
     if data.get("target_pilot"):
@@ -1004,7 +1004,7 @@ def resolve_m1(data, tuning, *, confirmed_coast37=False):
     # export these compatibility params as the actual new sensor geometry.
     # User corrected the 30% coast measurement from 37 mm to 3.7 mm.
     # Never silently rewrite the user's local measurement file.
-    if not confirmed_coast37 and math.isclose(float(row["coast_stop_m"]),.037,rel_tol=0.,abs_tol=1e-7):
+    if math.isclose(float(row["coast_stop_m"]),.037,rel_tol=0.,abs_tol=1e-7):
         raise ValueError("30% coast_stop_m still 0.037; user correction is 0.0037 m. Update local measurement with backup first.")
     vmax,stop,credit = low_speed_front_budget(
         float(row["speed_mps"]),float(row["coast_stop_m"]),

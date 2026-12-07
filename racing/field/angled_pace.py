@@ -140,15 +140,15 @@ class V23PacePlan(SegmentFastPacePlan):
     coast is a floor, NOT a demonstrated upper bound on stopping distance.
     Keep the recent-duty velocity envelope and raw emergency gate intact.
     """
-    coast30_user_m: float = .037
-    coast80_user_m: float = .037
-    coast100_user_m: float = .037
+    coast30_user_m: float = .0037
+    coast80_user_m: float = .0037
+    coast100_user_m: float = .0037
     approach_horizon_s: float = .30
 
     def __post_init__(self):
         super().__post_init__()
-        if self.coast30_user_m != .037 or min(self.coast80_user_m,self.coast100_user_m)<.037:
-            raise ValueError("V2.3 requires confirmed 37 mm coast and no lower high-duty floor")
+        if self.coast30_user_m != .0037 or min(self.coast80_user_m,self.coast100_user_m)<.0037:
+            raise ValueError("V2.3 requires confirmed 3.7 mm coast and no lower high-duty floor")
 
     def front_recheck_confirm_m(self,recent):
         # Reduce the old arbitrary 52cm confirmation threshold only.
@@ -188,16 +188,16 @@ class PaceDebug(SupervisedDebug):
     exit_flow_recenter_delta_m: float = 0.
 
 
-def corrected_copy(data, *, confirmed_coast37=False):
+def corrected_copy(data, *, confirmed_coast3p7=False):
     """Return a run-local copy; preserve and record the previous raw number."""
     out=copy.deepcopy(data)
     rows=[r for r in out["motor"]["speed_table"] if r["duty_pct"]==30]
     if len(rows)!=1 or rows[0].get("coast_stop_m") not in (.037,.0037,.00037):
         raise ValueError("expected known 30% coast record; inspect measurement manually")
     old=rows[0]["coast_stop_m"]
-    rows[0]["coast_stop_m"]=.037 if confirmed_coast37 else .00037
+    rows[0]["coast_stop_m"]= .0037 if confirmed_coast3p7 else .00037
     out.setdefault("sources",{})["motor.speed_table.30.coast_stop_m"]=(
-        (f"User confirmed 2026-12-07: 37 mm at 30%; original input {old} m" if confirmed_coast37
+        (f"User corrected 2026-12-07: 3.7 mm at 30%; original input {old} m" if confirmed_coast3p7
          else f"User correction 2026-12-06: 0.37 mm; original input {old} m; resolution unverified"))
     return out
 
