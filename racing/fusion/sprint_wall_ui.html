@@ -37,6 +37,7 @@ input[type=range]{flex:1;min-width:70px;accent-color:var(--lime);padding:0}outpu
 <p id="status" role="alert"></p>
 </section>
 <form class="card" id="settings">
+<button type="button" id="pid-trial" disabled>PID 시험 · 출발 0.3초</button>
 <button type="submit" class="run" id="run" disabled>시뮬레이션 실행</button>
 <h2>PID · 모터 출력</h2><div id="primary"></div>
 <details open><summary>코너 기본 조향</summary><div id="corner"></div></details>
@@ -128,7 +129,7 @@ $('play').onclick=()=>{if(frame===data.frames.length-1){time=0;frame=0;}setPlayi
 $('restart').onclick=()=>{time=0;frame=0;draw();setPlaying(true);};
 $('timeline').oninput=()=>{setPlaying(false);frame=Number($('timeline').value);time=data.frames[frame][0];draw();};
 $('settings').onsubmit=async event=>{
-  event.preventDefault();setPlaying(false);$('run').disabled=true;$('status').textContent='계산 중…';
+  event.preventDefault();setPlaying(false);$('run').disabled=$('pid-trial').disabled=true;$('status').textContent='계산 중…';
   const payload={tuning:{},environment:{}};
   for(const input of document.querySelectorAll('[data-group]')) payload[input.dataset.group][input.name]=Number(input.value);
   try{
@@ -137,10 +138,20 @@ $('settings').onsubmit=async event=>{
     data=result;project=fit(data.walls);frame=0;time=0;
     $('timeline').max=data.frames.length-1;$('play').disabled=$('restart').disabled=false;
     const r=data.result;
+    const ticks=r.mode_counts;
+    $('status').textContent=ticks.LAUNCH&&Object.keys(ticks).length===1
+      ? '출발 직진 중 종료됐어요. 아직 PID가 적용되지 않았어요. PID 시험 버튼으로 출발을 줄여 비교해 보세요.'
+      : r.stop_reason.includes('FRONT_STOP')
+        ? 'PID는 적용됐어요. 정면 정지 조건에서 주행이 끝났어요.'
+        : '';
     $('result').textContent=r.stop_reason+' · '+r.laps_completed+'/'+payload.environment.laps+' 랩 · 충돌 '+r.collisions+'회 · 최소 여유 '+(r.min_clearance_m*100).toFixed(1)+' cm';
-    $('status').textContent='';draw();setPlaying(true);
+    draw();setPlaying(true);
   }catch(error){$('status').textContent=error.message;}
-  finally{$('run').disabled=false;}
+  finally{$('run').disabled=$('pid-trial').disabled=false;}
+};
+$('pid-trial').onclick=()=>{
+  $('settings').elements.namedItem('LAUNCH_S').value='0.3';
+  $('settings').requestSubmit();
 };
 async function init(){
   try{
@@ -148,7 +159,7 @@ async function init(){
     const values=await response.json();
     for(const [name,value] of Object.entries(values.tuning)) field(name in primary?'primary':name.startsWith('CORNER_')?'corner':'advanced',name,value,primary[name]||name,values.help[name]);
     for(const [name,value] of Object.entries(values.environment)) field(name==='max_steer_deg'?'primary':'environment',name,value,environmentLabels[name]||primary[name]||name,environmentHints[name]);
-    $('run').disabled=false;$('settings').requestSubmit();
+    $('pid-trial').disabled=false;$('run').disabled=false;$('settings').requestSubmit();
   }catch(error){$('status').textContent=error.message;}
 }
 requestAnimationFrame(animate);init();
