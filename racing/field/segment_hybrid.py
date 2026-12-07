@@ -54,6 +54,23 @@ def limit_hybrid_pace(cmd,previous_duty,dt,now,localization,last_cap,last_cap_at
     return replace(cmd,motor_pwm=target/100.),last_cap,last_cap_at
 
 
+def limit_without_map(cmd,z,now,debug,localized,straight_cap):
+    """A lost map cannot predict a short straight's end. Cap only the
+    unsupported boost; never increase a command or alter steering.
+    Keep all sensor supervisor vetoes and the existing corner pace.
+    """
+    if localized or cmd.motor_pwm<=0:
+        return cmd
+    cap=min(60.,straight_cap)
+    if not returned_pair(z,now):
+        cap=min(cap,35.)
+    elif min(z.left.distance_m,z.right.distance_m)<.125:
+        cap=min(cap,40.)
+    if not z.front.fresh(now,.18):
+        cap=min(cap,30.)
+    return replace(cmd,motor_pwm=min(cmd.motor_pwm,cap/100.))
+
+
 def returned_pair(z,now):
     return (all(q.fresh(now,.18) and .09<=q.distance_m<=.30 for q in (z.left,z.right))
             and abs(z.left.captured_at_s-z.right.captured_at_s)<=.10
@@ -178,11 +195,11 @@ class HybridControl:
                 if self.front_wait_count>=2:
                     raise
                 self.front_wait_count+=1
-                self.front_wait=dict(start=now,last_stamp=z.front.captured_at_s,clear=0)
+                self.front_wait=dict(start=now,last_stamp=z.front.captured_at_s,clear=0,clear_times=[])
             base=STOP_REQUEST
         if self.front_wait is not None:
             wait=self.front_wait
-            if now-wait['start']>.90:
+            if now-wait['start']>1.20:
                 raise SupervisorStop('hybrid_front_recheck_expired')
             if (not returned_pair(z,now) or z.front.status.value in ('invalid','missing')
                     or (z.front.fresh(now,.18) and z.front.distance_m<=.52)):
@@ -191,8 +208,19 @@ class HybridControl:
                 wait['last_stamp']=z.front.captured_at_s
                 valid=(z.front.fresh(now,.18) and z.front.distance_m>.55
                        and n._eligible_front(z.front,now,30.,.12))
-                wait['clear']=wait['clear']+1 if valid else 0
-            if now-wait['start']>=.50 and wait['clear']>=2 and base.motor_pwm>0:
+                # Timeout is not a positive observation. Keep distinct
+                # genuine far returns for a short window, not necessarily
+                # consecutive, and require the CURRENT real echo to pass.
+                if valid:
+                    wait['clear_times'].append(z.front.captured_at_s)
+                elif z.front.status.value!='timeout':
+                    wait['clear_times'].clear()
+            wait['clear_times']=[at for at in wait['clear_times'] if 0<=now-at<=.45]
+            wait['clear']=len(wait['clear_times'])
+            latest_clear=(z.front.fresh(now,.12) and z.front.distance_m>.55
+                          and n._eligible_front(z.front,now,30.,.12))
+            if (now-wait['start']>=.50 and wait['clear']>=2 and latest_clear
+                    and base.motor_pwm>0):
                 self.front_wait=None
                 base=replace(base,motor_pwm=min(.25,base.motor_pwm))
             else:
@@ -211,5 +239,7 @@ class HybridControl:
         cmd,self.last_map_cap,self.last_map_cap_at=limit_hybrid_pace(
             cmd,previous_duty,dt,now,self.shadow.localization_debug if proposal is not None else {},
             self.last_map_cap,self.last_map_cap_at)
+        if self.shadow_disabled:
+            cmd=limit_without_map(cmd,z,now,n.debug,False,getattr(self.pace,'straight_pct',80.))
         self.last_mode=reason
         return cmd,'HYBRID_RACE' if reason=='hybrid_raceline' else 'SONAR_RACE',reason,proposal
