@@ -168,7 +168,8 @@ def parse_args(argv=None):
     ap.add_argument("--s-duty", type=float, default=None, help="C4 and C5 (S bend) duty")
     ap.add_argument("--max-duty", type=float, default=None)
     ap.add_argument("--servo-center", type=float, default=None, help="default 93.4 deg (config)")
-    ap.add_argument("--ping-interval", type=float, default=0.032, help="minimum time between pings (s)")
+    ap.add_argument("--ping-interval", type=float, default=0.010,
+                    help="minimum time between pings (s); E1 2026-12-07: 0.010 with L/R alternation is clean")
     ap.add_argument("--log-dir", default="logs/side_sonar")
     args = ap.parse_args(argv)
     if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:

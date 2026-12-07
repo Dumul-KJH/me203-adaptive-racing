@@ -81,6 +81,12 @@ class Tuning:
     max_age_s: float = 0.20               # a side reading older than this is ignored
     wall_max_m: float = 0.34              # beam range accepted as a straight side wall
     side_bias_m: float = 0.0              # added to the lateral estimate (sensor asymmetry trim)
+    # Wall distances are the median of the newest OK readings within this window (at most
+    # 3). E1: single spikes ~0.5 %, ~4 mm cycle-slip steps. 0.045 s = 3 readings at 20 ms.
+    filter_window_s: float = 0.045
+    # Rates (look-ahead error, outer gap) are least-squares slopes over this window, so
+    # fast updates do not turn 4 mm steps into large derivative kicks.
+    rate_window_s: float = 0.065
 
     # ---- straight tracking ----
     # Lateral target of the look-ahead point on straights (negative = right of centre).

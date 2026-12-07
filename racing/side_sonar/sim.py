@@ -31,9 +31,16 @@ class SimOptions:
     seed: int = 1
     laps: int = 3
     max_time_s: float = 150.0
-    ping_period_s: float = 0.036        # one sensor per period (reader minimum 0.032 s + echo)
+    # One sensor per period, left/right alternating. E1 (2026-12-07): a 10 ms ping
+    # interval with the L/R pattern works (each side every ~20 ms).
+    ping_period_s: float = 0.010
     delivery_delay_s: float = 0.004
-    noise_std_m: float = 0.004
+    noise_std_m: float = 0.002
+    # E1: readings step down by whole 40 kHz carrier cycles (~4.3 mm) and rare spikes
+    # land anywhere in 0.05..0.35 m.
+    cycle_slip_probability: float = 0.3
+    cycle_slip_m: float = 0.0043
+    spike_probability: float = 0.005
     timeout_probability: float = 0.02
     invalid_probability: float = 0.01
     cone_half_angle_deg: float = 7.5
@@ -110,6 +117,9 @@ def sonar_reading(pose, mount, walls, cfg, opts, rng, t):
         return RangeSample(t, RangeStatus.INVALID)
     timeout_draw = rng.random()
     noise = rng.gauss(0.0, opts.noise_std_m)
+    slip_draw, slips, spike_draw, spike = rng.random(), rng.randint(1, 2), rng.random(), rng.uniform(0.05, 0.35)
+    if slip_draw < opts.cycle_slip_probability:
+        noise -= slips * opts.cycle_slip_m
     origin = world((mount.x_m, mount.y_m), pose)
     best = None
     half = math.radians(opts.cone_half_angle_deg)
@@ -121,7 +131,7 @@ def sonar_reading(pose, mount, walls, cfg, opts, rng, t):
             best = hit[0]
     if best is None or timeout_draw < opts.timeout_probability:
         return RangeSample(t, RangeStatus.TIMEOUT)
-    distance = best + noise
+    distance = spike if spike_draw < opts.spike_probability else best + noise
     if distance < cfg.sensors.min_range_m:
         return RangeSample(t, RangeStatus.INVALID)
     if distance > cfg.sensors.max_range_m:

@@ -31,6 +31,7 @@ Safety (stops are motor duty 0; a physical brake is not verified)
 Simulation-tuned only. Not validated on the real car.
 """
 import math
+import statistics
 from collections import deque
 from dataclasses import dataclass
 from typing import Optional
@@ -53,6 +54,17 @@ class Decision:
     lateral_m: Optional[float]  # look-ahead lateral estimate on straights, None if unknown
     event: str = ""
     reason: str = ""
+
+
+def slope(points) -> Optional[float]:
+    """Least-squares slope of [(t, value)], or None for a degenerate time span."""
+    n = len(points)
+    mt = sum(t for t, _ in points) / n
+    mv = sum(v for _, v in points) / n
+    den = sum((t - mt) ** 2 for t, _ in points)
+    if den <= 0:
+        return None
+    return sum((t - mt) * (v - mv) for t, v in points) / den
 
 
 class SideTracker:
@@ -79,16 +91,34 @@ class SideTracker:
         s = self.latest()
         return s.distance_m if s is not None and s.fresh(now_s, max_age_s) else None
 
-    def rate(self, now_s: float, max_age_s: float, max_span_s: float = 0.25) -> Optional[float]:
-        """d(range)/dt (m/s) from the two newest OK readings, or None."""
+    def filtered_distance(self, now_s: float, max_age_s: float, window_s: float) -> Optional[float]:
+        """Median of the newest OK readings (at most 3) within window_s of the newest one.
+
+        The newest reading must be a fresh OK echo. E1 (2026-12-07) showed single spikes
+        (~0.5 %) and ~4 mm cycle-slip steps; at a 20 ms update the median removes both.
+        With slow updates the window holds one reading and this is the raw value.
+        """
+        newest = self.latest()
+        if newest is None or newest.status != RangeStatus.OK or not newest.fresh(now_s, max_age_s):
+            return None
+        values = [s.distance_m for s in self.history
+                  if s.status == RangeStatus.OK and s.captured_at_s >= newest.captured_at_s - window_s]
+        return statistics.median(values[-3:])
+
+    def rate(self, now_s: float, max_age_s: float, window_s: float = 0.0,
+             max_span_s: float = 0.25) -> Optional[float]:
+        """d(range)/dt (m/s): least-squares slope of the OK readings within window_s of the
+        newest one, or from the two newest OK readings when the window holds fewer."""
         ok = [s for s in self.history if s.status == RangeStatus.OK]
         if len(ok) < 2 or not ok[-1].fresh(now_s, max_age_s):
             return None
-        a, b = ok[-2], ok[-1]
-        span = b.captured_at_s - a.captured_at_s
-        if not 0 < span <= max_span_s:
-            return None
-        return (b.distance_m - a.distance_m) / span
+        newest_s = ok[-1].captured_at_s
+        points = [(s.captured_at_s, s.distance_m) for s in ok if s.captured_at_s >= newest_s - window_s]
+        if len(points) < 2:
+            points = [(s.captured_at_s, s.distance_m) for s in ok[-2:]]
+            if not 0 < points[1][0] - points[0][0] <= max_span_s:
+                return None
+        return slope(points)
 
     def streak(self, predicate, since_s: float) -> int:
         """Consecutive newest readings captured at or after since_s that satisfy predicate."""
@@ -130,7 +160,7 @@ class SideSonarController:
         self.entered_from_straight = False
         self.brake_s = 0.0
         self.corner_magnitude = None
-        self.last_lateral = None
+        self.lateral_history = deque(maxlen=8)    # (time, look-ahead lateral) on the straight
         self.speed_est = 0.0
         self.straight_distance = 0.0
         self.last_duty = 0.0
@@ -155,8 +185,11 @@ class SideSonarController:
     def _side(self, direction: int) -> SideTracker:
         return self.left if direction > 0 else self.right
 
+    def _wall_distance(self, tracker: SideTracker, now_s: float) -> Optional[float]:
+        return tracker.filtered_distance(now_s, self.t.max_age_s, self.t.filter_window_s)
+
     def _fresh_wall(self, tracker: SideTracker, now_s: float) -> Optional[float]:
-        d = tracker.fresh_distance(now_s, self.t.max_age_s)
+        d = self._wall_distance(tracker, now_s)
         return d if d is not None and d <= self.t.wall_max_m else None
 
     def lateral_estimate(self, now_s: float) -> Optional[float]:
@@ -307,10 +340,15 @@ class SideSonarController:
         """Straight-line lane keeping: (curvature, lateral rate) from the look-ahead error."""
         t = self.t
         gain = t.lateral_gain / (1.0 + (self.speed_est / t.gain_rolloff_mps) ** 2)
-        rate = 0.0
-        if self.last_lateral is not None and 0 < now_s - self.last_lateral[0] <= 0.15:
-            rate = (lateral - self.last_lateral[1]) / (now_s - self.last_lateral[0])
-        self.last_lateral = (now_s, lateral)
+        history = self.lateral_history
+        if history and now_s - history[-1][0] > 0.15:
+            history.clear()                     # stale: do not differentiate across a gap
+        if not history or now_s > history[-1][0]:
+            history.append((now_s, lateral))
+        points = [p for p in history if p[0] >= now_s - t.rate_window_s]
+        if len(points) < 2:
+            points = list(history)[-2:]
+        rate = (slope(points) or 0.0) if len(points) >= 2 else 0.0
         curvature = -gain * (lateral - t.straight_offset_m + t.lateral_rate_s * rate)
         return max(-t.straight_curvature_limit, min(t.straight_curvature_limit, curvature)), rate
 
@@ -357,7 +395,7 @@ class SideSonarController:
             else:
                 self.open_since_s = None
         if lateral is None:
-            self.last_lateral = None
+            self.lateral_history.clear()
             return self._decision(t.corner_duty, 0.0, now_s, reason="no_wall", lateral=None)
         curvature, rate = self._lane_curvature(now_s, lateral)
         if now_s - self.last_exit_s < t.exit_hold_s or self.open_since_s:
@@ -397,17 +435,17 @@ class SideSonarController:
                 self.straight_distance = 0.0
                 self.corner_dir = 0
                 return self._straight_step_with_event(now_s, (event + " " if event else "") + "corner_exit")
-        g = outer.fresh_distance(now_s, t.max_age_s)
+        g = self._wall_distance(outer, now_s)
         if g is not None:
             magnitude = t.corner_feedforward + t.outer_gain * (t.outer_gap_ref_m - g)
-            g_rate = outer.rate(now_s, t.max_age_s)
+            g_rate = outer.rate(now_s, t.max_age_s, t.rate_window_s)
             if g_rate is not None:
                 magnitude -= t.outer_gain * t.outer_rate_s * g_rate
         elif event or self.corner_magnitude is None:
             magnitude = t.corner_feedforward
         else:
             magnitude = self.corner_magnitude    # outer echo dropped: hold the last value
-        i = inner.fresh_distance(now_s, t.max_age_s)
+        i = self._wall_distance(inner, now_s)
         if i is not None and i < t.inner_gap_min_m:
             magnitude -= t.inner_gain * (t.inner_gap_min_m - i)
         limit = self.map.max_left_curvature if s > 0 else self.map.max_right_curvature

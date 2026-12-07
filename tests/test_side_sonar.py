@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from racing.interfaces import RangeSample, RangeStatus
 from racing.side_sonar.config import SIN60, SideSonarConfig, Tuning
-from racing.side_sonar.controller import CORNER, STOP, STRAIGHT, SideSonarController
+from racing.side_sonar.controller import CORNER, STOP, STRAIGHT, SideSonarController, SideTracker
 from racing.side_sonar.run import build_config, check_line_constants, parse_args
 from racing.side_sonar.sim import SimOptions, simulate
 from racing.side_sonar.steering import SteeringMap
@@ -83,6 +83,37 @@ class SteeringMapTest(unittest.TestCase):
             u = self.m.curvature_to_steer(k)
             self.assertAlmostEqual(self.m.steer_to_curvature(u), k, places=9)
             self.assertEqual(math.copysign(1, u), -math.copysign(1, k))   # left = negative steer
+
+
+class SideTrackerTest(unittest.TestCase):
+    def tracker(self, values, period=0.02):
+        tr = SideTracker()
+        for k, v in enumerate(values):
+            tr.update(timeout(k * period) if v is None else ok(k * period, v))
+        return tr, (len(values) - 1) * period
+
+    def test_median_removes_single_spike(self):
+        tr, now = self.tracker([0.169, 0.169, 0.315, 0.169])
+        self.assertAlmostEqual(tr.filtered_distance(now, 0.2, 0.045), 0.169)
+        tr, now = self.tracker([0.169, 0.169, 0.051])         # spike is the newest reading
+        self.assertAlmostEqual(tr.filtered_distance(now, 0.2, 0.045), 0.169)
+
+    def test_slow_updates_use_the_raw_reading(self):
+        tr, now = self.tracker([0.169, 0.20], period=0.064)
+        self.assertAlmostEqual(tr.filtered_distance(now, 0.2, 0.045), 0.20)
+
+    def test_newest_must_be_an_echo(self):
+        tr, now = self.tracker([0.169, 0.169, None])
+        self.assertIsNone(tr.filtered_distance(now, 0.2, 0.045))
+
+    def test_windowed_rate_smooths_cycle_slip(self):
+        tr, now = self.tracker([0.169, 0.169, 0.169, 0.1647])  # one 4.3 mm step
+        raw = tr.rate(now, 0.2)
+        smooth = tr.rate(now, 0.2, window_s=0.065)
+        self.assertAlmostEqual(raw, -0.215, places=3)
+        self.assertLess(abs(smooth), abs(raw) / 2)
+        tr, now = self.tracker([0.20, 0.19, 0.18, 0.17])       # a real approach is kept
+        self.assertAlmostEqual(tr.rate(now, 0.2, window_s=0.065), -0.5, places=6)
 
 
 class StraightTest(unittest.TestCase):
