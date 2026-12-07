@@ -100,6 +100,12 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
                 raise SupervisorStop("command_cap")
             elapsed=(time.perf_counter()-compute)*1000.
             if elapsed>50. or hw.clock()-now>.05:
+                if car is not None:car.drive(0)
+                rec.event("compute_overrun",dict(elapsed_ms=elapsed,wall_ms=(hw.clock()-now)*1000.,
+                    map_ms=None if hybrid is None else hybrid.last_map_ms,
+                    sonar_ms=None if hybrid is None else hybrid.last_sonar_ms,
+                    proposed_duty=cmd.motor_pwm*100.,previous_duty=previous_duty,
+                    **sensor_columns(z)))
                 raise SupervisorStop("control_compute_overrun")
             steer,duty=adapter(cmd,p.vehicle.max_steering_rad)
             wheel,how=smap.wheel_angle(steer)
@@ -120,7 +126,12 @@ def run(hw,rec,p,hwparams,sp,smap,pace,seconds,mode,shadow=None):
                               hybrid_entry_corner_ready=shadow.field_corner_ready,
                               hybrid_entry_pair_count=shadow.entry.pair_count,
                               hybrid_sonar_mode=getattr(hybrid.normal.debug,"b_mode",None),
-                              hybrid_sonar_turn_dir=getattr(hybrid.normal.debug,"turn_dir",0))
+                              hybrid_sonar_turn_dir=getattr(hybrid.normal.debug,"turn_dir",0),
+                              hybrid_sonar_pace_reason=getattr(hybrid.normal.debug,"pace_reason",None),
+                              hybrid_base_duty=hybrid.last_base_duty,
+                              hybrid_map_cap=hybrid.last_map_cap,
+                              hybrid_map_ms=hybrid.last_map_ms,
+                              hybrid_sonar_ms=hybrid.last_sonar_ms)
             if proposal is not None:
                 detail.update(shadow_state=proposal.state,shadow_reason=proposal.reason,
                               shadow_pwm=proposal.proposal.motor_pwm,shadow_steering=proposal.proposal.steering_rad,
