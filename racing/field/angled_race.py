@@ -77,6 +77,7 @@ class AngledCalibration:
     first_left_only: bool = False
     segment_s_exit: bool = False
     segment_fast_approach: bool = False
+    segment_arc_relief: float = .12
     # Positive physical offset to the right of the straight centreline.
     straight_right_offset_m: float = 0.
     outer_near_m: float = .125
@@ -798,7 +799,7 @@ class AngledController:
                         and outer is not None and outer>=.155
                         and gap is not None and gap>.085
                         and f.fresh(now_s,.12) and front is not None and front>.70):
-                    relief=.06+.06*clamp((outer-.155)/.065,0.,1.)
+                    relief=.06+(c.segment_arc_relief-.06)*clamp((outer-.155)/.065,0.,1.)
                     corner_fraction=min(corner_fraction,.92-relief)
                 goal = turn*corner_fraction*limit
                 # C6 follows a confirmed sustained right turn (C5).

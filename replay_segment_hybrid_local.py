@@ -17,13 +17,16 @@ from racing.simulation.measured_track import Dimensions
 from racing.simulation.segment_raceline import generate
 from racing.simulation.segment_timeout_guard import MapTimeoutGuard
 
-ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('control',type=Path);ap.add_argument('--measurements',type=Path,default=Path('config/field_measurements.json'));ap.add_argument('--segment-only',action='store_true');ap.add_argument('--straight',type=int,default=80);ap.add_argument('--corner',type=int,default=50);args=ap.parse_args()
+ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('control',type=Path);ap.add_argument('--measurements',type=Path,default=Path('config/field_measurements.json'));ap.add_argument('--segment-only',action='store_true');ap.add_argument('--straight',type=int,default=80);ap.add_argument('--corner',type=int,default=50);ap.add_argument("--d1",action="store_true");args=ap.parse_args()
 if not args.segment_only and (args.straight>80 or args.corner>50):ap.error('high caps require --segment-only')
 data=corrected_copy(json.loads(args.measurements.read_text()));p,hw,sp,smap=resolve_m1(data,AngledTuning())
 row=next(r for r in data['motor']['speed_table'] if r['duty_pct']==30)
 plan_type=SegmentFastPacePlan if args.segment_only and (args.straight>80 or args.corner>50) else FastPacePlan
 pace=plan_type(straight_pct=args.straight,corner_pct=args.corner,speed30_mps=float(row['speed_mps']),cycle_s=float(data['ultrasonic']['cycle_period_s']),read_p95_s=float(data['ultrasonic']['read_ms_p95'])/1000.,early_turn_enabled=1,early_turn_v2_enabled=0,
     exit_flow_enabled=0,adaptive_exit_enabled=0)
+if args.d1:
+    if not isinstance(pace,SegmentFastPacePlan):ap.error("D1 requires high-cap segment replay")
+    pace=replace(pace,age_prediction=1)
 if args.segment_only:
     shadow=EntryRacelineShadow(None,None,p,replace(sp),entry_cap=50,straight_cap=args.straight,corner_cap=args.corner,field_pace=pace)
 else:

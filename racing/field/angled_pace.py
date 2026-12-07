@@ -40,7 +40,7 @@ class PacePlan:
 
     def __post_init__(self):
         if not (all(math.isfinite(v) and v > 0 for k,v in vars(self).items()
-                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled','exit_flow_enabled','adaptive_exit_enabled','early_turn_v2_enabled'))
+                    if k not in ('side_recheck_enabled','front_recheck_enabled','corner_preview_enabled','early_turn_enabled','exit_flow_enabled','adaptive_exit_enabled','early_turn_v2_enabled','age_prediction'))
                 and 30 <= self.straight_pct <= 100
                 and 25 <= self.corner_pct <= min(self._corner_limit(),self.straight_pct)
                 and self.speed30_mps < self.speed80_est_mps < self.speed100_est_mps):
@@ -112,6 +112,17 @@ class FastPacePlan(PacePlan):
 @dataclass(frozen=True)
 class SegmentFastPacePlan(FastPacePlan):
     """Explicit sonar-only high-cap trial; 50% is a conditional cruise target."""
+    approach_horizon_s: float = .18
+    arc_relief: float = .12
+    age_prediction: int = 0
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not (.12 <= self.approach_horizon_s <= .30
+                and .06 <= self.arc_relief <= .18
+                and type(self.age_prediction) is int and self.age_prediction in (0,1)):
+            raise ValueError("segment trial tuning outside envelope")
+
     def _corner_limit(self):
         return 80.
 
@@ -749,7 +760,10 @@ class PacedSupervisor(AngledSupervisor):
             self._segment_front_sample=f
         if self._segment_front_slope>=-.30:
             return None
-        projected=f.distance_m+self._segment_front_slope*.18
+        horizon=getattr(self.pace,'approach_horizon_s',.18)
+        if getattr(self.pace,'age_prediction',0):
+            horizon+=max(0.,now-f.captured_at_s)
+        projected=f.distance_m+self._segment_front_slope*horizon
         # Preserve high speed on clear approaches; progressively limit
         # only when the projected ray would consume the braking reserve.
         for pct in range(int(self.pace.straight_pct),49,-5):

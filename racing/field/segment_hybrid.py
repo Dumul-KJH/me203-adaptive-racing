@@ -113,6 +113,7 @@ class HybridControl:
             from racing.field.angled_pace import SegmentFastPacePlan
             n.inner.c=replace(n.inner.c,first_left_only=True,segment_s_exit=self.segment_only,
                               segment_fast_approach=self.segment_only and isinstance(self.pace,SegmentFastPacePlan),
+                              segment_arc_relief=getattr(self.pace,"arc_relief",.12),
                               straight_right_offset_m=.015 if self.segment_only and isinstance(self.pace,SegmentFastPacePlan) else 0.)
         entry=self.shadow.entry_pace
         old=entry.last_front
@@ -245,7 +246,9 @@ class HybridControl:
         cmd,reason=pick_command(base,proposal,n.debug,self.shadow.localization_debug,max_steer=self.max_steer)
         cmd,self.last_map_cap,self.last_map_cap_at=limit_hybrid_pace(
             cmd,previous_duty,dt,now,self.shadow.localization_debug if proposal is not None else {},
-            self.last_map_cap,self.last_map_cap_at)
+            self.last_map_cap,self.last_map_cap_at,
+            accel_pct_s=(self.pace.accel_pct_s if self.segment_only and
+                         getattr(self.pace,"age_prediction",0) else 100.))
         from racing.field.angled_pace import SegmentFastPacePlan
         if self.shadow_disabled and not (self.segment_only and isinstance(self.pace,SegmentFastPacePlan)):
             cmd=limit_without_map(cmd,z,now,n.debug,False,getattr(self.pace,'straight_pct',80.))

@@ -182,10 +182,19 @@ def main(argv=None):
     ap.add_argument("--accept-estimated",action="store_true")
     ap.add_argument("--measurements",type=Path,default=Path("config/field_measurements.json"))
     ap.add_argument("--label",default="entry-test")
+    ap.add_argument("--d1",action="store_true",help="experimental age-aware approach and unified acceleration")
+    ap.add_argument("--arc-relief",type=float,default=.12,help="ordinary bend relief .06..18, C6 unchanged")
+    ap.add_argument("--approach-horizon",type=float,default=.18,help="front prediction horizon .12..30 seconds")
+    ap.add_argument("--accel",type=float,default=150.,help="PWM percentage points per second, 1..150")
     args=ap.parse_args(argv)
+    if (not .06<=args.arc_relief<=.18 or not .12<=args.approach_horizon<=.30
+            or not 1<=args.accel<=150):
+        ap.error("invalid D1 tuning envelope")
+    if (args.d1 or args.arc_relief!=.12 or args.approach_horizon!=.18 or args.accel!=150) and args.mode!="segment":
+        ap.error("D1 tuning requires segment mode")
     if not 1<=args.seconds<=120 or args.corner>args.straight:
         ap.error("invalid time or duty profile")
-    high_segment=args.mode=="segment" and (args.straight>80 or args.corner>50)
+    high_segment=args.mode=="segment" and (args.d1 or args.straight>80 or args.corner>50)
     if args.mode!="segment" and (args.straight>80 or args.corner>50):
         ap.error("high caps require segment mode")
     if high_segment and not args.accept_estimated:
@@ -208,6 +217,11 @@ def main(argv=None):
         read_p95_s=float(data["ultrasonic"]["read_ms_p95"])/1000.,
         early_turn_enabled=1,early_turn_v2_enabled=0,
         exit_flow_enabled=0,adaptive_exit_enabled=0)
+    if high_segment:
+        pace=replace(pace,age_prediction=int(args.d1),arc_relief=args.arc_relief,
+                     approach_horizon_s=args.approach_horizon,accel_pct_s=args.accel)
+    elif args.arc_relief!=.12 or args.approach_horizon!=.18 or args.accel!=150:
+        ap.error("tuning requires --d1 or high segment caps")
     hwparams=replace(hwparams,max_duty=args.straight)
     shadow=None
     if args.mode=="segment":
