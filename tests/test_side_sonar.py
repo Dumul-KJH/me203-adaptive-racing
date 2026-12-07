@@ -291,5 +291,27 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse(parse_args([]).drive)
 
 
+
+
+class BenchTest(unittest.TestCase):
+    def test_servo_schedule(self):
+        from racing.side_sonar.bench import SERVO_STEPS, servo_schedule
+        sched = servo_schedule(CFG, repeats=2, hold_s=1.0)
+        self.assertEqual(len(sched), 2 * len(SERVO_STEPS))
+        self.assertEqual([s[0] for s in sched[:3]], [0.0, 1.0, 2.0])
+        servos = {round(s[3], 1) for s in sched}
+        self.assertEqual(servos, {93.4, 124.9, 61.9, 48.4, 134.8})
+        self.assertTrue(all(45 <= s[3] <= 135 for s in sched))
+
+    def test_dry_servo_run_writes_log(self):
+        import tempfile
+        from pathlib import Path
+        from racing.side_sonar.bench import parse_args, run_servo
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = run_servo(parse_args(["servo", "--hold-s", "0.3", "--repeats", "1", "--log-dir", tmp]))
+            lines = (Path(folder) / "servo.csv").read_text().splitlines()
+            self.assertEqual(len(lines), 11)
+
+
 if __name__ == "__main__":
     unittest.main()
