@@ -4,15 +4,17 @@
     python3 -m racing.side_sonar.run --drive --laps 3
     python3 -m racing.side_sonar.run --drive --from-line   # line -> red/green light -> racing
 
---from-line runs racing/course/line_tracing_low_mount.main unchanged (its own servo
-centre 94 for line following, its own options: anything this parser does not know is
-passed to it). On GO it stops the motor, closes its camera and calls on_green(car, dry);
-racing then starts at once with the same Car, re-centred to this config's servo centre,
-on the straight before C1 (first straight length unknown). Racing options are checked
-before the line stage starts.
+--from-line runs racing/course/line_tracing.main (B's downward line tracing, its own
+servo centre 94 and its own options: anything this parser does not know is passed to it,
+e.g. --center --curve-follow --recover-line). On GO it drives straight at SPEED_GO (100)
+for GO_DRIVE_S (0.5 s), closes its camera and calls on_green(car, dry) with the motor still
+running; racing then starts at once with the same Car, steered around this config's servo
+centre (RecenteredCar), on the straight before C1 (first straight length unknown). Racing
+options are checked before the line stage starts.
 
 Hardware comes from the existing team code (not redefined here):
     motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 85 deg
+                   (--from-line: racing.course.line_tracing.Car from the line stage)
     ultrasonics    racing.fusion.sonar.UltrasonicReader, left (5, 6) and right (17, 27) only
 Dry mode never drives the motor or the servo. --drive is required for motion.
 
@@ -166,6 +168,25 @@ def check_line_constants(cfg: SideSonarConfig, line):
     return problems
 
 
+class RecenteredCar:
+    """A line-stage Car (fixed module centre) steered around this config's servo centre.
+
+    line_tracing.Car maps steer s to SERVO_CENTER + STEER_DIR * STEER_RANGE * s with module
+    constants; racing wants center_deg + direction * range_deg * u. Solve for s.
+    """
+
+    def __init__(self, car, line, servo):
+        self.car = car
+        self.scale = (servo.direction * servo.range_deg) / (line.STEER_DIR * line.STEER_RANGE)
+        self.shift = (servo.center_deg - line.SERVO_CENTER) / (line.STEER_DIR * line.STEER_RANGE)
+
+    def steer(self, u):
+        return self.car.steer(self.scale * u + self.shift)
+
+    def drive(self, duty):
+        return self.car.drive(duty)
+
+
 def preflight(args):
     """Config, controller and Car-constant checks (raises SystemExit); returns the config."""
     cfg = build_config(args)
@@ -173,10 +194,10 @@ def preflight(args):
         SideSonarController(cfg, start_corner=args.start_corner)     # validates the config
     except ValueError as exc:
         raise SystemExit(f"racing config: {exc}")
-    from racing.course import line_tracing_low_mount as line
+    from racing.course import line_tracing as line
     problems = check_line_constants(cfg, line)
     if problems:
-        raise SystemExit("config does not match the Car code: " + "; ".join(problems))
+        raise SystemExit("config does not match the line-stage Car code: " + "; ".join(problems))
     return cfg
 
 
@@ -187,15 +208,18 @@ def run(args, car=None, line_dry=None) -> str:
                                      finish_after_corners=len(cfg.course.order) * args.laps if args.laps else None,
                                      finish_straight_s=args.finish_straight_s,
                                      first_straight_m=args.first_straight_m, launch_s=args.launch_s)
-    from racing.course import line_tracing_low_mount as line
     from racing.fusion.params import HardwareParams
     from racing.fusion.sonar import UltrasonicReader
+    own_car = car is None
+    if own_car:
+        from racing.course import line_tracing_low_mount as line
+    else:
+        from racing.course import line_tracing as line
     problems = check_line_constants(cfg, line)
     if problems:
         raise SystemExit("config does not match the Car code: " + "; ".join(problems))
     hw = replace(HardwareParams(), ping_interval_s=args.ping_interval)
     dry = not args.drive
-    own_car = car is None
     if not own_car and bool(line_dry) != dry:
         raise RuntimeError(f"line stage dry={line_dry} but racing dry={dry}")
 
@@ -219,15 +243,16 @@ def run(args, car=None, line_dry=None) -> str:
         if own_car:
             car = line.Car(dry, cfg.servo.center_deg, cfg.servo.range_deg)
         else:
-            car.drive(0)
-            # The line stage follows with its own centre; racing uses this config's.
-            car.center, car.steer_range = cfg.servo.center_deg, cfg.servo.range_deg
+            # The line stage steers around its own centre; racing uses this config's.
+            # The motor keeps the GO sprint duty: no stop at the hand-off.
+            car = RecenteredCar(car, line, cfg.servo)
         GPIO.setmode(GPIO.BCM)
         sonar = UltrasonicReader(GPIO, {"left": hw.left_pins, "right": hw.right_pins}, hw, cfg.sensors.max_range_m)
         car.steer(0.0)
-        car.drive(0)
-        if own_car and args.start_delay > 0:      # after GO: start at once
-            time.sleep(args.start_delay)
+        if own_car:
+            car.drive(0)
+            if args.start_delay > 0:              # after GO: start at once
+                time.sleep(args.start_delay)
         latest = {"left": None, "right": None}
         start = time.monotonic()
         names = ("left", "right")
@@ -285,7 +310,8 @@ def run(args, car=None, line_dry=None) -> str:
 
 
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser(description="Side-sonar racing on the Pi (dry unless --drive).")
+    ap = argparse.ArgumentParser(description="Side-sonar racing on the Pi (dry unless --drive).",
+                                 allow_abbrev=False)    # unknown options go to the line stage
     ap.add_argument("--drive", action="store_true", help="enable motor and servo output")
     ap.add_argument("--laps", type=int, default=3, help="stop after this many laps (0 = no lap limit)")
     ap.add_argument("--start-corner", type=int, default=1, help="first corner ahead of the car (1..6)")
@@ -309,15 +335,13 @@ def parse_args(argv=None):
     ap.add_argument("--log-dir", default="logs/side_sonar")
     ap.add_argument("--from-line", action="store_true",
                     help="start with the line-tracing and traffic-light stage, race on green")
-    ap.add_argument("--launch-s", type=float, default=None,
-                    help="seconds at max duty right after the start (default: 0.5 with "
-                         "--from-line, i.e. after the green light; 0 otherwise)")
+    ap.add_argument("--launch-s", type=float, default=0.0,
+                    help="extra seconds at max duty once racing starts (default 0: with "
+                         "--from-line the line stage already sprints 0.5 s at 100%% on green)")
     args, line_args = ap.parse_known_args(argv)
     if line_args and not args.from_line:
         ap.error("unrecognized arguments: " + " ".join(line_args))
     args.line_args = line_args
-    if args.launch_s is None:
-        args.launch_s = 0.5 if args.from_line else 0.0
     if not 0 <= args.launch_s <= 2:
         ap.error("launch-s must be 0..2 s")
     if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:
@@ -328,7 +352,7 @@ def parse_args(argv=None):
 
 
 def line_argv(args):
-    """Arguments for line_tracing_low_mount.main: dry unless --drive, then the pass-through."""
+    """Arguments for line_tracing.main: dry unless --drive, then the pass-through."""
     return ([] if args.drive else ["--dry"]) + list(args.line_args)
 
 
@@ -339,7 +363,7 @@ def main(argv=None, line_main=None):
         return
     preflight(args)                              # fail before the line stage, not at GO
     if line_main is None:
-        from racing.course.line_tracing_low_mount import main as line_main
+        from racing.course.line_tracing import main as line_main
     ends = []
     line_main(argv=line_argv(args), on_green=lambda car, dry: ends.append(run(args, car, dry)))
     if not ends:

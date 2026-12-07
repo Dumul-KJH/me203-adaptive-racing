@@ -151,22 +151,25 @@ E2 이전 속도 모델(100% = 1.45 m/s, 일정 감속 3 m/s²)의 현재 기본
 ## 라인트레이싱 → 레이싱 연결 (`--from-line`)
 
 ```bash
-python3 -m racing.side_sonar.run --drive --from-line --straight-duty 100 --approach-duty 100 --corner-duty 100 --s-duty 70
+python3 -m racing.side_sonar.run --drive --from-line --center --curve-follow --recover-line --lens-to-rear-axle-mm 243 --save-every 0 --straight-duty 100 --approach-duty 100 --corner-duty 100 --s-duty 70
 ```
 
 동작 순서는 다음과 같다.
 
 1. **시작 전 검사:** 레이싱 설정(duty, `--tune`, Car 상수)을 먼저 검사한다. 틀리면 라인 단계를 시작하지 않고 끝낸다.
-2. **라인 단계:** `racing/course/line_tracing_low_mount.main`을 고치지 않고 그대로 부른다. 그래서 라인 추종, 적색 정지, 정렬, 녹색 확인은 B 코드 그대로 동작한다. 라인 단계의 서보 중립도 그 코드의 94°다. 이 parser가 모르는 옵션은 라인 단계로 넘어간다(예: `--curve-outside-cm 2.0`, `--show`).
-3. **넘겨받기:** GO가 되면 라인 코드가 모터를 멈추고 카메라와 초음파를 닫은 뒤 `on_green(car, dry)`를 부른다. 레이싱은 같은 Car를 받아 아래처럼 바로 출발한다.
-   - Car 중립을 이 config의 85°로 바꾼다.
-   - 출발 대기(`--start-delay`)를 하지 않는다.
-   - 초록불 직후 0.5초 동안 최고 출력(`max_duty`, 100%)으로 간다. 조향은 그동안에도 벽 기준 차선 유지를 한다. 그 전에 C1에 들어가면 그 순간 끝난다. 길이는 `--launch-s`로 바꾸고, `0`이면 끈다. 기본값은 `--from-line`일 때만 0.5초이고, 단독 실행은 0이다. 라인 코드 단독 실행의 "초록불 후 40%로 1초 직진"은 합친 실행에서는 일어나지 않는다.
+2. **라인 단계:** B의 아래쪽 카메라 라인트레이싱 `racing/course/line_tracing.main`을 부른다(브랜치 `feat/b-downward-line-tracing`의 1510c17에서 가져옴). 라인 추종, 적색 정지, 정렬, 녹색 확인은 B 코드 그대로다. 라인 단계의 서보 중립도 그 코드의 `SERVO_CENTER` 94°다. 이 parser가 모르는 옵션은 라인 단계로 넘어간다(`--center --curve-follow --recover-line --lens-to-rear-axle-mm 243`, `--show`, `--no-wait` 등). `--no-wait`가 없으면 라인 코드가 시작 전에 Enter를 기다린다.
+3. **연결 지점(B 코드 수정):** `line_tracing.main(argv=None, on_green=None)`. `on_green`이 없으면(단독 실행) 기존과 똑같이 동작한다. 있으면 GO에서 기존대로 0.5초(`GO_DRIVE_S`) 동안 100%(`SPEED_GO`)로 직진한 뒤, 모터를 멈추지 않고 카메라를 닫고 로그를 flush한 다음 `on_green(car, dry)`를 부른다. 레이싱이 끝나면 라인 코드의 `finally`가 모터를 멈추고 Car를 닫는다.
+4. **넘겨받기:** 레이싱은 같은 Car를 받아 바로 출발한다.
+   - B의 Car는 모듈 상수 94°를 중심으로 조향하므로, `RecenteredCar`가 조향값을 바꿔 이 config의 85° 중심으로 조향한다(servo = 85 + 45·u).
+   - 모터를 멈추지 않고, 출발 대기(`--start-delay`)도 하지 않는다. 첫 제어 주기부터 레이싱 duty가 나간다.
+   - 초록불 후 0.5초 100%는 라인 코드가 이미 하므로, 레이싱 쪽 추가 최고출력 구간(`--launch-s`)은 기본 0이다. 더 원하면 `--launch-s 0.3`처럼 켠다(벽 기준 조향은 그대로, C1에 들어가면 끝).
    - C1 앞 직선에서 출발한다. 첫 직선 길이는 모르는 것으로 둔다.
-4. **기록:** 레이싱 로그는 따로 하나 남기고(`meta.json`의 `from_line: true`, `laps.json`), 라인 단계 로그는 라인 코드가 따로 남긴다. 랩타임은 레이싱 시작부터 잰다.
-5. **종료:** `--drive`가 없으면 라인 단계도 `--dry`로 돈다. 라인과 레이싱의 dry 설정이 다르면 레이싱을 거부한다. Car는 라인 코드가 마지막에 닫는다.
+5. **기록:** 레이싱 로그는 따로 하나 남기고(`meta.json`의 `from_line: true`, `laps.json`), 라인 단계 로그는 라인 코드가 따로 남긴다. 랩타임은 레이싱 시작(초록불 + 0.5초)부터 잰다.
+6. **dry:** `--drive`가 없으면 라인 단계도 `--dry`로 돈다. 라인과 레이싱의 dry 설정이 다르면 레이싱을 거부한다.
 
-**확인 범위:** 가짜 GPIO, 센서, Car로 넘겨받는 부분만 테스트했다. 실차에서 라인 → 녹색 → 레이싱 전체를 돌려 본 적은 없다.
+단독 실행(`--from-line` 없음)은 이전처럼 `line_tracing_low_mount.Car`를 85° 중심으로 직접 연다.
+
+**확인 범위:** 가짜 GPIO, 센서, Car로 넘겨받는 부분과, 이미지 폴더 재생으로 B 코드가 GO 뒤 100%인 채 `on_green`을 한 번 부르는 것만 테스트했다. 실차에서 라인 → 녹색 → 레이싱 전체를 돌려 본 적은 없다.
 
 ## 미확인 사항
 
@@ -174,5 +177,5 @@ python3 -m racing.side_sonar.run --drive --from-line --straight-duty 100 --appro
 - 서보 응답은 바퀴를 띄운 상태에서만 쟀다. 지면 하중이 있을 때와 소프트웨어 PWM 튐의 주행 영향은 미확인이다.
 - S자 코너 감지(E5)는 손으로 밀어서 정확하지 않았다. 저속 실주행으로 다시 확인해야 한다.
 - ±60° 초음파의 실제 빔 폭, 코너 안 에코, 교차 간섭
-- 신호등 이후 레이싱으로 넘어가는 handoff(B의 `on_green` 연결)는 아직 구현하지 않았다.
+- 신호등 이후 레이싱으로 넘어가는 handoff의 실차 동작(100% 상태에서 넘겨받을 때 첫 조향 변화)
 - 출발선과 결승선 위치. 랩 수는 코너 6개 단위로 센다.

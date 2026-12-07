@@ -688,6 +688,21 @@ class FromLineTest(unittest.TestCase):
             def close(self):
                 self.closed = True
 
+        class FakeLineCar:                          # line_tracing.Car: module-constant centre
+            def __init__(self, dry):
+                self.dry, self.closed, self.angles = dry, False, []
+
+            def steer(self, s):
+                angle = max(45, min(135, 94 + 45 * s))
+                self.angles.append(angle)
+                return angle
+
+            def drive(self, speed, pulse_s=None):
+                events.append(("drive", speed))
+
+            def close(self):
+                self.closed = True
+
         class FakeReader:
             def __init__(self, gpio, pins, hw, max_range):
                 events.append(("sonar_pins", tuple(sorted(pins))))
@@ -700,17 +715,20 @@ class FromLineTest(unittest.TestCase):
 
         gpio = types.SimpleNamespace(BCM="BCM", setmode=lambda mode: events.append(("setmode", mode)))
         line = types.SimpleNamespace(Car=FakeCar, STEER_DIR=1, SERVO_LIMIT=(45, 135))
+        tracing = types.SimpleNamespace(Car=FakeLineCar, STEER_DIR=1, SERVO_LIMIT=(45, 135),
+                                        SERVO_CENTER=94, STEER_RANGE=45)
         sonar_mod = types.SimpleNamespace(UltrasonicReader=FakeReader)
         rpi = types.ModuleType("RPi")
         rpi.GPIO = gpio
-        self.FakeCar = FakeCar
-        self.saved = {k: sys.modules.get(k) for k in
-                      ("RPi", "RPi.GPIO", "racing.course.line_tracing_low_mount", "racing.fusion.sonar")}
-        sys.modules.update({"RPi": rpi, "RPi.GPIO": gpio,
-                            "racing.course.line_tracing_low_mount": line, "racing.fusion.sonar": sonar_mod})
+        self.FakeCar, self.FakeLineCar = FakeCar, FakeLineCar
+        fakes = {"RPi": rpi, "RPi.GPIO": gpio, "racing.course.line_tracing_low_mount": line,
+                 "racing.course.line_tracing": tracing, "racing.fusion.sonar": sonar_mod}
+        self.saved = {k: sys.modules.get(k) for k in fakes}
+        sys.modules.update(fakes)
         import racing.course
-        self.saved_attr = getattr(racing.course, "line_tracing_low_mount", None)
+        self.saved_attr = {k: getattr(racing.course, k, None) for k in ("line_tracing_low_mount", "line_tracing")}
         racing.course.line_tracing_low_mount = line
+        racing.course.line_tracing = tracing
 
     def tearDown(self):
         import sys
@@ -720,11 +738,12 @@ class FromLineTest(unittest.TestCase):
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = v
-        if self.saved_attr is None:
-            if hasattr(racing.course, "line_tracing_low_mount"):
-                del racing.course.line_tracing_low_mount
-        else:
-            racing.course.line_tracing_low_mount = self.saved_attr
+        for k, v in self.saved_attr.items():
+            if v is None:
+                if hasattr(racing.course, k):
+                    delattr(racing.course, k)
+            else:
+                setattr(racing.course, k, v)
         self.tmp.cleanup()
 
     def test_line_args_pass_through_only_with_from_line(self):
@@ -735,10 +754,10 @@ class FromLineTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(["--curve-outside-cm", "2.0"])
 
-    def test_launch_default_only_after_the_line_stage(self):
-        self.assertEqual(parse_args(["--from-line"]).launch_s, 0.5)
-        self.assertEqual(parse_args([]).launch_s, 0.0)
-        self.assertEqual(parse_args(["--from-line", "--launch-s", "0"]).launch_s, 0.0)
+    def test_launch_is_opt_in(self):
+        # line_tracing already sprints 0.5 s at 100 % on green before the hand-off
+        self.assertEqual(parse_args(["--from-line"]).launch_s, 0.0)
+        self.assertEqual(parse_args(["--from-line", "--launch-s", "0.3"]).launch_s, 0.3)
         with self.assertRaises(SystemExit):
             parse_args(["--launch-s", "5"])
 
@@ -748,14 +767,18 @@ class FromLineTest(unittest.TestCase):
 
         def fake_line_main(argv, on_green):
             seen["argv"] = argv
-            car = self.FakeCar(True)                # line stage: its own centre 94
+            car = self.FakeLineCar(True)            # line stage: its own centre 94
+            car.drive(100)                          # GO sprint still running
             on_green(car, True)
             seen["car"] = car
 
         main(["--from-line", "--max-run-s", "0.15", "--log-dir", self.tmp.name], line_main=fake_line_main)
         car = seen["car"]
         self.assertEqual(seen["argv"], ["--dry"])
-        self.assertEqual(car.center, CFG.servo.center_deg)       # re-centred for racing
+        self.assertEqual(car.angles[0], CFG.servo.center_deg)    # steered around 85, not 94
+        drives = [d for e, *d in self.events if e == "drive"]
+        self.assertEqual(drives[0], [100])
+        self.assertNotEqual(drives[1], [0])                      # no stop at the hand-off
         self.assertFalse(car.closed)                             # the line stage closes it
         self.assertIn(("sonar_close",), self.events)             # dry: racing closes its sonar
         import json
@@ -768,7 +791,7 @@ class FromLineTest(unittest.TestCase):
     def test_dry_mismatch_is_refused(self):
         from racing.side_sonar.run import run
         with self.assertRaises(RuntimeError):
-            run(parse_args(["--from-line", "--drive", "--log-dir", self.tmp.name]), self.FakeCar(True), True)
+            run(parse_args(["--from-line", "--drive", "--log-dir", self.tmp.name]), self.FakeLineCar(True), True)
 
     def test_bad_racing_option_fails_before_the_line_stage(self):
         from racing.side_sonar.run import main
