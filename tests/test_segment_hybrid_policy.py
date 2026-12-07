@@ -74,6 +74,23 @@ class TestHybrid(unittest.TestCase):
             states=np.column_stack([center+rng.normal(0,.035,16),np.zeros((16,3))])
             self.assertEqual(upcoming_turn_consensus(model,states),old(states))
 
+    def test_segment_front_approach_only_limits_closing_real_echo(self):
+        from racing.field.angled_pace import SegmentFastPacePlan,PacedSupervisor
+        from racing.interfaces import RangeSample,RangeStatus,SensorData
+        from types import SimpleNamespace
+        p=SegmentFastPacePlan(straight_pct=100,corner_pct=80)
+        sup=SimpleNamespace(pace=p,_segment_front_sample=None,_segment_front_slope=0.)
+        def z(t,f):
+            side=RangeSample(t,RangeStatus.OK,.16)
+            front=RangeSample(t,RangeStatus.OK,f) if f is not None else RangeSample(t,RangeStatus.TIMEOUT)
+            return SensorData(side,front,side)
+        self.assertIsNone(PacedSupervisor._segment_front_approach(sup,z(1.,.91),1.))
+        self.assertIsNone(PacedSupervisor._segment_front_approach(sup,z(1.1,.92),1.1))
+        cap=PacedSupervisor._segment_front_approach(sup,z(1.2,.65),1.2)
+        self.assertLess(cap,100.)
+        self.assertIsNone(PacedSupervisor._segment_front_approach(sup,z(1.3,None),1.3))
+        self.assertIsNone(PacedSupervisor._segment_front_approach(sup,z(1.4,.9),1.4))
+
     def test_high_segment_profile_floor_only_on_supported_geometry(self):
         from racing.field.angled_pace import SegmentFastPacePlan, FastPacePlan, PacedSupervisor
         from racing.field.angled_race import AngledCalibration
