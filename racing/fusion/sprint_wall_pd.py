@@ -8,7 +8,6 @@ from racing.interfaces import ControlCommand, TrackState
 
 LAUNCH_S = 1.0
 LAUNCH_PWM = 1.0
-LAUNCH_FRONT_MIN_M = 0.70
 WALL_KI = 0.8                 # steering rad per metre-second of offset
 WALL_I_LIMIT_RAD = 0.06
 MAX_INTEGRAL_DT_S = 0.25
@@ -19,7 +18,6 @@ class SprintWallPD(FusionController):
         super().reset()
         self.launch_at = None
         self.launched = False
-        self.terminal = False
         self.wall_i_rad = 0.0
         self._last_wall_time = None
 
@@ -49,45 +47,14 @@ class SprintWallPD(FusionController):
         return us_steer + self.wall_i_rad
 
     def step(self, sensors, track, now_s):
-        if self.terminal:
-            return self._stop(self.debug, self.debug.mode)
-        if self.launched:
-            return super().step(sensors, TrackState(now_s), now_s)
-
-        front = sensors.front
-        front_ok = self._range_ok(front, now_s)
-        sides = (sensors.left, sensors.right)
-        sides_ok = all(self._range_ok(sample, now_s) for sample in sides)
-        near_sides = sum(self._range_ok(sample, now_s)
-                         and sample.distance_m <= self.p.corner.side_near_m
-                         for sample in sides)
         if self.launch_at is None:
-            if front_ok and front.distance_m > self.p.speed.front_stop_m and near_sides == 1:
-                return self._start_wall_pid(sensors, now_s)
-            if not (sides_ok and not near_sides
-                    and front_ok and front.distance_m >= LAUNCH_FRONT_MIN_M):
-                return self._stop(StepDebug(), "LAUNCH_WAIT_CLEAR")
             self.launch_at = now_s
-
-        if front_ok and front.distance_m <= self.p.speed.front_stop_m:
-            self.terminal = True
-            return self._stop(StepDebug(), "LAUNCH_ABORT_FRONT_NEAR")
-
-        if not front_ok:
-            # End the boost on lost front evidence. Skip this tick and let
-            # the normal wall controller handle the subsequent samples.
+        if not self.launched:
+            if now_s - self.launch_at < LAUNCH_S:
+                self.debug = StepDebug(mode="LAUNCH", target_pwm=LAUNCH_PWM)
+                return ControlCommand(LAUNCH_PWM, 0.0)
             self.launched = True
-            return self._stop(StepDebug(), "LAUNCH_TO_PID_FRONT_LOST")
-
-        if not near_sides and now_s - self.launch_at < LAUNCH_S:
-            self.debug = StepDebug(mode="LAUNCH", target_pwm=LAUNCH_PWM)
-            return ControlCommand(LAUNCH_PWM, 0.0)
-
-        return self._start_wall_pid(sensors, now_s)
-
-    def _start_wall_pid(self, sensors, now_s):
-        self.launched = True
-        self._pwm = self.p.speed.fallback_pwm
+            self._pwm = self.p.speed.fallback_pwm
         return super().step(sensors, TrackState(now_s), now_s)
 
 
