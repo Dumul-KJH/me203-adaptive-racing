@@ -474,7 +474,7 @@ class EntryRacelineShadow:
         if not 30<=straight_cap<=100 or not 25<=corner_cap<=straight_cap:
             raise ValueError("invalid simulation profile")
         self.cap=max(entry_cap,straight_cap)
-        self.plan=reference.plan(straight_cap,corner_cap)
+        self.plan=None if reference is None else reference.plan(straight_cap,corner_cap)
         pace=FastPacePlan(straight_pct=max(30,self.cap),corner_pct=min(60,corner_cap))
         if field_pace is not None:
             pace=field_pace
@@ -614,6 +614,10 @@ class EntryRacelineShadow:
                     if source:
                         reason+=":"+source
                 return stopped(reason)
+            # Segment-only trials reuse the existing physical entrance
+            # gate and never allocate a particle filter or raceline.
+            if self.reference is None:
+                return ShadowStep(state.state,state.reason,base,base)
             early_pair=(self.field_pace is not None and state.state=='ENTRY_OPEN'
                         and state.pair_count>=1)
             retaining=(self.field_pace is not None and self.filter is not None
