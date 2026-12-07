@@ -243,7 +243,8 @@ class HybridControl:
         cmd,self.last_map_cap,self.last_map_cap_at=limit_hybrid_pace(
             cmd,previous_duty,dt,now,self.shadow.localization_debug if proposal is not None else {},
             self.last_map_cap,self.last_map_cap_at)
-        if self.shadow_disabled:
+        from racing.field.angled_pace import SegmentFastPacePlan
+        if self.shadow_disabled and not (self.segment_only and isinstance(self.pace,SegmentFastPacePlan)):
             cmd=limit_without_map(cmd,z,now,n.debug,False,getattr(self.pace,'straight_pct',80.))
         self.last_mode=reason
         return cmd,'HYBRID_RACE' if reason=='hybrid_raceline' else 'SONAR_RACE',reason,proposal
