@@ -812,6 +812,8 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertAlmostEqual(line_tracing.motor_duty(-28, 12 / 13), 28 * 12 / 13)
         self.assertEqual(line_tracing.motor_duty(100, 1.0), 100.0)
         self.assertEqual(line_tracing.motor_duty(100, 1.1), 100.0)
+        self.assertEqual(line_tracing.supply_duty_scale(12.0), 1.0)
+        self.assertLess(line_tracing.supply_duty_scale(13.0), 12 / 13)
         seen = []
         green = np.full((line_tracing.PROC_H, line_tracing.PROC_W, 3), 30, dtype=np.uint8)
         green[:40, 20:100] = (0, 255, 0)
@@ -823,7 +825,7 @@ class DownwardLineTracingTest(unittest.TestCase):
                 self.assertTrue(cv2.imwrite(str(images / f"{index:02}.png"), green))
             with (patch.object(line_tracing, "__file__", str(root / "line_tracing.py")),
                   redirect_stdout(io.StringIO())):
-                for volts, scale in (("13", 12 / 13), ("12", 1.0)):
+                for volts, scale in (("13", 12 / 13 * line_tracing.HIGH_SUPPLY_TRIM), ("12", 1.0)):
                     line_tracing.main(argv=["--images", str(images), "--battery-v", volts],
                                       on_green=lambda car, dry, h: seen.append(car.duty_scale))
                     self.assertAlmostEqual(seen[-1], scale)

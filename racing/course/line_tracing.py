@@ -74,6 +74,10 @@ FOLLOW_OPPOSING_HEADING_RATIO = 0.35
 # so the motor sees the same mean voltage (duty x supply) as at 12 V. Logs keep the 12 V-equivalent value.
 TUNED_V = 12.0
 BATTERY_V_RANGE = (11.0, 14.0)
+# [CALIB] Extra duty factor above TUNED_V. 2026-12-08 at 13 V the car stopped ~0.3 cm further past the red
+# light than at 12 V. Travel after the first red frame ~ v x (one frame + coast tau 0.15 s) ~ v x 0.18 s, so
+# about 4 % less speed is ~3 mm less. Slows the whole line stage by the same 4 %. 12 V is not affected.
+HIGH_SUPPLY_TRIM = 0.96
 SPEED_STRAIGHT = 28              # [CALIB] reduced from 34% to lower stopping coast
 SPEED_CURVE = 25                 # [CALIB] reduced from 30% to slow corners and coasting
 SPEED_GO = 100                   # full motor PWM duty (hardware max 100%) when leaving on green
@@ -1012,6 +1016,11 @@ def motor_duty(speed, duty_scale):
     return float(min(100.0, abs(speed) * duty_scale))
 
 
+def supply_duty_scale(battery_v):
+    """Motor duty factor for this supply: same mean voltage as at TUNED_V, trimmed above it."""
+    return TUNED_V / battery_v * (HIGH_SUPPLY_TRIM if battery_v > TUNED_V else 1.0)
+
+
 class Car:
     def __init__(self, dry, duty_scale=1.0):
         self.dry = dry
@@ -1178,7 +1187,7 @@ def main(argv=None, on_green=None):
     ap.add_argument("--no-wait", action="store_true", help="start immediately without Enter")
     ap.add_argument("--battery-v", type=float, default=13.0,
                     help=f"motor supply (V), default 13; speeds are tuned at {TUNED_V:g} V and scaled by "
-                         f"{TUNED_V:g}/V (12 = no scaling)")
+                         f"{TUNED_V:g}/V, x {HIGH_SUPPLY_TRIM:g} above {TUNED_V:g} V (12 = no scaling)")
     ap.add_argument("--start-straight-s", type=float,
                     help=f"after centring the wheels for {START_SETTLE_S:g} s, drive straight this long before "
                          f"line following (default {START_STRAIGHT_S:g} on the car, 0 for --images; 0 = off)")
@@ -1261,7 +1270,7 @@ def main(argv=None, on_green=None):
                   "straight_trim_deg"])
 
     src = ImageFolder(args.images) if offline else PiCam()
-    car = Car(dry, TUNED_V / args.battery_v)
+    car = Car(dry, supply_duty_scale(args.battery_v))
     print(f"Supply {args.battery_v:g} V: motor duty x {car.duty_scale:.3f} (speeds tuned at {TUNED_V:g} V)")
     ctrl = LineController()
     curve_exit = CurveExitAssist()
