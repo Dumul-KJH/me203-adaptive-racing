@@ -186,7 +186,7 @@ def run(args, car=None, line_dry=None) -> str:
     controller = SideSonarController(cfg, start_corner=args.start_corner,
                                      finish_after_corners=len(cfg.course.order) * args.laps if args.laps else None,
                                      finish_straight_s=args.finish_straight_s,
-                                     first_straight_m=args.first_straight_m)
+                                     first_straight_m=args.first_straight_m, launch_s=args.launch_s)
     from racing.course import line_tracing_low_mount as line
     from racing.fusion.params import HardwareParams
     from racing.fusion.sonar import UltrasonicReader
@@ -309,10 +309,17 @@ def parse_args(argv=None):
     ap.add_argument("--log-dir", default="logs/side_sonar")
     ap.add_argument("--from-line", action="store_true",
                     help="start with the line-tracing and traffic-light stage, race on green")
+    ap.add_argument("--launch-s", type=float, default=None,
+                    help="seconds at max duty right after the start (default: 0.5 with "
+                         "--from-line, i.e. after the green light; 0 otherwise)")
     args, line_args = ap.parse_known_args(argv)
     if line_args and not args.from_line:
         ap.error("unrecognized arguments: " + " ".join(line_args))
     args.line_args = line_args
+    if args.launch_s is None:
+        args.launch_s = 0.5 if args.from_line else 0.0
+    if not 0 <= args.launch_s <= 2:
+        ap.error("launch-s must be 0..2 s")
     if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:
         ap.error("laps >= 0, max-run-s > 0 and ping-interval > 0 required")
     if args.servo_center is not None and not SERVO_CENTER_RANGE[0] <= args.servo_center <= SERVO_CENTER_RANGE[1]:

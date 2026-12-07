@@ -209,6 +209,24 @@ class CornerTest(unittest.TestCase):
         self.assertEqual(c.mode, STRAIGHT)
         return c, drv
 
+    def test_launch_runs_max_duty_then_approach_duty(self):
+        c = SideSonarController(CFG, launch_s=0.5)
+        drv = Driver(c)
+        d = drv.run(10, *straight_ranges(-0.03))         # 0.36 s
+        self.assertEqual(d.duty_pct, CFG.tuning.max_duty)
+        self.assertEqual(SideSonarController(CFG).step(0.0, None, None).duty_pct, CFG.tuning.corner_duty)
+        drv.run(10, *straight_ranges(-0.03))             # 0.72 s: launch over
+        self.assertLessEqual(drv.last.duty_pct, CFG.tuning.approach_duty)
+
+    def test_launch_ends_at_the_first_corner(self):
+        c = SideSonarController(CFG, launch_s=2.0)
+        drv = Driver(c)
+        drv.run(4, *straight_ranges(-0.03))
+        right = straight_ranges(-0.03)[1]
+        drv.run(30, "timeout", right)
+        self.assertEqual(c.mode, CORNER)
+        self.assertLess(drv.last.duty_pct, CFG.tuning.max_duty)
+
     def test_far_echo_on_expected_side_enters_after_one_reading(self):
         c, drv = self.straight()
         right = straight_ranges(-0.03)[1]
@@ -716,6 +734,13 @@ class FromLineTest(unittest.TestCase):
         self.assertEqual(line_argv(parse_args(["--from-line", "--drive"])), [])
         with self.assertRaises(SystemExit):
             parse_args(["--curve-outside-cm", "2.0"])
+
+    def test_launch_default_only_after_the_line_stage(self):
+        self.assertEqual(parse_args(["--from-line"]).launch_s, 0.5)
+        self.assertEqual(parse_args([]).launch_s, 0.0)
+        self.assertEqual(parse_args(["--from-line", "--launch-s", "0"]).launch_s, 0.0)
+        with self.assertRaises(SystemExit):
+            parse_args(["--launch-s", "5"])
 
     def test_green_hands_the_line_car_to_racing(self):
         from racing.side_sonar.run import main
