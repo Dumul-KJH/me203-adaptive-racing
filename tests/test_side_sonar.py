@@ -285,6 +285,28 @@ class CornerTest(unittest.TestCase):
         self.assertEqual(c.mode, STRAIGHT)
         self.assertEqual(c.corners_done, 1)
 
+    def test_outer_contact_keeps_full_lock(self):
+        # Field 2026-12-08 (C5): at 2-5 cm the outer echo became timeouts and single far
+        # readings; the turn must not loosen on those.
+        c, drv = self.straight()
+        drv.run(30, "timeout", 0.12)                    # in C1 (left), outer = right
+        self.assertEqual(c.mode, CORNER)
+        full = c.map.max_left_curvature
+        drv.run(4, "timeout", 0.03)
+        self.assertAlmostEqual(drv.last.curvature, full)
+        for right in (0.55, "timeout", "timeout", "timeout"):
+            drv.feed("timeout", None)
+            d = drv.feed("timeout", right)
+            self.assertAlmostEqual(d.curvature, full)
+        drv.run(30, "timeout", 0.12)                    # guard released: normal gap control
+        self.assertLess(drv.last.curvature, full)
+
+    def test_outer_far_reading_without_contact_still_loosens(self):
+        c, drv = self.straight()
+        drv.run(30, "timeout", 0.12)
+        drv.run(4, "timeout", 0.25)                     # far from the outer wall: turn less
+        self.assertLess(drv.last.curvature, CFG.tuning.corner_feedforward)
+
     def test_unexpected_side_needs_more_evidence(self):
         c, drv = self.straight()                        # next corner C1 is a left
         left = straight_ranges(-0.03)[0]

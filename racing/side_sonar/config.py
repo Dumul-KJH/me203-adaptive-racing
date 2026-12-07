@@ -136,6 +136,13 @@ class Tuning:
     inner_gap_min_m: float = 0.12         # inner beam closer than this = cutting the apex
     inner_gain: float = 12.0
     corner_curvature_min: float = 0.8
+    # Outer wall contact guard: after an outer reading at or below outer_close_m, steer at
+    # full lock toward the inside for outer_close_hold_s, whatever the outer beam reads.
+    # Field 2026-12-08 (C5, duty 80): at 2-5 cm the outer echo turned into timeouts and
+    # single 0.5 m readings; the gap/rate terms then cut the curvature to the 0.8 floor
+    # and the car scraped the outer wall four times. None = off.
+    outer_close_m: Optional[float] = 0.06
+    outer_close_hold_s: float = 0.15
     # ---- corner exit ----
     exit_m: float = 0.30                  # inner reading back below this = inner wall regained
     exit_samples: int = 2
@@ -266,6 +273,9 @@ class SideSonarConfig:
             issues.append("course order must contain only +1 / -1")
         if not 0 < t.contact_m < t.outer_gap_ref_m < t.wall_max_m:
             issues.append("contact_m < outer_gap_ref_m < wall_max_m required")
+        if t.outer_close_m is not None and not (0 < t.outer_close_m < t.outer_gap_ref_m
+                                                and t.outer_close_hold_s > 0):
+            issues.append("0 < outer_close_m < outer_gap_ref_m and outer_close_hold_s > 0 required")
         if min(t.open_samples, t.open_samples_expected, t.open_samples_timeout,
                t.open_samples_unexpected, t.exit_samples) < 1:
             issues.append("sample counts must be positive")

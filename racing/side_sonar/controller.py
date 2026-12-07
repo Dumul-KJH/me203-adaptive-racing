@@ -490,6 +490,8 @@ class SideSonarController:
             magnitude = t.corner_feedforward
         else:
             magnitude = self.corner_magnitude    # outer echo dropped: hold the last value
+        if self._outer_close(outer, now_s):
+            magnitude = self.map.max_left_curvature if s > 0 else self.map.max_right_curvature
         i = self._wall_distance(inner, now_s)
         if i is not None and i < t.inner_gap_min_m:
             magnitude -= t.inner_gain * (t.inner_gap_min_m - i)
@@ -515,6 +517,18 @@ class SideSonarController:
         if self.entered_from_straight and elapsed < self.brake_s:
             duty = 0.0
         return self._decision(duty, s * magnitude, now_s, event=event)
+
+    def _outer_close(self, outer: SideTracker, now_s: float) -> bool:
+        """An outer echo at or below outer_close_m within the last outer_close_hold_s.
+
+        Near contact the outer echo drops out or jumps far; those readings must not
+        loosen the turn."""
+        t = self.t
+        if t.outer_close_m is None:
+            return False
+        since = max(self.corner_started_s, now_s - t.outer_close_hold_s)
+        return any(r.status == RangeStatus.OK and r.distance_m <= t.outer_close_m
+                   and since <= r.captured_at_s <= now_s for r in outer.history)
 
     def _cancel_corner(self, now_s: float, event: str) -> Decision:
         """The opening was a wall glitch: back to the same straight, corner not counted."""
