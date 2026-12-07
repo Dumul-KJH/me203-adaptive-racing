@@ -91,6 +91,36 @@ class TestHybrid(unittest.TestCase):
         self.assertIsNone(PacedSupervisor._segment_front_approach(sup,z(1.3,None),1.3))
         self.assertIsNone(PacedSupervisor._segment_front_approach(sup,z(1.4,.9),1.4))
 
+    def test_segment_accelerates_while_recentering_but_not_into_closing_wall(self):
+        from racing.field.angled_pace import SegmentFastPacePlan,PacedSupervisor
+        from racing.field.angled_race import AngledCalibration
+        from racing.interfaces import ControlCommand,RangeSample,RangeStatus,SensorData
+        from types import SimpleNamespace as S
+        p=SegmentFastPacePlan(straight_pct=100,corner_pct=80)
+        b=S(mode='ANGLED_PAIR',turn_dir=0,opening_side=0,near_wall=0)
+        inner=S(c=AngledCalibration(),debug=b,_lead_active=0,_lead_previous={})
+        sup=S(pace=p,inner=inner,debug=S(stop_reason=''),_preview_until=-1.,
+              _pace_recent_pct=50.,_eligible_front=lambda *a:True)
+        def z(l=.225,r=.135,f=.90):
+            def sample(d):
+                return RangeSample(1.,RangeStatus.TIMEOUT) if d is None else RangeSample(1.,RangeStatus.OK,d)
+            return SensorData(sample(l),sample(f),sample(r))
+        def target(cmd,sample):
+            return PacedSupervisor._segment_recenter_target(sup,cmd,sample,1.)
+        # Outside the old .045 m centre window, but genuine clearance.
+        out=target(ControlCommand(.30,.12),z())
+        self.assertIsNotNone(out)
+        self.assertGreaterEqual(out[0],50.)
+        self.assertLess(out[0],100.)
+        self.assertIsNone(target(ControlCommand(0.,.12),z()))
+        self.assertIsNone(target(ControlCommand(.30,.12),z(r=.08)))
+        self.assertIsNone(target(ControlCommand(.30,.12),z(f=None)))
+        inner._lead_previous['right']=RangeSample(.90,RangeStatus.OK,.18)
+        self.assertIsNone(target(ControlCommand(.30,.12),z()))
+        inner._lead_previous.clear()
+        b.turn_dir=1
+        self.assertIsNone(target(ControlCommand(.30,.12),z()))
+
     def test_high_segment_profile_floor_only_on_supported_geometry(self):
         from racing.field.angled_pace import SegmentFastPacePlan, FastPacePlan, PacedSupervisor
         from racing.field.angled_race import AngledCalibration
