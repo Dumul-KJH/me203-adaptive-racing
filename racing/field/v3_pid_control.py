@@ -15,15 +15,20 @@ DIRECTIONS=(1,1,1,1,-1,1)
 FRONT_TERMINAL_CAP_M=.15
 
 
+def race_front_terminal_m(pace,duty):
+    """Scale the entire normal-race stop curve against its 100% budget."""
+    return FRONT_TERMINAL_CAP_M*(pace.budget(max(30.,duty))[1]/pace.budget(100.)[1])
+
+
 class PIDFrontSafety(V2Safety):
-    """Experimental race-only terminal threshold cap, not a braking bound.
+    """Experimental race-only proportional terminal threshold, not a braking bound.
 
     Keep full velocity/age correction and conservative predictive pacing.
     A 15 cm terminal threshold cannot guarantee stopping at high speed.
     """
     def _pace_budget(self,duty):
         super()._pace_budget(duty)
-        self.sp.front_stop_m=min(self.sp.front_stop_m,FRONT_TERMINAL_CAP_M)
+        self.sp.front_stop_m=race_front_terminal_m(self.pace,duty)
 
 @dataclass(frozen=True)
 class PIDTune:
@@ -115,6 +120,10 @@ class CoursePID:
         for n in ('left','front','right'):
             if now-getattr(z,n).captured_at_s>self.guard.sp.stale_s:raise SupervisorStop('V3_STALE_'+n.upper())
         # Reuse the established sonar event detector, NOT its 25-30% nominal pace.
+        # Detach the normal-race detector from the shared entrance parameters.
+        # Its low-duty raw floor must not silently override the scaled guard.
+        if self.detector.p is self.p:
+            self.detector.p=replace(self.p,speed=replace(self.p.speed,front_stop_m=race_front_terminal_m(self.pace,30.)))
         self.detector._steer=previous_wheel
         self.detector._segment_recent_duty=max(30.,previous_duty,*[d for _,d in self.history])
         base=self.detector.step(z,TrackState(now),now);d=self.detector.debug

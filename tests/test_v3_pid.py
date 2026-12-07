@@ -1,6 +1,6 @@
 import unittest,math
 from dataclasses import replace
-from racing.field.v3_pid_control import PIDTune,Feedback,CoursePID,FRONT_TERMINAL_CAP_M
+from racing.field.v3_pid_control import PIDTune,Feedback,CoursePID,FRONT_TERMINAL_CAP_M,race_front_terminal_m
 from racing.field.v2_trial import run
 from racing.field.supervisor import SupervisorStop
 from racing.field.angled_pace import V23PacePlan
@@ -40,20 +40,33 @@ class PIDTests(unittest.TestCase):
         with self.assertRaisesRegex(SupervisorStop,'SIDE_CONTACT_LEFT|ANGLED_SIDE_STOP'):c.step(z(1,l=.035),1,60,0.)
         c=self.controller()
         with self.assertRaisesRegex(SupervisorStop,'FRONT_CLEARANCE|ANGLED_FRONT_STOP'):c.step(z(1,f=.14),1,100,0.)
-    def test_race_terminal_cap_preserves_predictive_braking(self):
+    def test_race_terminal_proportional_preserves_predictive_braking(self):
         c=self.controller()
         self.assertAlmostEqual(self.pace.budget(100)[1],.33905)
         c.guard._pace_budget(100)
         self.assertEqual(c.guard.sp.front_stop_m,FRONT_TERMINAL_CAP_M)
         self.assertAlmostEqual(c.guard.sp.v_max_mps,self.pace.budget(100)[0])
         self.assertAlmostEqual(c.guard.sp.front_age_credit_s,self.pace.budget(100)[2])
-        c.guard._pace_budget(30)
-        self.assertAlmostEqual(c.guard.sp.front_stop_m,self.pace.budget(30)[1])
+        for duty in range(25,101):
+            c.guard._pace_budget(duty)
+            self.assertAlmostEqual(c.guard.sp.front_stop_m, .15*self.pace.budget(max(30,duty))[1]/self.pace.budget(100)[1])
+        self.assertAlmostEqual(race_front_terminal_m(self.pace,30),.0502381654623212)
+        self.assertAlmostEqual(race_front_terminal_m(self.pace,80),.117482672172246)
+        self.assertAlmostEqual(race_front_terminal_m(replace(self.pace,straight_pct=80,corner_pct=60),80),.117482672172246)
         c=self.controller()
         cmd=c.step(z(1,f=.3236),1,100,0.)
         self.assertLess(cmd.motor_pwm,.8)
         self.assertEqual(c.debug['stop_threshold_m'],.15)
         self.assertEqual(c.guard.sp.side_contact_m,.05)
+        self.assertAlmostEqual(c.detector.p.speed.front_stop_m,race_front_terminal_m(self.pace,30))
+        self.assertAlmostEqual(self.p.speed.front_stop_m,self.sp.front_stop_m)
+        for duty in (30,50,80,100):
+            threshold=race_front_terminal_m(self.pace,duty)
+            c=self.controller()
+            c.guard.apply(ControlCommand(.25,0),z(1,f=threshold+.001),1,duty)
+            c=self.controller()
+            with self.assertRaisesRegex(SupervisorStop,"FRONT_CLEARANCE"):
+                c.guard.apply(ControlCommand(.25,0),z(1,f=threshold-.001),1,duty)
     def test_clock_and_entry(self):
         c=self.controller()
         with self.assertRaisesRegex(SupervisorStop,'ECHO_CLOCK'):c.step(z(2),1)

@@ -64,14 +64,19 @@ run path for tar archive. No automated lap timing. Keep the V2.2 fallback
 branch intact. Fixed-observation replay and synthetic tests cannot prove
 physical completion or stability.
 
-### Experimental race terminal cap (operator request)
+### Experimental proportional race terminal threshold (operator request)
 
-Normal V3 PID race uses `min(dynamic stop budget, 0.15 m)` only for the
-terminal raw clearance gate. The independent predictive PWM limiter keeps
+Normal V3 PID race uses `0.15 m * budget(recent PWM) / budget(100)`
+for the terminal raw clearance gate, with the existing 30% PWM budget
+floor. The normal detector uses the scaled 30% floor; the entry detector
+keeps its original parameters. At 30/40/50/60/70/80/90/100% the nominal
+terminal thresholds are 5.02/5.90/7.36/8.81/10.27/11.75/13.37/15.00 cm. The independent predictive PWM limiter keeps
 the full dynamic budget plus its margin, and the velocity/echo-age bound
 is unchanged. Narrow-entry and motor-off preflight checks are unchanged;
 `profile_reserve_m` is still the full planning reserve, not the terminal cap.
-`race_front_terminal_cap_m` reports the new cap. Side limits are unchanged.
+`race_front_terminal_cap_m` reports the 100% reference, and
+`race_front_terminal_by_pwm_m` reports the proportional table. Side limits
+are unchanged.
 15 cm is not a validated stopping distance at high speed: latency alone
 can exceed it. This is an experimental change; verify lower-cap behavior
 and measured high-duty stopping in a clear area before high-cap use.
