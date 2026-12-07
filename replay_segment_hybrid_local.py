@@ -24,7 +24,7 @@ pace=FastPacePlan(straight_pct=80,corner_pct=50,speed30_mps=float(row['speed_mps
 dim=Dimensions(width=.42);model=LocalMap(dim);ref=Reference(generate(margin=.075))
 shadow=EntryRacelineShadow(model,ref,p,replace(sp),entry_cap=50,straight_cap=80,corner_cap=50,field_pace=pace,field_map_guard=MapTimeoutGuard(model,dim))
 hybrid=HybridControl(FieldController(p,sp,pace),shadow,pace,p.vehicle.max_steering_rad)
-counts=Counter();prev_duty=prev_wheel=0.;max_ms=0.;stop=None;last=None;overruns=0;states=[]
+counts=Counter();prev_duty=prev_wheel=0.;max_ms=0.;stop=None;last=None;overruns=0;states=[];last_cmd=None;last_step=None
 def recorded_rows():
     with args.control.open() as f:
         yield from csv.DictReader(f)
@@ -32,7 +32,7 @@ def recorded_rows():
     if events.exists():
         with events.open() as f:
             for e in csv.DictReader(f):
-                if e['event']!='raceline_terminal': continue
+                if e['event'] not in ('raceline_terminal','hybrid_terminal'): continue
                 d=json.loads(e['detail']);r={k:d[k] for k in d if k.startswith(('left_','front_','right_'))}
                 if all(n+'_status' in r for n in ('left','front','right')):
                     r.update(now_s=e['t'],step='terminal',detail=json.dumps({'applied_duty':0.,'mapped_wheel_rad':d.get('previous_wheel',0.)}),motor_pwm='0.',steering_rad=str(d.get('previous_wheel',0.)))
@@ -48,10 +48,11 @@ for r in recorded_rows():
     except SupervisorStop as exc:stop=exc.reason;break
     elapsed=(time.perf_counter()-begin)*1000;max_ms=max(max_ms,elapsed);overruns+=elapsed>50
     counts[reason]+=1
+    last_cmd=cmd;last_step=r['step']
     if state!=last:
         print('STATE',state,reason,'step',r['step']);states.append(state);last=state
     # Important: replay original commands only, not counterfactual motion.
     prev_duty=float(detail.get('applied_duty',float(r['motor_pwm'])*100))
     prev_wheel=float(detail.get('mapped_wheel_rad',r['steering_rad']))
-print(json.dumps(dict(rows=sum(counts.values()),states=states,reason_counts=counts,stop=stop,map_reason=hybrid.last_map_reason,normal_started=hybrid.normal_started,compute_ms_max=max_ms,over_50ms=overruns,closed_loop=False,physical_test=False),indent=2))
+print(json.dumps(dict(rows=sum(counts.values()),states=states,reason_counts=counts,stop=stop,map_reason=hybrid.last_map_reason,normal_started=hybrid.normal_started,compute_ms_max=max_ms,over_50ms=overruns,last_step=last_step,last_command=None if last_cmd is None else {'pwm':last_cmd.motor_pwm,'steering':last_cmd.steering_rad},front_wait=hybrid.front_wait is not None,entry_recheck=shadow.entry_recheck_since is not None,closed_loop=False,physical_test=False),indent=2))
 raise SystemExit(2 if stop or not hybrid.normal_started or overruns else 0)
