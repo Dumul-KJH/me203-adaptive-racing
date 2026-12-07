@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ME203 PID 주행 시뮬레이터</title>
+<style>
+:root{color-scheme:dark;--bg:#10151b;--panel:#171e26;--line:#303d49;--ink:#e8eef4;--muted:#a1b2c1;--lime:#c9f569}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif}
+main{max-width:1320px;padding:24px;margin:auto}h1{font-size:clamp(22px,4vw,32px);margin:0 0 18px}h2{font-size:16px;margin:0 0 10px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,350px);gap:16px;align-items:start}
+.card{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:16px}
+canvas{width:100%;display:block;aspect-ratio:1.25;background:#101821;border-radius:8px}
+.controls,.stats{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
+.stats{color:var(--muted);min-height:54px;font-variant-numeric:tabular-nums}#status{min-height:1.3em;margin:10px 0 0;color:#ffd28b}
+input,button,select{font:inherit;color:inherit;border:1px solid var(--line);border-radius:6px;background:#101821;padding:7px 9px}
+button{cursor:pointer}button:disabled{opacity:.55;cursor:wait}.run{background:var(--lime);color:#172400;font-weight:700;width:100%;margin-bottom:16px}
+input[type=range]{flex:1;min-width:70px;accent-color:var(--lime);padding:0}output{font-variant-numeric:tabular-nums}
+.field{display:grid;grid-template-columns:1fr 85px;align-items:center;gap:8px;margin:6px 0;color:var(--muted);font-size:13px}
+.field input{width:100%;font-variant-numeric:tabular-nums}summary{cursor:pointer;margin-top:16px}.note{font-size:12px;color:var(--muted);line-height:1.5}
+@media(max-width:760px){main{padding:12px}.layout{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<h1>ME203 PID 주행 시뮬레이터</h1>
+<div class="layout">
+<section class="card" aria-label="트랙 재생">
+<canvas id="track" width="900" height="720" aria-label="6코너 트랙과 카트 주행 궤적"></canvas>
+<div class="controls">
+<button id="play" disabled>재생</button><button id="restart" disabled>처음부터</button>
+<input id="timeline" type="range" min="0" max="0" step="1" value="0" aria-label="재생 위치">
+<output id="time">0.00 s</output>
+<select id="speed" aria-label="재생 속도"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+</div>
+<div class="stats" id="telemetry"></div><div id="result" role="status"></div>
+<p id="status" role="alert"></p>
+</section>
+<form class="card" id="settings">
+<button type="submit" class="run" id="run" disabled>시뮬레이션 실행</button>
+<h2>PID · 모터 출력</h2><div id="primary"></div>
+<details><summary>거리 · 조향 · 나머지 제어 설정</summary><div id="advanced"></div></details>
+<details><summary>트랙 · 출발 자세 · 센서 모델</summary><div id="environment"></div></details>
+<p class="note">PWM은 0~1. 차체와 초음파는 모델이며 S자 형상과 트랙 폭은 추정값입니다.</p>
+</form>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('track'), pen = canvas.getContext('2d');
+const primary = {
+  WALL_KP:'P 게인', WALL_KI:'I 게인', WALL_KD:'D 게인',
+  LAUNCH_S:'출발 가속 시간 (초)', LAUNCH_PWM:'출발 PWM',
+  NORMAL_PWM:'일반 PWM', NEAR_WALL_PWM:'근접 PWM', STRAIGHT_PWM:'직선 PWM'
+};
+const environmentLabels = {
+  width_cm:'트랙 폭 (cm)', side_angle_deg:'좌우 센서 각도 (°)',
+  speed_mps:'100% PWM 속도 (m/s)', offset_cm:'출발 좌우 오차 (cm)',
+  yaw_deg:'출발 방향 오차 (°)', noise_cm:'센서 노이즈 (cm)',
+  laps:'목표 랩', seconds:'시간 제한 (초)', seed:'랜덤 시드'
+};
+let data, project, playing=false, time=0, frame=0, last=null;
+function field(group, name, value, label) {
+  const row=document.createElement('label'), title=document.createElement('span');
+  const input=document.createElement('input');
+  row.className='field'; title.textContent=label;
+  input.type='number'; input.step='any'; input.required=true; input.value=value;
+  input.name=name; input.dataset.group=group==='environment'?'environment':'tuning';
+  input.title=name; row.append(title,input); $(group).append(row);
+}
+function fit(walls) {
+  const points=walls.flat(), xs=points.map(p=>p[0]), ys=points.map(p=>p[1]);
+  const midX=(Math.min(...xs)+Math.max(...xs))/2, midY=(Math.min(...ys)+Math.max(...ys))/2;
+  const scale=Math.min((canvas.width-85)/(Math.max(...xs)-Math.min(...xs)),
+                       (canvas.height-85)/(Math.max(...ys)-Math.min(...ys)));
+  return (x,y)=>[canvas.width/2+(x-midX)*scale,canvas.height/2-(y-midY)*scale,scale];
+}
+function line(points, color, width, close=false) {
+  pen.beginPath();
+  points.forEach(([x,y],i)=>{const [px,py]=project(x,y); i?pen.lineTo(px,py):pen.moveTo(px,py);});
+  if(close) pen.closePath();
+  pen.strokeStyle=color; pen.lineWidth=width; pen.stroke();
+}
+function draw(){
+  if(!data) return;
+  const [t,x,y,yaw,v,pwm,steer,mode]=data.frames[frame];
+  pen.clearRect(0,0,canvas.width,canvas.height);
+  for(const wall of data.walls) line(wall,'#788c9d',3,true);
+  line(data.frames.slice(0,frame+1).filter((_,i)=>i%3===0||i===frame).map(f=>[f[1],f[2]]),'#8dbb55',2.5);
+  const [px,py,scale]=project(x,y), [length,width,rear]=data.car;
+  pen.save();pen.translate(px,py);pen.rotate(-yaw);
+  pen.fillStyle=frame===data.frames.length-1&&data.result.collisions?'#fa826b':'#c9f569';
+  pen.fillRect(-rear*scale,-width*scale/2,length*scale,width*scale);
+  pen.fillStyle='#253321';
+  pen.fillRect((length-rear-.035)*scale,-width*scale*.32,.018*scale,width*scale*.64);
+  pen.restore();
+  $('time').value=t.toFixed(2)+' s';
+  $('telemetry').textContent=mode+'  ·  '+v.toFixed(2)+' m/s  ·  PWM '+Math.round(pwm*100)+'%  ·  조향 '+(steer*180/Math.PI).toFixed(1)+'°';
+  $('timeline').value=frame;
+}
+function setPlaying(on){playing=on;last=null;$('play').textContent=on?'일시정지':'재생';}
+function animate(now){
+  if(playing&&data){
+    if(last!==null) time+=(now-last)*Number($('speed').value)/1000;
+    last=now;
+    while(frame<data.frames.length-1&&data.frames[frame+1][0]<=time) frame++;
+    draw();
+    if(frame===data.frames.length-1) setPlaying(false);
+  }
+  requestAnimationFrame(animate);
+}
+$('play').onclick=()=>{if(frame===data.frames.length-1){time=0;frame=0;}setPlaying(!playing);};
+$('restart').onclick=()=>{time=0;frame=0;draw();setPlaying(true);};
+$('timeline').oninput=()=>{setPlaying(false);frame=Number($('timeline').value);time=data.frames[frame][0];draw();};
+$('settings').onsubmit=async event=>{
+  event.preventDefault();setPlaying(false);$('run').disabled=true;$('status').textContent='계산 중…';
+  const payload={tuning:{},environment:{}};
+  for(const input of document.querySelectorAll('[data-group]')) payload[input.dataset.group][input.name]=Number(input.value);
+  try{
+    const response=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const result=await response.json();if(!response.ok)throw Error(result.error);
+    data=result;project=fit(data.walls);frame=0;time=0;
+    $('timeline').max=data.frames.length-1;$('play').disabled=$('restart').disabled=false;
+    const r=data.result;
+    $('result').textContent=r.stop_reason+' · '+r.laps_completed+'/'+payload.environment.laps+' 랩 · 충돌 '+r.collisions+'회 · 최소 여유 '+(r.min_clearance_m*100).toFixed(1)+' cm';
+    $('status').textContent='';draw();setPlaying(true);
+  }catch(error){$('status').textContent=error.message;}
+  finally{$('run').disabled=false;}
+};
+async function init(){
+  try{
+    const response=await fetch('/settings');if(!response.ok)throw Error('설정을 불러오지 못했어요.');
+    const values=await response.json();
+    for(const [name,value] of Object.entries(values.tuning)) field(name in primary?'primary':'advanced',name,value,primary[name]||name);
+    for(const [name,value] of Object.entries(values.environment)) field('environment',name,value,environmentLabels[name]||name);
+    $('run').disabled=false;$('settings').requestSubmit();
+  }catch(error){$('status').textContent=error.message;}
+}
+requestAnimationFrame(animate);init();
+</script>
+</body>
+</html>

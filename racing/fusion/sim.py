@@ -437,7 +437,7 @@ class Simulator:
         return worst
 
     # ---- Main loop -----------------------------------------------------
-    def run(self, laps: int = 3, max_time_s: float = 120.0, stop_on_collision: bool = True) -> SimResult:
+    def run(self, laps: int = 3, max_time_s: float = 120.0, stop_on_collision: bool = True, trace=None) -> SimResult:
         s, tr = self.sim, self.track
         x, y, yaw = tr.xs[0], tr.ys[0], tr.hs[0]
         x -= math.sin(yaw) * s.initial_lateral_m
@@ -457,6 +457,8 @@ class Simulator:
         collisions, in_collision = 0, False
         min_clear = (self._clearance(x, y, yaw, idx)
                      if s.initial_lateral_m or s.initial_yaw_rad else float("inf"))
+        if trace is not None:
+            trace(0.0, x, y, yaw, 0.0, 0.0, 0.0, "INIT")
         if min_clear < 0 and stop_on_collision:
             return SimResult(False, 0, [], 0.0, 1, min_clear, "collision")
         lap_times: List[float] = []
@@ -494,6 +496,9 @@ class Simulator:
             y += v * math.sin(yaw) * dt
             yaw += v / s.wheelbase_m * math.tan(delta) * dt
             t += dt
+
+            if trace is not None:
+                trace(t, x, y, yaw, v, applied_pwm, delta, self.controller.debug.mode)
 
             new_idx = tr.nearest(x, y, idx, 30)
             move = new_idx - idx

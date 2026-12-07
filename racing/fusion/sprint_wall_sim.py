@@ -47,31 +47,12 @@ def apply_tuning(parser, assignments):
     return changes
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--list", action="store_true", help="show editable sprint profile constants")
-    parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
-    parser.add_argument("--width-cm", type=float, default=45)
-    parser.add_argument("--side-angle-deg", type=float, default=60)
-    parser.add_argument("--speed-mps", type=float, default=1.45, help="estimated speed at full PWM")
-    parser.add_argument("--offset-cm", type=float, default=0, help="initial offset, positive to the left")
-    parser.add_argument("--yaw-deg", type=float, default=0, help="initial heading error, positive left")
-    parser.add_argument("--noise-cm", type=float, default=.3)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--laps", type=int, default=3)
-    parser.add_argument("--seconds", type=float, default=120)
-    parser.add_argument("--json", type=Path, help="save result and effective settings")
-    args = parser.parse_args(argv)
-    if args.list:
-        for key, value in tuning().items():
-            print(f"{key}={value}")
-        return
-    changes = apply_tuning(parser, args.set)
+def simulate(args, changes, trace=None):
     if not (30 <= args.width_cm <= 60 and 0 < args.side_angle_deg <= 90
             and 0 < args.speed_mps <= 5 and abs(args.offset_cm) <= 40
             and abs(args.yaw_deg) <= 90 and 0 <= args.noise_cm <= 10
             and 0 < args.seconds <= 600 and 1 <= args.laps <= 20):
-        parser.error("simulator parameters outside supported range")
+        raise ValueError("simulator parameters outside supported range")
 
     original = tuning()
     try:
@@ -94,13 +75,39 @@ def main(argv=None):
         )
         runner = Simulator(sim, p, track_segments(), track_width_m=width)
         runner.controller = profile.SprintWallPD(runner.params)
-        result = runner.run(laps=args.laps, max_time_s=args.seconds)
+        result = runner.run(laps=args.laps, max_time_s=args.seconds, trace=trace)
         settings = tuning()
-    except ValueError as exc:
-        parser.error(str(exc))
     finally:
         for key in changes:
             setattr(profile, key, original[key])
+
+    return result, settings, sim, runner.track
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--list", action="store_true", help="show editable sprint profile constants")
+    parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
+    parser.add_argument("--width-cm", type=float, default=45)
+    parser.add_argument("--side-angle-deg", type=float, default=60)
+    parser.add_argument("--speed-mps", type=float, default=1.45, help="estimated speed at full PWM")
+    parser.add_argument("--offset-cm", type=float, default=0, help="initial offset, positive to the left")
+    parser.add_argument("--yaw-deg", type=float, default=0, help="initial heading error, positive left")
+    parser.add_argument("--noise-cm", type=float, default=.3)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--laps", type=int, default=3)
+    parser.add_argument("--seconds", type=float, default=120)
+    parser.add_argument("--json", type=Path, help="save result and effective settings")
+    args = parser.parse_args(argv)
+    if args.list:
+        for key, value in tuning().items():
+            print(f"{key}={value}")
+        return
+    changes = apply_tuning(parser, args.set)
+    try:
+        result, settings, sim, track = simulate(args, changes)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     print(f"{result.stop_reason} | laps {result.laps_completed}/{args.laps} | "
           f"time {result.total_time_s:.2f} s | collisions {result.collisions} | "
@@ -110,7 +117,7 @@ def main(argv=None):
     if args.json:
         args.json.write_text(json.dumps({
             "result": asdict(result), "tuning": settings, "simulation": asdict(sim),
-            "track_width_m": width, "target_laps": args.laps, "timeout_s": args.seconds,
+            "track_width_m": track.width_m, "target_laps": args.laps, "timeout_s": args.seconds,
         }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
