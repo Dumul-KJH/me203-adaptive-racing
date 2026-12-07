@@ -73,6 +73,8 @@ class AngledCalibration:
     # V6 opt-in: bounded steering preparation, not a new turn latch.
     early_turn_enabled: bool = False
     early_turn_v2_enabled: bool = False
+    # Hybrid only: known first corner is left; preserve near-wall avoidance.
+    first_left_only: bool = False
     outer_near_m: float = .125
     # Right-turn-only C5 correction: confirmed right opening plus earlier
     # outer-wall approach. Preserve the validated left-turn thresholds.
@@ -143,6 +145,7 @@ class AngledController:
         self._front_clear_count = 0
         self._last_near_front_at = None
         self._front_left_assist = False
+        self._first_left_complete = False
         self._reset_turn()
         self._pd_mode = None
         self._pd_stamps = None
@@ -551,6 +554,12 @@ class AngledController:
                 turn = 1
             elif r-l >= c.corner_diff_m and l <= .145 and r >= .19:
                 turn = -1
+        if c.first_left_only and not self._first_left_complete:
+            if turn < 0:
+                turn = 0
+            if lead < 0:
+                lead = 0
+                self._lead_active = 0
         # The instantaneous cue arms a turn; continuity is decided separately.
         # A fresh confirmed opposite opening can hand off immediately (S-bend).
         # No C1..C6 index or fixed-duration steering command.
@@ -588,6 +597,8 @@ class AngledController:
             if paired:
                 if self._exit_observed("pair",(sensors.left.captured_at_s,
                                                sensors.right.captured_at_s)):
+                    if active == 1 and now_s-self._turn_started >= .60:
+                        self._first_left_complete = True
                     self._reset_turn()
                     active = 0
                 else:
