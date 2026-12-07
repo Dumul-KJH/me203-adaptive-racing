@@ -104,7 +104,9 @@ class Tuning:
     open_m: float = 0.36                  # inner reading beyond this (or TIMEOUT) = wall opened
     open_samples: int = 2                 # distinct consecutive "open" readings needed
     open_samples_expected: int = 1        # ... for a far OK echo on the expected side
-    open_samples_timeout: int = 3         # ... when the streak contains a TIMEOUT
+    # ... when the streak contains a TIMEOUT. Real openings start with a far OK echo (E5,
+    # 5/5 corners); 4 x 20 ms rejects pairs of dropped echoes at high speed.
+    open_samples_timeout: int = 4
     open_samples_unexpected: int = 4      # ... on the side opposite to the expected corner
     min_straight_s: float = 0.30          # ignore openings right after a corner exit
     # An opening that relies on TIMEOUT readings is accepted only after this fraction
@@ -146,16 +148,16 @@ class Tuning:
 
     # ---- speed (duty %) ----
     straight_duty: float = 100.0
-    corner_duty: float = 70.0             # used when the course order is lost
+    corner_duty: float = 80.0             # used when the course order is lost
     # Per-corner duty for C1..C6 (overrides corner_duty while the course order is
     # known). The S bend (C4, C5) is the tightest section. None = corner_duty everywhere.
-    corner_duty_by_corner: Optional[Tuple[float, ...]] = (70.0, 70.0, 70.0, 50.0, 50.0, 70.0)
+    corner_duty_by_corner: Optional[Tuple[float, ...]] = (80.0, 80.0, 80.0, 60.0, 60.0, 80.0)
     max_duty: float = 100.0               # software cap for this module
     exit_hold_s: float = 0.10             # stay at corner duty briefly after the exit
     # Approach: the side beams see a corner only ~0.33 m ahead, too late to brake from
     # full speed. Near the dead-reckoned end of the straight the duty drops to
     # approach_duty. The margin covers speed-model error (fraction of the straight).
-    approach_duty: float = 80.0
+    approach_duty: float = 85.0
     # Full straight duty only once the car has settled: |look-ahead error| below
     # settle_error_m and |error rate| below settle_rate_mps; otherwise approach_duty.
     settle_error_m: float = 0.035

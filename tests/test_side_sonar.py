@@ -174,7 +174,7 @@ class CornerTest(unittest.TestCase):
         drv.feed(None, right)
         self.assertEqual(c.mode, STRAIGHT)
 
-    def test_timeout_corner_needs_three_readings(self):
+    def test_timeout_corner_needs_the_timeout_count(self):
         c, drv = self.straight()
         right = straight_ranges(-0.03)[1]
         left_timeouts = 0
@@ -237,13 +237,14 @@ class CornerTest(unittest.TestCase):
         self.assertLessEqual(c.last_curvature, -CFG.tuning.handover_curvature + 1e-9)
         self.assertEqual(c.last_duty, CFG.tuning.corner_duty_by_corner[4])   # no braking in the S
 
-    def test_s_handover_needs_three_timeouts(self):
+    def test_s_handover_on_timeouts_needs_the_timeout_count(self):
+        need = CFG.tuning.open_samples_timeout
         c, drv = self.straight(start_corner=4)
         drv.run(2, 0.8, 0.12)
         drv.run(14, 0.25, 0.10)
-        drv.run(4, 0.25, "timeout")                     # two right TIMEOUTs: may be dropped echoes
+        drv.run(2 * (need - 1), 0.25, "timeout")       # fewer right TIMEOUTs: may be dropped echoes
         self.assertEqual(c.corner_number, 4)
-        drv.run(2, 0.25, "timeout")                     # the third confirms the opening
+        drv.run(2, 0.25, "timeout")                     # the last one confirms the opening
         self.assertEqual((c.corner_number, c.corner_dir), (5, -1))
 
     def test_s_handover_after_growing_outer_range_needs_two_timeouts(self):
