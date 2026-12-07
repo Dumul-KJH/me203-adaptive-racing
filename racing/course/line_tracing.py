@@ -76,10 +76,11 @@ TUNED_V = 12.0
 BATTERY_V_RANGE = (11.0, 14.0)
 # [CALIB] Extra duty factor above TUNED_V, (supply V, factor), linear in between. Travel after the first red
 # frame ~ v x (one frame + coast tau 0.15 s) ~ 0.4 m/s x 0.18 s ~ 7 cm, so 1 % less speed is ~0.7 mm less.
-# 13 V: stopped ~0.3 cm further past the red light than at 12 V (2026-12-08) -> 4 % less.
-# 14 V: same 0.3 cm as 13 V (operator) -> 4 % less, not measured at 14 V.
+# 13 V: stopped ~0.3 cm further past the red light than at 12 V (2026-12-08); 4 % less (0.96) was then
+#       set back to 0.2 cm by the operator -> 2.7 % less (0.973).
+# 14 V: 0.3 cm (operator) -> 4 % less, not measured at 14 V.
 # Slows the whole line stage by the same factor. 12 V and below are not affected.
-SUPPLY_TRIM = ((12.0, 1.0), (13.0, 0.96), (14.0, 0.96))
+SUPPLY_TRIM = ((12.0, 1.0), (13.0, 0.973), (14.0, 0.96))
 SPEED_STRAIGHT = 28              # [CALIB] reduced from 34% to lower stopping coast
 SPEED_CURVE = 25                 # [CALIB] reduced from 30% to slow corners and coasting
 SPEED_GO = 100                   # full motor PWM duty (hardware max 100%) when leaving on green
