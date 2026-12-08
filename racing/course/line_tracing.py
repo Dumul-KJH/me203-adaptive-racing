@@ -1192,6 +1192,9 @@ def main(argv=None, on_green=None):
     ap.add_argument("--battery-v", type=float, default=14.0,
                     help=f"motor supply (V), default 14; speeds are tuned at {TUNED_V:g} V and scaled by "
                          f"{TUNED_V:g}/V and the SUPPLY_TRIM factor (12 = no scaling)")
+    ap.add_argument("--wait-green", action="store_true",
+                    help="no line following: wait at the light (wheels centred, motor off) and go on green "
+                         "(course-only start; with on_green the car is handed to racing at once)")
     ap.add_argument("--start-straight-s", type=float,
                     help=f"after centring the wheels for {START_SETTLE_S:g} s, drive straight this long before "
                          f"line following (default {START_STRAIGHT_S:g} on the car, 0 for --images; 0 = off)")
@@ -1220,6 +1223,8 @@ def main(argv=None, on_green=None):
         start_straight_s = 0.0 if offline else START_STRAIGHT_S
     if not 0 <= start_straight_s <= 2:
         ap.error("--start-straight-s must be 0..2 s")
+    if args.wait_green and args.no_light:
+        ap.error("--wait-green needs the traffic light")
     camera_orientation = args.camera_orientation or ("normal" if offline else "rotate-180")
     dry = args.dry or offline
     curve_steering = None
@@ -1280,6 +1285,9 @@ def main(argv=None, on_green=None):
     curve_exit = CurveExitAssist()
 
     state = "START" if start_straight_s > 0 else "FOLLOW"
+    if args.wait_green:
+        state = "STOP"                   # placed at the light, aligned: only wait for green
+        print("waiting for green (no line following)")
     red_cnt = green_cnt = 0
     red_stop_cnt = 0
     last_heading = None                  # (time, tape heading rad) from the left tape edge

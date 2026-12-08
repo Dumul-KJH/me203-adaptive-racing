@@ -16,6 +16,13 @@ as set at the red light), ended early by the right wall, then holding a right-wa
 the first 5 pings are right only, then right, right, left.
 Then normal course driving. Racing options are checked before the line stage starts.
 
+Course only (the line stage already passed once): --from-green. The car is placed at the
+light, aligned straight ahead. line_tracing --wait-green only watches the light (no line
+following); on green it hands the car over at once. Then the same 0.5 s launch at max duty
+with no corner detection, but with the wheels centred (no turn, no right-wall holding), then
+normal course driving. Pings alternate left/right. Without --from-line / --from-green the
+launch is the same and starts after --start-delay.
+
 Hardware comes from the existing team code (not redefined here):
     motor / servo  racing.course.line_tracing_low_mount.Car, opened with centre 85 deg
                    (--from-line: racing.course.line_tracing.Car from the line stage)
@@ -43,6 +50,7 @@ CSV_FIELDS = ("t_s", "sensor", "status", "distance_m", "left_m", "right_m", "mod
 
 # Supply voltages accepted by --battery-v (12 V: the setup everything was tuned on, d9a8222).
 BATTERY_V_RANGE = (11.0, 14.0)
+DEFAULT_BATTERY_V = 13.0                 # 13 V course-only version (14 V version: 14.0)
 TUNED_V = 12.0
 # From this supply on (14 V) the straights are faster, so the S handover also comes earlier
 # (operator's step 2, on top of s_unwind_curvature 0.7): the outer wall only has to pass
@@ -262,7 +270,8 @@ def run(args, car=None, line_dry=None, tape_heading_rad=None) -> str:
                                      finish_after_corners=len(cfg.course.order) * args.laps if args.laps else None,
                                      finish_straight_s=args.finish_straight_s,
                                      first_straight_m=args.first_straight_m, launch_s=args.launch_s,
-                                     launch_turn_rad=launch_turn(tape_heading_rad))
+                                     launch_turn_rad=launch_turn(tape_heading_rad),
+                                     launch_straight=not args.from_line)   # course only: straight
     from racing.fusion.params import HardwareParams
     from racing.fusion.sonar import UltrasonicReader
     own_car = car is None
@@ -282,7 +291,8 @@ def run(args, car=None, line_dry=None, tape_heading_rad=None) -> str:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "meta.json").write_text(json.dumps({
         "tool": "side_sonar.run", "dry": dry, "args": vars(args), "git_sha": git_sha(),
-        "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s, "from_line": not own_car,
+        "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s, "from_line": args.from_line,
+        "from_green": args.from_green,
         "tape_heading_deg": None if tape_heading_rad is None else math.degrees(tape_heading_rad),
         "validated_on_car": False}, indent=1, default=str))
     print("log:", folder, "dry:", dry, "servo centre:", cfg.servo.center_deg, "deg", flush=True)
@@ -319,7 +329,7 @@ def run(args, car=None, line_dry=None, tape_heading_rad=None) -> str:
         while True:
             # Launch holds the right wall: right only for the first pings, then right, right,
             # left; otherwise alternate.
-            if controller.launching(time.monotonic()):
+            if args.from_line and controller.launching(time.monotonic()):
                 if k < LAUNCH_RIGHT_ONLY_PINGS:
                     name = "right"
                 else:
@@ -395,8 +405,8 @@ def parse_args(argv=None):
     ap.add_argument("--corner-duty", type=float, default=None, help="C1, C2, C3, C6 duty")
     ap.add_argument("--s-duty", type=float, default=None, help="C4 and C5 (S bend) duty")
     ap.add_argument("--max-duty", type=float, default=None)
-    ap.add_argument("--battery-v", type=float, default=14.0,
-                    help="motor supply (V), default 14. Corner, S and approach duties are given as at "
+    ap.add_argument("--battery-v", type=float, default=DEFAULT_BATTERY_V,
+                    help=f"motor supply (V), default {DEFAULT_BATTERY_V:g}. Corner, S and approach duties are given as at "
                          "12 V and scaled by 12/V; straight and max duty are not. From 13.5 V the S handover "
                          "comes earlier. Backups: 12 V = d9a8222, 13 V = bd7dd89")
     ap.add_argument("--servo-center", type=float, default=None,
@@ -406,15 +416,21 @@ def parse_args(argv=None):
     ap.add_argument("--log-dir", default="logs/side_sonar")
     ap.add_argument("--from-line", action="store_true",
                     help="start with the line-tracing and traffic-light stage, race on green")
+    ap.add_argument("--from-green", action="store_true",
+                    help="course only: wait at the light with the line stage's camera (no line following), "
+                         "race on green with a straight launch")
     ap.add_argument("--launch-s", type=float, default=None,
-                    help="seconds at max duty once racing starts, holding the first right-wall "
-                         "reading (default 0.5 with --from-line, i.e. right after green; 0 otherwise)")
+                    help="seconds at max duty once racing starts, no corner detection (default 0.5). "
+                         "With --from-line right after green, holding the right wall; otherwise "
+                         "straight with the wheels centred")
     args, line_args = ap.parse_known_args(argv)
     if line_args and not args.from_line:
         ap.error("unrecognized arguments: " + " ".join(line_args))
     args.line_args = line_args
+    if args.from_line and args.from_green:
+        ap.error("--from-line and --from-green are exclusive")
     if args.launch_s is None:
-        args.launch_s = 0.5 if args.from_line else 0.0
+        args.launch_s = 0.5
     if not 0 <= args.launch_s <= 2:
         ap.error("launch-s must be 0..2 s")
     if args.laps < 0 or args.max_run_s <= 0 or args.ping_interval <= 0:
@@ -429,12 +445,12 @@ def parse_args(argv=None):
 def line_argv(args):
     """Arguments for line_tracing.main: dry unless --drive, the supply, then the pass-through."""
     return (([] if args.drive else ["--dry"]) + ["--battery-v", f"{args.battery_v:g}"]
-            + list(args.line_args))
+            + (["--wait-green"] if args.from_green else []) + list(args.line_args))
 
 
 def main(argv=None, line_main=None):
     args = parse_args(argv)
-    if not args.from_line:
+    if not (args.from_line or args.from_green):
         run(args)
         return
     preflight(args)                              # fail before the line stage, not at GO

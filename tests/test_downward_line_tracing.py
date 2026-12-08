@@ -870,6 +870,36 @@ class DownwardLineTracingTest(unittest.TestCase):
         self.assertGreater(steer_full, -0.5)                                              # half heading: mild
         self.assertTrue(all(float(r["speed"]) == 0.0 for r in rows[8:]))
 
+    def test_wait_green_only_watches_the_light_then_hands_over(self):
+        # Course-only start: placed at the light, no tape in view; tape-like frames are ignored.
+        tape = self.tape(70)
+        red = np.full_like(tape, 30)
+        red[:40, 100:160] = (0, 0, 255)
+        green = np.full_like(tape, 30)
+        green[:40, 20:100] = (0, 255, 0)
+        frames = [tape] * 4 + [red] * 3 + [green] * 4
+        seen = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            images = root / "images"
+            images.mkdir()
+            for index, frame in enumerate(frames):
+                self.assertTrue(cv2.imwrite(str(images / f"{index:02}.png"), frame))
+            with (patch.object(line_tracing, "__file__", str(root / "line_tracing.py")),
+                  redirect_stdout(io.StringIO())):
+                line_tracing.main(argv=["--images", str(images), "--wait-green"],
+                                  on_green=lambda car, dry, h: seen.append(h))
+            log_path, = root.glob("logs/*/log.csv")
+            with log_path.open(newline="") as log:
+                rows = list(csv.DictReader(log))
+        self.assertEqual(seen, [None])                                   # no tape heading
+        self.assertTrue(all(r["state"] == "STOP" for r in rows))         # first green frame still waits
+        self.assertTrue(all(float(r["speed"]) == 0.0 for r in rows))     # never drives
+        self.assertTrue(all(float(r["angle"]) == line_tracing.SERVO_CENTER for r in rows))
+        self.assertEqual(len(rows), 8)                                   # hand-off on the 2nd green frame
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            line_tracing.main(argv=["--images", str(images), "--wait-green", "--no-light"])
+
     def test_recovery_resumes_forward_on_stable_clipped_tape_after_settle(self):
         full = self.tape(50)
         lost = np.full_like(full, 30)

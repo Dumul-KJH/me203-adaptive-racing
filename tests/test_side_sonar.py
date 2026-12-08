@@ -237,6 +237,21 @@ class CornerTest(unittest.TestCase):
         self.assertFalse(c.launching(drv.t))
         self.assertLess(drv.last.curvature, 0.0)
 
+    def test_course_only_launch_is_straight(self):
+        # Course only: placed aligned at the light; 0.5 s straight, wheels centred, no corner.
+        left0, right0 = straight_ranges(0.04)
+        c = SideSonarController(CFG, launch_s=0.5, launch_straight=True)
+        drv = Driver(c)
+        d = drv.run(6, left0, right0)
+        self.assertTrue(c.launching(drv.t))
+        self.assertEqual((d.duty_pct, d.curvature, d.reason), (CFG.tuning.max_duty, 0.0, "launch_straight"))
+        _, right_far = straight_ranges(0.06)
+        d = drv.run(4, 0.9, right_far)                   # left open, right wall drifting: still straight
+        self.assertEqual((d.curvature, c.mode), (0.0, STRAIGHT))
+        drv.run(10, left0, right0)                       # 0.72 s: launch over, lane keeping
+        self.assertFalse(c.launching(drv.t))
+        self.assertLess(drv.last.curvature, 0.0)
+
     def _launch_turn_run(self, rights, cfg=CFG):
         """Launch with a 10 deg left turn; feed right readings (left ignored). Returns the driver."""
         c = SideSonarController(cfg, launch_s=0.5, launch_turn_rad=math.radians(10))
@@ -614,10 +629,13 @@ class RunnerTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(["--battery-v", "24"])
 
-    def test_14v_is_the_default_and_hands_the_s_bend_over_earlier(self):
+    def test_14v_hands_the_s_bend_over_earlier(self):
+        from racing.side_sonar.run import DEFAULT_BATTERY_V
+        self.assertIn(DEFAULT_BATTERY_V, (13.0, 14.0))                    # 13 V / 14 V course-only versions
+        self.assertEqual(parse_args([]).battery_v, DEFAULT_BATTERY_V)
         argv = ["--straight-duty", "100", "--approach-duty", "100", "--corner-duty", "100", "--s-duty", "80"]
         v13 = build_config(parse_args(argv + ["--battery-v", "13"]))
-        v14 = build_config(parse_args(argv))                              # default 14 V
+        v14 = build_config(parse_args(argv + ["--battery-v", "14"]))
         self.assertEqual(v14.speed.battery_v, 14.0)
         for d, d13 in zip(v14.tuning.corner_duty_by_corner, v13.tuning.corner_duty_by_corner):
             self.assertAlmostEqual(d, d13 * 13 / 14)                      # still 12 V corner speeds
@@ -626,7 +644,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual((v14.tuning.s_early_outer_m, v14.tuning.s_early_min_turn_deg), (0.15, 40.0))
         self.assertEqual(v14.tuning.s_unwind_curvature, 0.7)
         self.assertGreater(v14.speed.steady_speed(100), v13.speed.steady_speed(100))
-        tuned = build_config(parse_args(argv + ["--tune", '{"s_early_outer_m": 0.17}']))
+        tuned = build_config(parse_args(argv + ["--battery-v", "14", "--tune", '{"s_early_outer_m": 0.17}']))
         self.assertEqual(tuned.tuning.s_early_outer_m, 0.17)              # --tune wins
         SideSonarController(v14)
 
@@ -855,19 +873,49 @@ class FromLineTest(unittest.TestCase):
     def test_line_args_pass_through_only_with_from_line(self):
         from racing.side_sonar.run import line_argv
         args = parse_args(["--from-line", "--curve-outside-cm", "2.0"])
-        self.assertEqual(line_argv(args), ["--dry", "--battery-v", "14", "--curve-outside-cm", "2.0"])
+        self.assertEqual(line_argv(parse_args(["--from-line", "--battery-v", "14", "--curve-outside-cm", "2.0"])),
+                         ["--dry", "--battery-v", "14", "--curve-outside-cm", "2.0"])
         self.assertEqual(line_argv(parse_args(["--from-line", "--drive", "--battery-v", "12"])),
                          ["--battery-v", "12"])
         with self.assertRaises(SystemExit):
             parse_args(["--curve-outside-cm", "2.0"])
 
-    def test_launch_default_only_after_the_line_stage(self):
-        # line_tracing hands off at green without its blind sprint; the racing launch replaces it
+    def test_launch_default_with_and_without_the_line_stage(self):
+        # line_tracing hands off at green without its blind sprint; the racing launch replaces it.
+        # Course only (line stage already passed): the same 0.5 s, straight.
         self.assertEqual(parse_args(["--from-line"]).launch_s, 0.5)
-        self.assertEqual(parse_args([]).launch_s, 0.0)
+        self.assertEqual(parse_args([]).launch_s, 0.5)
+        self.assertEqual(parse_args(["--launch-s", "0"]).launch_s, 0.0)
         self.assertEqual(parse_args(["--from-line", "--launch-s", "0.3"]).launch_s, 0.3)
         with self.assertRaises(SystemExit):
             parse_args(["--launch-s", "5"])
+
+    def test_from_green_waits_at_the_light_then_launches_straight(self):
+        from racing.side_sonar.run import main
+        seen = {}
+
+        def fake_line_main(argv, on_green):
+            seen["argv"] = argv
+            car = self.FakeLineCar(True)
+            car.drive(0)
+            on_green(car, True, None)               # no tape seen
+            seen["car"] = car
+
+        main(["--from-green", "--battery-v", "14", "--max-run-s", "0.15", "--log-dir", self.tmp.name],
+             line_main=fake_line_main)
+        car = seen["car"]
+        self.assertEqual(seen["argv"], ["--dry", "--battery-v", "14", "--wait-green"])
+        self.assertEqual(set(car.angles), {CFG.servo.center_deg})   # wheels centred for the whole run
+        drives = [d for e, *d in self.events if e == "drive"]
+        self.assertEqual(drives[1], [CFG.tuning.max_duty])
+        pings = [e[1] for e in self.events if e[0] == "ping"]
+        self.assertEqual(pings[:6], ["left", "right"] * 3)          # alternate: no right-wall holding
+        import json
+        from pathlib import Path
+        meta = json.loads((next(Path(self.tmp.name).iterdir()) / "meta.json").read_text())
+        self.assertEqual((meta["from_line"], meta["from_green"]), (False, True))
+        with self.assertRaises(SystemExit):
+            parse_args(["--from-green", "--from-line"])
 
     def test_green_hands_the_line_car_to_racing(self):
         from racing.side_sonar.run import main
@@ -880,7 +928,8 @@ class FromLineTest(unittest.TestCase):
             on_green(car, True)
             seen["car"] = car
 
-        main(["--from-line", "--max-run-s", "0.15", "--log-dir", self.tmp.name], line_main=fake_line_main)
+        main(["--from-line", "--battery-v", "14", "--max-run-s", "0.15", "--log-dir", self.tmp.name],
+             line_main=fake_line_main)
         car = seen["car"]
         self.assertEqual(seen["argv"], ["--dry", "--battery-v", "14"])
         self.assertEqual(car.angles[0], CFG.servo.center_deg)    # steered around 85, not 94

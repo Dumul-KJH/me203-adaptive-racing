@@ -134,7 +134,7 @@ class SideSonarController:
     def __init__(self, config: SideSonarConfig = SideSonarConfig(), start_corner: int = 1,
                  finish_after_corners: Optional[int] = None, finish_straight_s: float = 0.0,
                  first_straight_m: Optional[float] = None, launch_s: float = 0.0,
-                 launch_turn_rad: float = 0.0):
+                 launch_turn_rad: float = 0.0, launch_straight: bool = False):
         """start_corner: the first corner ahead (1..6). first_straight_m: rough distance
         from the start to that corner. Default None: unknown (the race starts after
         line tracing at no fixed point), so the first straight uses no dead-reckoned
@@ -149,6 +149,8 @@ class SideSonarController:
           2. Then hold a right-wall reading (the lane centre at the hand-off point is not
              known): the reading at the end of the turn, or the mean of the first
              readings when there was no turn or the car was closing in on the wall.
+        launch_straight: course-only start (no line stage): wheels centred for the whole
+        launch, no turn and no wall holding.
         Normal course driving follows."""
         problems = config.problems()
         if problems:
@@ -174,6 +176,7 @@ class SideSonarController:
         if abs(launch_turn_rad) > math.radians(45):
             raise ValueError("launch_turn_rad must be within +/-45 deg")
         self.launch_turn_rad = launch_turn_rad
+        self.launch_straight = launch_straight
         self.launch_turned = 0.0                 # dead-reckoned |turn| so far in the launch
         self.lateral_from_launch = False         # lateral_history holds launch values
         self.finish_after_corners = finish_after_corners
@@ -498,6 +501,10 @@ class SideSonarController:
         closing in (one reading launch_closer_m below the base) -> hold the base
         (mean of the first launch_init_samples right readings)."""
         t = self.t
+        if self.launch_straight:
+            self.lateral_from_launch = True
+            self.lateral_history.clear()
+            return self._decision(t.max_duty, 0.0, now_s, reason="launch_straight", lateral=None)
         latest = self.right.latest() if self.right_new else None
         reading = latest.distance_m if latest is not None and latest.status == RangeStatus.OK else None
         if reading is not None and len(self.launch_init) < t.launch_init_samples:
