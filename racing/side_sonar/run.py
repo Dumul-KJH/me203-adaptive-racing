@@ -50,7 +50,7 @@ CSV_FIELDS = ("t_s", "sensor", "status", "distance_m", "left_m", "right_m", "mod
 
 # Supply voltages accepted by --battery-v (12 V: the setup everything was tuned on, d9a8222).
 BATTERY_V_RANGE = (11.0, 14.0)
-DEFAULT_BATTERY_V = 13.0                 # 13 V course-only version (14 V version: 14.0)
+DEFAULT_BATTERY_V = 14.0                 # 14 V course-only version (13 V version 6702a65: 13.0)
 TUNED_V = 12.0
 # From this supply on (14 V) the straights are faster, so the S handover also comes earlier
 # (operator's step 2, on top of s_unwind_curvature 0.7): the outer wall only has to pass
