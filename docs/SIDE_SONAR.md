@@ -194,9 +194,11 @@ python3 -m racing.side_sonar.run --drive --from-line --curve-follow --recover-li
 - **`--drive`일 때:** 라인 단계처럼 Enter를 누른 뒤부터 신호를 기다린다. `MAX_RUN_S`(90 s) 안에 초록불이 안 나오면 끝난다.
 - `--from-green`도 `--from-line`도 없으면 같은 직진 0.5 s를 `--start-delay` 뒤에 시작한다(신호 없이).
 
-## 전원 전압 (기본 14 V, 12 V / 13 V 백업)
+## 전원 전압 (12 V / 13 V / 14 V 버전)
 
 **백업 (모두 원격 브랜치 `claude/trusting-shannon-703q29`에 push됨):**
+
+실험 계획: 12 V는 라인트레이싱 + 코스(`d9a8222`, `--from-line`), 13 V와 14 V는 코스만(`--from-green`).
 
 | 버전 | 커밋 | 내용 | 실행 |
 |---|---|---|---|
@@ -204,6 +206,8 @@ python3 -m racing.side_sonar.run --drive --from-line --curve-follow --recover-li
 | 13 V (정지 0.3 cm) | `bd7dd89` | 13 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 (1단계) | `git checkout bd7dd89` 후 기존 명령 그대로(기본 13 V) |
 | 13 V (정지 0.2 cm) | `1abf9c4` | 위와 같고 라인 정지만 2.7% 감속 | `git checkout 1abf9c4` 후 기존 명령 + `--battery-v 13` |
 | 14 V | `5463aba` | 14 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 + S 전환 앞당김 (2단계) | `git checkout 5463aba` 후 기존 명령 그대로(기본 14 V) |
+| **13 V 코스만** | `6702a65` | 13 V 설정 + 초록불 대기 후 직진 0.5 s (라인트레이싱 없음) | `git checkout 6702a65` 후 `--from-line` 대신 `--from-green` (기본 13 V) |
+| **14 V 코스만** | `4e2c3f8` | 14 V 설정 + 초록불 대기 후 직진 0.5 s (라인트레이싱 없음) | `git checkout 4e2c3f8` 후 `--from-line` 대신 `--from-green` (기본 14 V) |
 
 - `1abf9c4`의 14 V 동작(기본값)은 `5463aba`와 같다.
 - 최신 코드에서 `--battery-v 13`은 `bd7dd89`와 같은 duty와 S 규칙으로 돌고, 라인 감속만 4% → 2.7%(12 V보다 0.2 cm 앞)로 줄었다.
