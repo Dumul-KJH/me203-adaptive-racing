@@ -893,10 +893,10 @@ class DownwardLineTracingTest(unittest.TestCase):
             with log_path.open(newline="") as log:
                 rows = list(csv.DictReader(log))
         self.assertEqual(seen, [None])                                   # no tape heading
-        self.assertTrue(all(r["state"] == "STOP" for r in rows))         # first green frame still waits
         self.assertTrue(all(float(r["speed"]) == 0.0 for r in rows))     # never drives
         self.assertTrue(all(float(r["angle"]) == line_tracing.SERVO_CENTER for r in rows))
-        self.assertEqual(len(rows), 8)                                   # hand-off on the 2nd green frame
+        self.assertTrue(all(r["state"] == "STOP" for r in rows))
+        self.assertEqual(len(rows), 7)                                   # hand-off on the first green frame
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             line_tracing.main(argv=["--images", str(images), "--wait-green", "--no-light"])
 

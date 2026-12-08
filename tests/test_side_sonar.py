@@ -896,6 +896,7 @@ class FromLineTest(unittest.TestCase):
 
         def fake_line_main(argv, on_green):
             seen["argv"] = argv
+            seen["ready"] = list(self.events)       # racing set-up done before the light
             car = self.FakeLineCar(True)
             car.drive(0)
             on_green(car, True, None)               # no tape seen
@@ -906,8 +907,11 @@ class FromLineTest(unittest.TestCase):
         car = seen["car"]
         self.assertEqual(seen["argv"], ["--dry", "--battery-v", "14", "--wait-green"])
         self.assertEqual(set(car.angles), {CFG.servo.center_deg})   # wheels centred for the whole run
+        self.assertIn(("sonar_pins", ("left", "right")), seen["ready"])
         drives = [d for e, *d in self.events if e == "drive"]
         self.assertEqual(drives[1], [CFG.tuning.max_duty])
+        first_ping = next(i for i, e in enumerate(self.events) if e[0] == "ping")
+        self.assertIn(("drive", CFG.tuning.max_duty), self.events[:first_ping])   # moving before the first ping
         pings = [e[1] for e in self.events if e[0] == "ping"]
         self.assertEqual(pings[:6], ["left", "right"] * 3)          # alternate: no right-wall holding
         import json
@@ -916,6 +920,12 @@ class FromLineTest(unittest.TestCase):
         self.assertEqual((meta["from_line"], meta["from_green"]), (False, True))
         with self.assertRaises(SystemExit):
             parse_args(["--from-green", "--from-line"])
+
+    def test_from_green_without_green_releases_the_prepared_racing(self):
+        from racing.side_sonar.run import main
+        main(["--from-green", "--log-dir", self.tmp.name], line_main=lambda argv, on_green: None)
+        self.assertIn(("sonar_close",), self.events)                # dry: prepared sonar closed
+        self.assertFalse(any(e[0] in ("ping", "drive") for e in self.events))
 
     def test_green_hands_the_line_car_to_racing(self):
         from racing.side_sonar.run import main

@@ -17,8 +17,10 @@ the first 5 pings are right only, then right, right, left.
 Then normal course driving. Racing options are checked before the line stage starts.
 
 Course only (the line stage already passed once): --from-green. The car is placed at the
-light, aligned straight ahead. line_tracing --wait-green only watches the light (no line
-following); on green it hands the car over at once. Then the same 0.5 s launch at max duty
+light, aligned straight ahead. The racing set-up (imports, log files, sonar) is done first,
+then line_tracing --wait-green only watches the light (no line following); on the first green
+frame it hands the car over at once without stopping the camera (closed after the race), and
+the motor goes to max duty before the first ping. Then the same 0.5 s launch at max duty
 with no corner detection, but with the wheels centred (no turn, no right-wall holding), then
 normal course driving. Pings alternate left/right. Without --from-line / --from-green the
 launch is the same and starts after --start-delay.
@@ -38,6 +40,7 @@ import json
 import math
 import subprocess
 import time
+import types
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -51,6 +54,7 @@ CSV_FIELDS = ("t_s", "sensor", "status", "distance_m", "left_m", "right_m", "mod
 # Supply voltages accepted by --battery-v (12 V: the setup everything was tuned on, d9a8222).
 BATTERY_V_RANGE = (11.0, 14.0)
 DEFAULT_BATTERY_V = 14.0                 # 14 V course-only version (13 V version 6702a65: 13.0)
+                                         # this copy of 4e2c3f8: faster start on green
 TUNED_V = 12.0
 # From this supply on (14 V) the straights are faster, so the S handover also comes earlier
 # (operator's step 2, on top of s_unwind_curvature 0.7): the outer wall only has to pass
@@ -263,65 +267,89 @@ def preflight(args):
     return cfg
 
 
-def run(args, car=None, line_dry=None, tape_heading_rad=None) -> str:
-    """Race. car: the open Car from the line stage (on_green hand-off), not closed here."""
+def prepare(args, handed: bool, tape_heading_rad=None) -> types.SimpleNamespace:
+    """The slow part of the racing start: imports, Car-constant checks, git, log files, sonar.
+
+    --from-green calls this before waiting at the light, so green only starts the loop."""
     cfg = build_config(args)
+    from racing.fusion.params import HardwareParams
+    from racing.fusion.sonar import UltrasonicReader
+    if handed:
+        from racing.course import line_tracing as line
+    else:
+        from racing.course import line_tracing_low_mount as line
+    problems = check_line_constants(cfg, line)
+    if problems:
+        raise SystemExit("config does not match the Car code: " + "; ".join(problems))
+    hw = replace(HardwareParams(), ping_interval_s=args.ping_interval)
+    folder = Path(args.log_dir) / time.strftime("%Y%m%d-%H%M%S")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "meta.json").write_text(json.dumps({
+        "tool": "side_sonar.run", "dry": not args.drive, "args": vars(args), "git_sha": git_sha(),
+        "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s, "from_line": args.from_line,
+        "from_green": args.from_green,
+        "tape_heading_deg": None if tape_heading_rad is None else math.degrees(tape_heading_rad),
+        "validated_on_car": False}, indent=1, default=str))
+    print("log:", folder, "dry:", not args.drive, "servo centre:", cfg.servo.center_deg, "deg", flush=True)
+    t = cfg.tuning
+    print(f"supply {cfg.speed.battery_v:g} V: duty straight {t.straight_duty:.1f} approach {t.approach_duty:.1f} "
+          f"corners {', '.join(f'{d:.1f}' for d in (t.corner_duty_by_corner or (t.corner_duty,)))} "
+          f"max {t.max_duty:.1f}", flush=True)
+    import RPi.GPIO as GPIO
+    log_file = (folder / "control.csv").open("w", newline="")
+    writer = csv.DictWriter(log_file, fieldnames=CSV_FIELDS)
+    writer.writeheader()
+    try:
+        GPIO.setmode(GPIO.BCM)
+        sonar = UltrasonicReader(GPIO, {"left": hw.left_pins, "right": hw.right_pins}, hw, cfg.sensors.max_range_m)
+    except BaseException:
+        log_file.close()
+        raise
+    return types.SimpleNamespace(cfg=cfg, line=line, hw=hw, folder=folder, log_file=log_file,
+                                 writer=writer, sonar=sonar)
+
+
+def release(prep, dry):
+    """Close what prepare() opened when racing never started (no green)."""
+    prep.log_file.close()
+    if dry:
+        prep.sonar.close()      # a real car's GPIO.cleanup() (line stage) also frees the sonar pins
+
+
+def run(args, car=None, line_dry=None, tape_heading_rad=None, prep=None) -> str:
+    """Race. car: the open Car from the line stage (on_green hand-off), not closed here.
+    prep: from prepare(), done before the light (--from-green); otherwise prepared here."""
+    own_car = car is None
+    dry = not args.drive
+    if not own_car and bool(line_dry) != dry:
+        raise RuntimeError(f"line stage dry={line_dry} but racing dry={dry}")
+    if prep is None:
+        prep = prepare(args, not own_car, tape_heading_rad)
+    cfg, line, folder, log_file, writer = prep.cfg, prep.line, prep.folder, prep.log_file, prep.writer
     controller = SideSonarController(cfg, start_corner=args.start_corner,
                                      finish_after_corners=len(cfg.course.order) * args.laps if args.laps else None,
                                      finish_straight_s=args.finish_straight_s,
                                      first_straight_m=args.first_straight_m, launch_s=args.launch_s,
                                      launch_turn_rad=launch_turn(tape_heading_rad),
                                      launch_straight=not args.from_line)   # course only: straight
-    from racing.fusion.params import HardwareParams
-    from racing.fusion.sonar import UltrasonicReader
-    own_car = car is None
-    if own_car:
-        from racing.course import line_tracing_low_mount as line
-    else:
-        from racing.course import line_tracing as line
-    problems = check_line_constants(cfg, line)
-    if problems:
-        raise SystemExit("config does not match the Car code: " + "; ".join(problems))
-    hw = replace(HardwareParams(), ping_interval_s=args.ping_interval)
-    dry = not args.drive
-    if not own_car and bool(line_dry) != dry:
-        raise RuntimeError(f"line stage dry={line_dry} but racing dry={dry}")
-
-    folder = Path(args.log_dir) / time.strftime("%Y%m%d-%H%M%S")
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "meta.json").write_text(json.dumps({
-        "tool": "side_sonar.run", "dry": dry, "args": vars(args), "git_sha": git_sha(),
-        "config": asdict(cfg), "ping_interval_s": hw.ping_interval_s, "from_line": args.from_line,
-        "from_green": args.from_green,
-        "tape_heading_deg": None if tape_heading_rad is None else math.degrees(tape_heading_rad),
-        "validated_on_car": False}, indent=1, default=str))
-    print("log:", folder, "dry:", dry, "servo centre:", cfg.servo.center_deg, "deg", flush=True)
-    t = cfg.tuning
-    print(f"supply {cfg.speed.battery_v:g} V: duty straight {t.straight_duty:.1f} approach {t.approach_duty:.1f} "
-          f"corners {', '.join(f'{d:.1f}' for d in (t.corner_duty_by_corner or (t.corner_duty,)))} "
-          f"max {t.max_duty:.1f}", flush=True)
-
-    import RPi.GPIO as GPIO
-    sonar = None
+    sonar = prep.sonar
     step_times = []
     timer = LapTimer(len(cfg.course.order), args.start_corner)
     end = "exception"
-    log_file = (folder / "control.csv").open("w", newline="")
-    writer = csv.DictWriter(log_file, fieldnames=CSV_FIELDS)
-    writer.writeheader()
     try:
         if own_car:
             car = line.Car(dry, cfg.servo.center_deg, cfg.servo.range_deg)
         else:
             # The line stage steers around its own centre; racing uses this config's.
             car = RecenteredCar(car, line, cfg.servo)
-        GPIO.setmode(GPIO.BCM)
-        sonar = UltrasonicReader(GPIO, {"left": hw.left_pins, "right": hw.right_pins}, hw, cfg.sensors.max_range_m)
         if own_car:
             car.steer(0.0)                        # a handed Car keeps the line stage's wheel angle
             car.drive(0)
             if args.start_delay > 0:              # after GO: start at once
                 time.sleep(args.start_delay)
+        elif args.from_green and args.launch_s > 0:
+            car.steer(0.0)                        # straight launch: go now, before the first ping
+            car.drive(cfg.tuning.max_duty)
         latest = {"left": None, "right": None}
         start = time.monotonic()
         names = ("left", "right")
@@ -457,8 +485,17 @@ def main(argv=None, line_main=None):
     if line_main is None:
         from racing.course.line_tracing import main as line_main
     ends = []
-    line_main(argv=line_argv(args),
-              on_green=lambda car, dry, heading=None: ends.append(run(args, car, dry, heading)))
+    if args.from_green:
+        prep = prepare(args, True)               # all slow set-up before the light
+        try:
+            line_main(argv=line_argv(args),
+                      on_green=lambda car, dry, heading=None: ends.append(run(args, car, dry, heading, prep)))
+        finally:
+            if not ends:
+                release(prep, not args.drive)
+    else:
+        line_main(argv=line_argv(args),
+                  on_green=lambda car, dry, heading=None: ends.append(run(args, car, dry, heading)))
     if not ends:
         print("line stage ended without GO: no racing", flush=True)
 

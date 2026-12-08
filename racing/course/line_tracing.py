@@ -133,6 +133,7 @@ STOP_HEADING_MAX_AGE_S = 0.5     # tape heading older than this is not used to s
 STOP_WHEEL_SCALE = 0.5           # wheels at the red stop: this fraction of the tape heading (2026-12-08: the full
 STOP_WHEEL_MAX_DEG = 10.0        # 17 deg overshot at the racing launch), capped. Same as side_sonar.run launch.
 LIGHT_CONFIRM = 2                # consecutive frames needed before changing state
+WAIT_GREEN_CONFIRM = 1           # --wait-green (course-only start): go on the first green frame
 STOP_ROW = 0.0                   # [CALIB] stop when the bottom of the red area reaches this fraction of image height
                                  #         0.0 = stop as soon as seen. Use red_bot read with --dry at the stop line
 GO_DRIVE_S = 0.5                 # drive straight at max speed this long after green
@@ -1383,7 +1384,8 @@ def main(argv=None, on_green=None):
                     stop_heading = (last_heading[1] if last_heading is not None
                                     and now - last_heading[0] <= STOP_HEADING_MAX_AGE_S else None)
                     print(f"[{now:5.2f}s] green light (already green on arrival) -> GO")
-            elif state in ("STOP", "ALIGN_ABORT") and green_cnt >= LIGHT_CONFIRM:
+            elif state in ("STOP", "ALIGN_ABORT") and green_cnt >= (WAIT_GREEN_CONFIRM if args.wait_green
+                                                                     else LIGHT_CONFIRM):
                 state, go_t = "GO", now
                 print(f"[{now:5.2f}s] green light -> GO")
 
@@ -1558,8 +1560,9 @@ def main(argv=None, on_green=None):
             frame_i += 1
 
         if hand_off:
-            src.close()
-            src = None
+            if not args.wait_green:      # --wait-green: stopping the camera delays the start; closed at the end
+                src.close()
+                src = None
             if args.show:
                 cv2.destroyAllWindows()
             log_f.flush()
