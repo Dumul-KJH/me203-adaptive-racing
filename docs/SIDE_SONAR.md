@@ -213,7 +213,7 @@ python3 -m racing.side_sonar.run --drive --from-line --curve-follow --recover-li
 | 14 V | `5463aba` | 14 V 보정 + 라인 정지 4% 감속 + S 조향 풀기 0.7 + S 전환 앞당김 (2단계) | `git checkout 5463aba` 후 기존 명령 그대로(기본 14 V) |
 | **13 V 코스만** | `6702a65` | 13 V 설정 + 초록불 대기 후 직진 0.5 s (라인트레이싱 없음) | `git checkout 6702a65` 후 `--from-line` 대신 `--from-green` (기본 13 V) |
 | **14 V 코스만** | `4e2c3f8` | 14 V 설정 + 초록불 대기 후 직진 0.5 s (라인트레이싱 없음) | `git checkout 4e2c3f8` 후 `--from-line` 대신 `--from-green` (기본 14 V) |
-| **14 V 코스만 v2** | 브랜치 최신 | 위와 같고 빠른 출발(준비 먼저, 초록 1프레임, 카메라 안 끄고 출발) | `--from-green` (기본 14 V) |
+| **14 V 코스만 v2** | `24acb23` | 위와 같고 빠른 출발(준비 먼저, 초록 1프레임, 카메라 안 끄고 출발) | `git checkout 24acb23` 후 `--from-green` (기본 14 V) |
 
 - `1abf9c4`의 14 V 동작(기본값)은 `5463aba`와 같다.
 - 최신 코드에서 `--battery-v 13`은 `bd7dd89`와 같은 duty와 S 규칙으로 돌고, 라인 감속만 4% → 2.7%(12 V보다 0.2 cm 앞)로 줄었다.
