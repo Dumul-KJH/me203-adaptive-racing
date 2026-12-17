@@ -173,6 +173,15 @@ python3 -m racing.side_sonar.run --drive --from-green --straight-duty 100 --appr
 - v2에서 카메라를 켜 둔 채 달릴 때 초음파와 루프에 미치는 영향.
 - 13 V, 14 V 빨간불 정지 보정은 요청자가 정한 값(0.2 / 0.3 cm)을 속도 비율로 바꾼 것이다. 정지 위치는 30 fps 때문에 원래 1 cm 안팎으로 흔들린다.
 
+## 10. 제출용 코드 (`submission/`)
+
+- **요청:** 현장에서 시연한 3개 버전을 하나로 묶고, 주석을 달아 내려받을 수 있게. 코드와 주석은 모두 영어.
+- **반영:** `submission/`에 버전별 폴더 3개를 두었다. 각 폴더는 `run.py`가 실제로 import하는 파일 13개와 README(실행 명령, 순서, 이전 버전과의 차이, 현장 결과)로 되어 있다.
+  - `v1_12V_line_and_course/` = `d9a8222`, `v2_13V_course_only/` = `6702a65`, `v3_14V_course_only_fast_start/` = `24acb23`
+- **바꾼 것:** `#` 주석만 추가했다(파일 머리말, 설명이 없던 함수·클래스 165개). 실행 코드는 그대로다.
+- **확인:** 39개 파일 모두 해당 커밋 원본과 AST가 같고, 원래 줄이 순서대로 전부 남아 있다(추가 878줄은 모두 주석). 모두 ASCII. PC에서 import와 `build_config`까지만 확인했고 실차에서 다시 돌리지는 않았다.
+- **주의:** `racing/`의 현재 코드와 별개인 사본이다. 주행 코드를 고칠 때는 `racing/`을 고치고, 이 폴더는 제출 기록으로만 둔다.
+
 ## 테스트
 
 - 매 변경 후 `python3 -m unittest discover -s tests -v`와 `git diff --check`를 실행했다.
